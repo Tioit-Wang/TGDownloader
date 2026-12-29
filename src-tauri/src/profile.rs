@@ -29,7 +29,9 @@ fn reject() -> io::Error {
 
 #[cfg(unix)]
 fn directory(path: &Path) -> io::Result<()> {
-    if crate::storage::unix::directory(path, true)? != path {
+    if crate::storage::unix::directory(path, true)? != path
+        || path.symlink_metadata()?.mode() & 0o7777 != 0o700
+    {
         return Err(reject());
     }
     Ok(())
@@ -99,6 +101,22 @@ fn check_file(path: &Path) -> io::Result<()> {
         return Err(reject());
     }
     Ok(())
+}
+
+fn is_cache(name: &str) -> bool {
+    if let Some(slot) = name.strip_prefix(".preview-v1-") {
+        return slot.len() == 3
+            && slot.bytes().all(|b| b.is_ascii_hexdigit())
+            && u16::from_str_radix(slot, 16).is_ok_and(|n| n < 512);
+    }
+    let Some((prefix, nonce)) = name.strip_suffix(".tmp").and_then(|n| n.rsplit_once('.')) else {
+        return false;
+    };
+    matches!(
+        prefix,
+        "grammers-peers.dpapi" | "grammers-media.dpapi" | "grammers-salts.dpapi"
+    ) && nonce.len() == 16
+        && nonce.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 pub struct Profile {
@@ -184,6 +202,43 @@ impl Profile {
         Ok(())
     }
 
+    // After an abrupt GUI exit the engine may still be draining its stdin EOF.
+    // Never exchange its profile or delete its files while it owns client.lock.
+    #[cfg(unix)]
+    fn client_guard(&self) -> io::Result<Option<File>> {
+        match open_private(&self.home.join(ACCOUNT).join("client.lock")) {
+            Ok(file) => {
+                file.try_lock().map_err(io::Error::from)?;
+                Ok(Some(file))
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    // Check for conflicting files before prompting the user for credentials,
+    // not just at publication after the engine has committed a login.
+    pub(crate) fn login_available(&self) -> io::Result<bool> {
+        #[cfg(windows)]
+        {
+            Ok(self.session_digest()?.is_none())
+        }
+        #[cfg(unix)]
+        {
+            self.validate()?;
+            let _guard = self.client_guard()?;
+            for entry in fs::read_dir(self.home.join(ACCOUNT))? {
+                if !matches!(
+                    entry?.file_name().to_str(),
+                    Some("client.lock" | "grammers-cooldown-ms" | "grammers-cooldown-ms.pending")
+                ) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+    }
+
     // Interactive login never writes to the worker's profile. Even an interrupted
     // commit without a saved/binding frame can only leave a file in this attempt.
     pub(crate) fn login_stage(&self, attempt: &str, create: bool) -> io::Result<Self> {
@@ -223,7 +278,7 @@ impl Profile {
         {
             let mut key = open_private(&self.home.join(ACCOUNT).join(KEY))?;
             if key.metadata()?.len() != 32 {
-                return Err(reject());
+                return Err(ErrorKind::InvalidData.into());
             }
             let mut bytes = [0; 32];
             key.read_exact(&mut bytes)?;
@@ -287,6 +342,8 @@ impl Profile {
         let dst = parent(self)?;
         let live = self.home.join(ACCOUNT);
         let staged = stage.home.join(ACCOUNT);
+        let _live_lock = self.client_guard()?;
+        let _stage_lock = stage.client_guard()?;
         // Only move the engine's known files. A previous logout may have left
         // its lock and cooldown; carry the latter forward without resetting it.
         for entry in fs::read_dir(&staged)? {
@@ -362,6 +419,10 @@ impl Profile {
             return;
         }
         #[cfg(unix)]
+        let Ok(_guard) = self.client_guard() else {
+            return;
+        };
+        #[cfg(unix)]
         if self
             .session()
             .symlink_metadata()
@@ -381,6 +442,8 @@ impl Profile {
 
     pub(crate) fn forget_login(&self) -> io::Result<()> {
         self.validate()?;
+        #[cfg(unix)]
+        let _guard = self.client_guard()?;
         let dir = self.home.join(ACCOUNT);
         // Keep the platform cooldown and never touch a download path.
         for name in [
@@ -393,16 +456,10 @@ impl Profile {
         ] {
             remove_private(&dir.join(name))?;
         }
-        // These bounded encrypted preview slots are scoped to the old login.
+        // Include bounded preview slots and interrupted engine cache writes.
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
-            if let Some(slot) = entry
-                .file_name()
-                .to_str()
-                .and_then(|name| name.strip_prefix(".preview-v1-"))
-                && slot.len() == 3
-                && u16::from_str_radix(slot, 16).is_ok_and(|n| n < 512)
-            {
+            if entry.file_name().to_str().is_some_and(is_cache) {
                 remove_private(&entry.path())?;
             }
         }
@@ -426,6 +483,9 @@ impl Profile {
         {
             let account = self.home.join(ACCOUNT);
             command
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("TMPDIR", &self.home)
                 .env("TMD_PROFILE_DIR", &account)
                 .env("TMD_KEY_FILE", account.join(KEY));
         }

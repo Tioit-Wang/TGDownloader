@@ -170,7 +170,21 @@ fn unmatched(c: &Connection, slot: &Profile, attempt: &str) -> Result<bool> {
     let stage = slot
         .login_stage(attempt, false)
         .map_err(|_| Error::WrongAccount)?;
-    Ok(stage.session_digest().map_err(|_| Error::WrongAccount)? != Some(digest))
+    match stage.session_digest() {
+        Ok(saved) => Ok(saved != Some(digest)),
+        // A missing or truncated staging key makes the pair unrecoverable,
+        // but still requires explicit confirmation before discarding it.
+        #[cfg(unix)]
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+            ) =>
+        {
+            Ok(true)
+        }
+        Err(_) => Err(Error::WrongAccount),
+    }
 }
 
 fn state(data: &Path) -> std::result::Result<Value, &'static str> {

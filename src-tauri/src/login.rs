@@ -69,11 +69,7 @@ pub async fn begin_login(
             .map_err(|_| "账号目录被占用或不可用")?;
         let db = Store::open(&data.join("tasks.db")).map_err(|_| "数据库不可用")?;
         logout::require_empty(&db)?;
-        if slot
-            .session_digest()
-            .map_err(|_| "无法检查已有授权")?
-            .is_some()
-        {
+        if !slot.login_available().map_err(|_| "无法检查已有授权")? {
             return Err("已有本机授权，未覆盖现有会话");
         }
         let attempt = format!(
