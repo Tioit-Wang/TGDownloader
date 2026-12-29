@@ -1,5 +1,5 @@
 pub mod logout;
-use crate::{ipc::supervise, profile::Profile, storage::Store, workspace};
+use crate::{ipc::Process, profile::Profile, storage::Store, workspace};
 pub use logout::recover_logout;
 use serde_json::{Value, json};
 use std::{
@@ -47,10 +47,11 @@ pub(crate) fn executable() -> Result<PathBuf, &'static str> {
 }
 fn engine_for(exe: &std::path::Path, debug: bool) -> Result<PathBuf, &'static str> {
     let folder = exe.parent().ok_or("程序路径不可用")?;
+    let name = format!("tdl-rust{}", std::env::consts::EXE_SUFFIX);
     if debug {
-        return Ok(folder.join("../engine/debug/tdl-rust.exe"));
+        return Ok(folder.join("../engine/debug").join(name));
     }
-    Ok(folder.join("tdl-rust.exe"))
+    Ok(folder.join(name))
 }
 #[tauri::command]
 pub async fn begin_login(
@@ -85,19 +86,15 @@ pub async fn begin_login(
             .login_stage(&attempt, true)
             .map_err(|_| "无法创建独立授权目录")?;
         let mut prepared = false;
-        let mut child = stage.login(&exe).map_err(|_| {
+        let child = stage.login(&exe).map_err(|_| {
             stage.tidy_stage();
             "无法启动引擎，请先构建扩展引擎"
         })?;
-        let _job = match supervise(&child) {
-            Ok(j) => j,
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                stage.tidy_stage();
-                return Err("无法托管引擎");
-            }
-        };
+        let mut process = Process::new(child).map_err(|_| {
+            stage.tidy_stage();
+            "无法托管引擎"
+        })?;
+        let child = &mut process.0;
         let state = app.state::<Login>();
         let result = (|| {
             let output = child.stdout.take().ok_or("无法打开登录通道")?;
@@ -155,10 +152,11 @@ pub async fn begin_login(
         if let Ok(mut input) = state.0.lock() {
             input.take();
         }
-        if result.is_err() {
-            let _ = child.kill();
+        if result.is_ok() && !child.wait().is_ok_and(|status| status.success()) {
+            return Err("登录引擎异常退出，未登记授权");
         }
-        let _ = child.wait();
+        // Reap the engine before profile inspection, including malformed replies.
+        drop(process);
         if !prepared {
             stage.tidy_stage();
         }
@@ -187,13 +185,18 @@ fn mandatory_proxy() {
 
 #[test]
 fn engine_layout() {
-    let exe = std::path::Path::new("debug/tg-downloader.exe");
+    let exe = std::path::Path::new("target/debug/tg-downloader");
+    let name = if cfg!(windows) {
+        "tdl-rust.exe"
+    } else {
+        "tdl-rust"
+    };
     assert_eq!(
         engine_for(exe, true).unwrap(),
-        PathBuf::from("debug/../engine/debug/tdl-rust.exe")
+        PathBuf::from("target/debug/../engine/debug").join(name)
     );
     assert_eq!(
         engine_for(exe, false).unwrap(),
-        PathBuf::from("debug/tdl-rust.exe")
+        PathBuf::from("target/debug").join(name)
     );
 }

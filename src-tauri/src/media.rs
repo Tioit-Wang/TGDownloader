@@ -11,8 +11,12 @@ use std::{
 type Result<T> = std::result::Result<T, &'static str>;
 const FORMATS: [&str; 6] = ["jpg", "png", "webp", "mp4", "webm", "mkv"];
 fn reader(path: &Path) -> Result<Connection> {
-    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|_| "无法打开媒体索引")?;
+    #[cfg(unix)]
+    let path = crate::storage::unix::database(path, false).map_err(|_| "媒体索引路径不安全")?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY;
+    #[cfg(unix)]
+    let flags = flags | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let db = Connection::open_with_flags(path, flags).map_err(|_| "无法打开媒体索引")?;
     db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")
         .map_err(|_| "只读连接异常")?;
     Ok(db)
@@ -285,6 +289,10 @@ fn favorite(db: &Store, user: i64, root: String, id: i64, value: bool) -> Result
     }
 }
 pub(crate) fn checked(root: &str, path: &str, size: u64) -> Result<PathBuf> {
+    #[cfg(unix)]
+    if !Path::new(root).is_absolute() {
+        return Err("媒体目录必须是绝对路径");
+    }
     let base = Path::new(root).canonicalize().map_err(|_| "目录不可用")?;
     let p = Path::new(path);
     if !p.starts_with(&base)
@@ -369,6 +377,22 @@ fn render_thumb(path: &Path, digest: &str, desktop: bool) -> Result<String> {
     cache.push_back((cache_key, data.clone()));
     Ok(data)
 }
+fn open_media(file: &Path, folder: bool) -> Result<()> {
+    let target = if folder {
+        file.parent().ok_or("无法定位目录")?
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = file.metadata().map_err(|_| "无法验证文件权限")?;
+            if meta.permissions().mode() & 0o111 != 0 {
+                return Err("拒绝打开带执行权限的媒体文件");
+            }
+        }
+        file
+    };
+    crate::workspace::open_external(target.as_os_str()).map_err(|_| "系统无法打开此文件")
+}
 #[tauri::command]
 pub async fn media_action(app: tauri::AppHandle, id: i64, action: String) -> Result<String> {
     static DECODE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
@@ -383,9 +407,7 @@ pub async fn media_action(app: tauri::AppHandle, id: i64, action: String) -> Res
  let dir=root.clone();
  let (path,size,digest)=db.call(move|c|Ok(c.query_row("SELECT r.path,r.bytes,r.digest FROM tasks t JOIN receipts r ON r.account=t.account AND r.peer=CAST(t.peer AS TEXT) AND r.message=t.message AND r.media=t.media AND (t.receipt_path IS NULL OR r.path=t.receipt_path) WHERE t.account=? AND t.root=? AND t.rowid=? AND t.state='completed' ORDER BY r.finished DESC,r.rowid DESC LIMIT 1",params![user,dir,id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?)))?)).map_err(|_|"媒体回执不存在")?;
  let file=checked(&root,&path,size.try_into().map_err(|_|"文件大小异常")?)?;
- let target=match action.as_str(){"thumb"=>return render_thumb(&file,&digest,true),"folder"=>file.parent().ok_or("无法定位目录")?,"open"=>file.as_path(),_=>return Err("操作无效")};
- let windows=std::env::var_os("SystemRoot").ok_or("无法定位系统目录")?;
- std::process::Command::new(PathBuf::from(windows).join("explorer.exe")).arg(target).spawn().map_err(|_|"系统无法打开此文件")?;
+ match action.as_str(){"thumb"=>return render_thumb(&file,&digest,true),"folder"=>open_media(&file,true)?,"open"=>open_media(&file,false)?,_=>return Err("操作无效")};
  Ok(String::new())
  }).await.map_err(|_|"媒体操作线程异常")?
 }

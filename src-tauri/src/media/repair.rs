@@ -23,9 +23,17 @@ fn repair(store: &Store, db: &Connection, user: i64, root: &str) -> Result<usize
             if size <= 0 || ms < 0 || finished <= 0 || checked(root, &path, size as u64).is_err() {
                 continue;
             }
-            let row = json!({"path":path,"size":size});
+            // Stored receipts are absolute. The download verifier accepts only
+            // paths relative to the checked media root, including on Windows.
+            let Ok(base) = Path::new(root).canonicalize() else {
+                continue;
+            };
+            let Ok(relative) = Path::new(&path).strip_prefix(&base) else {
+                continue;
+            };
+            let row = json!({"path":relative,"size":size});
             let reply = json!({"bytes":size,"sha256":digest,"reused_bytes":reused});
-            if !verify(Path::new(root), &row, &reply).is_ok_and(|(actual, _)| actual == path) {
+            if !verify(&base, &row, &reply).is_ok_and(|(actual, _)| actual == path) {
                 continue;
             }
             let dir = root.to_owned();

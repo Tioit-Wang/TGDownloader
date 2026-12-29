@@ -1,5 +1,12 @@
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("SKIP: window_smoke requires Windows tray events and process handles");
+}
+
+#[cfg(windows)]
 #[path = "../src/shell.rs"]
 mod shell;
+#[cfg(windows)]
 use std::{
     io::{BufRead, BufReader, Write},
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -7,13 +14,17 @@ use std::{
     sync::mpsc,
     time::Duration,
 };
+#[cfg(windows)]
 use tauri::Manager;
+#[cfg(windows)]
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
+#[cfg(windows)]
 fn command() -> Command {
     Command::new(std::env::current_exe().unwrap())
 }
+#[cfg(windows)]
 fn suite() {
     let tmp = tempfile::tempdir().unwrap();
     for args in [vec![], vec!["--tray"]] {
@@ -43,6 +54,7 @@ fn suite() {
         println!("PASS desktop exited and supervised login engine terminated");
     }
 }
+#[cfg(windows)]
 fn main() {
     let Some(root) = std::env::var_os("WINDOW_TEST_ROOT") else {
         return suite();

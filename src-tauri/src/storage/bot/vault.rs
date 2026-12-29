@@ -1,7 +1,13 @@
-//! DPAPI current-user scope; a separate entropy label binds the account.
+//! Account-bound protection: current-user DPAPI on Windows, local AEAD on Unix.
 use super::*;
 use rusqlite::OptionalExtension;
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
 use std::ptr::{null, null_mut};
+#[cfg(unix)]
+use unix::transform;
+#[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::LocalFree,
     Security::Cryptography::{
@@ -9,7 +15,13 @@ use windows_sys::Win32::{
     },
 };
 
-fn transform(account: i64, input: &mut [u8], protect: bool) -> Result<Vec<u8>> {
+#[cfg(windows)]
+fn transform(
+    _: &rusqlite::Connection,
+    account: i64,
+    input: &mut [u8],
+    protect: bool,
+) -> Result<Vec<u8>> {
     if account <= 0 || input.is_empty() || input.len() > 8192 {
         return Err(Error::WrongAccount);
     }
@@ -96,22 +108,31 @@ impl Token {
 }
 impl Store {
     pub fn save_bot_token(&self, account: i64, mut token: Token) -> Result<()> {
-        let sealed = transform(account, &mut token.0, true)?;
-        self.call(move|db|{db.execute("INSERT INTO bot_tokens(account,sealed) VALUES(?,?) ON CONFLICT(account) DO UPDATE SET sealed=excluded.sealed",params![account,sealed])?;Ok(())})
+        self.call(move |db| {
+            // Serialize first-use key creation across connections and processes.
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let sealed = transform(&tx, account, &mut token.0, true)?;
+            tx.execute(
+                "INSERT INTO bot_tokens(account,sealed) VALUES(?,?) ON CONFLICT(account) DO UPDATE SET sealed=excluded.sealed",
+                params![account, sealed],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
     }
     pub fn load_bot_token(&self, account: i64) -> Result<Option<Token>> {
-        let sealed: Option<Vec<u8>> = self.call(move |db| {
-            Ok(db
+        self.call(move |db| {
+            let sealed: Option<Vec<u8>> = db
                 .query_row(
                     "SELECT sealed FROM bot_tokens WHERE account=?",
                     [account],
                     |r| r.get(0),
                 )
-                .optional()?)
-        })?;
-        sealed
-            .map(|mut bytes| Token::checked(transform(account, &mut bytes, false)?))
-            .transpose()
+                .optional()?;
+            sealed
+                .map(|mut bytes| Token::checked(transform(db, account, &mut bytes, false)?))
+                .transpose()
+        })
     }
     pub fn forget_bot_token(&self, account: i64) -> Result<()> {
         self.call(move |db| {
@@ -121,7 +142,7 @@ impl Store {
     }
 }
 #[test]
-fn bot_dpapi_reopen_account_tamper_and_forget() {
+fn bot_vault_reopen_account_tamper_and_forget() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("db");
     let db = Store::open(&path).unwrap();
@@ -135,10 +156,15 @@ fn bot_dpapi_reopen_account_tamper_and_forget() {
         .call(|db| Ok(db.query_row("SELECT sealed FROM bot_tokens", [], |r| r.get(0))?))
         .unwrap();
     assert!(!blob.windows(sample.len()).any(|v| v == sample.as_bytes()));
-    assert!(transform(43, &mut blob, false).is_err());
-    let i = blob.len() / 2;
-    blob[i] ^= 1;
-    assert!(transform(42, &mut blob, false).is_err());
+    db.call(move |db| {
+        let mut copy = blob.clone();
+        assert!(transform(db, 43, &mut copy, false).is_err());
+        let i = blob.len() / 2;
+        blob[i] ^= 1;
+        assert!(transform(db, 42, &mut blob, false).is_err());
+        Ok(())
+    })
+    .unwrap();
     drop(db);
     let db = Store::open(&path).unwrap();
     assert!(db.load_bot_token(42).unwrap().unwrap().expose() == sample);

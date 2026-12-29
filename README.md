@@ -1,12 +1,14 @@
 # TG Downloader · Telegram 媒体下载系统
 
-面向 Windows 的 Telegram 群组与频道媒体下载工具。先在工作台浏览、筛选和播放，再把需要的内容加入队列，按群组整理到本地媒体库。也可以粘贴消息链接，或订阅群组，定期把新增内容加入队列。
+[![Desktop CI](https://github.com/Tioit-Wang/TGDownloader/actions/workflows/desktop.yml/badge.svg?branch=main)](https://github.com/Tioit-Wang/TGDownloader/actions/workflows/desktop.yml)
+
+面向 Windows、macOS 和 Linux 的 Telegram 群组与频道媒体下载工具。先在工作台浏览、筛选和播放，再把需要的内容加入队列，按群组整理到本地媒体库。也可以粘贴消息链接，或订阅群组，定期把新增内容加入队列。
 
 **桌面端负责完整操作；Web 端只看下载速度和已下载的媒体。** 不需要另行部署网站或 Python 后台。本项目是非官方客户端，与 Telegram 无隶属关系。
 
 [首次使用与排错](docs/FIRST-RUN.md) · [安全与隐私](SECURITY.md) · [开源许可](LICENSE)
 
-> 当前为 **0.1.0 源码开发版**，主要面向 Windows x64。已开展离线测试和模拟媒体验证，不代表在所有 Telegram 账号、网络、视频编码或 Windows 安装环境中均已验收。本仓库不提供登录凭据或私人媒体。
+> 当前为开发版。Windows x64 是最早的验证平台；macOS 与 Linux 处于适配阶段。CI 检查不等于真机登录、播放或安装验收。仓库不提供登录凭据或私人媒体。
 
 ## 界面预览
 
@@ -39,9 +41,23 @@
 - **并发和限速**：「设置 → 传输与额度」可设每批 1–4 个文件、1–8 个引擎连接。所有下载共享总限速，默认 10 MB/s，可自定义或选择「不限制」。预览另有共享预算。取消字节限速不会取消平台等待、时段、日/月额度或磁盘空间保护。
 - **本地整理**：例如 `{group}/{type}/{month}/{file}` 会按群组、类型和 UTC 年月分类。任务记录、下载回执和文件并非同一对象；删除本地文件前请核对来源并备份。
 
-## 从源码启动（Windows x64）
+## 平台与下载
 
-准备 Git、可用的 `tar`、Node.js 22.12+ 或兼容的新 LTS、npm、Rust stable（MSVC）、Visual Studio C++ 构建工具、Windows SDK、CMake 和 WebView2 Runtime。确保 `cargo`、`cmake`、`git` 和 `tar` 在终端 PATH 中。首次构建需要联网下载依赖及上游源码。
+| 平台 | 架构 | 打包格式 |
+| --- | --- | --- |
+| Windows | x64 | NSIS 安装程序 `.exe` |
+| macOS | Apple Silicon、Intel | 分别构建 arm64、x64 的 `.dmg` |
+| Linux | x64，Ubuntu 24.04 构建环境 | Debian 软件包 `.deb` |
+
+正式发布请查看 [Releases](https://github.com/Tioit-Wang/TGDownloader/releases)。未发布时可从源码构建。维护者可在 [Desktop CI](https://github.com/Tioit-Wang/TGDownloader/actions/workflows/desktop.yml) 手动试打包；测试产物不是正式签名版本。详见[构建与发布流程](docs/RELEASING.md)。
+
+## 从源码启动
+
+各平台均需要 Git、`tar`、Node.js 22.12+、npm、Rust stable 和 CMake。首次构建需要联网下载依赖及固定版本的上游源码。
+
+- **Windows**：Rust MSVC、Visual Studio C++ 构建工具、Windows SDK 和 WebView2 Runtime。
+- **macOS**：安装 Xcode Command Line Tools，使用与本机架构一致的 Node.js 和 Rust。
+- **Linux**：安装 WebKitGTK 4.1、GTK、OpenSSL 等开发包，Ubuntu 安装命令见[构建指南](docs/RELEASING.md)。
 
 在仓库根目录执行：
 
@@ -51,7 +67,7 @@ node scripts/build-engine.mjs
 npm run tauri dev
 ```
 
-第二步会检出固定版本的 [tmd-grammers](https://github.com/tangyoha/tmd-grammers/tree/v0.7.0) 和 grammers 子模块，校验提交，在临时副本中应用 `engine/` 扩展、运行引擎测试并构建 `target/engine/debug/tdl-rust.exe`。更新引擎扩展后需要重跑这一步。`npm run dev` 单独运行时只是前端开发预览，既不是桌面程序，也不是配对后的只读 Web 服务。
+第二步会校验 [tmd-grammers v0.7.0](https://github.com/tangyoha/tmd-grammers/tree/v0.7.0) 和 grammers 子模块的提交，在临时副本中应用 `engine/` 扩展并运行引擎测试。调试引擎位于 `target/engine/debug/`，名称为 `tdl-rust`（Windows 为 `tdl-rust.exe`）。更新引擎扩展后需要重跑这一步。`npm run dev` 单独运行时只是前端开发预览，不是桌面程序或配对后的只读 Web 服务。
 
 ### 第一次保存
 

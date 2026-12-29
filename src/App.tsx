@@ -101,7 +101,7 @@ function DesktopApp(){
    <section className="login-card">
     <aside><span className="tag">首次设置</span><h1>连接 Telegram</h1>
      <ol><li>测试本机免认证 SOCKS5 代理。</li><li>填写自己的 API ID 和 Hash，扫码或用手机号授权。</li><li>核对账号，选择可写目录并检查可用空间。</li></ol>
-     <p className="note">登录会话由 Windows 本机加密保护。不会自动扫描或下载。</p></aside>
+     <p className="note">登录会话在本机加密保存。不会自动扫描或下载。</p></aside>
     <article aria-live="polite">{checking?<p>正在检查本机登记和代理设置…</p>:!version?<><h2>无法读取本机状态</h2>{retry}</>:pending?<>
      <h2>上次登录未完成登记</h2>
      <p>未能核实这次授权的账号绑定，已暂停登录。可以保留授权并稍后重试，或确认清理本次未完成的登记后重新登录。</p>

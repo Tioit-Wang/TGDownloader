@@ -4,7 +4,10 @@ use tauri::http::{Method, Request, Response};
 
 type Reply = Response<Vec<u8>>;
 const LIMIT: u64 = 2 * 1024 * 1024;
+#[cfg(windows)]
 const ORIGIN: &str = "http://tauri.localhost";
+#[cfg(unix)]
+const ORIGIN: &str = "tauri://localhost";
 fn reject(status: u16) -> Reply {
     Response::builder()
         .status(status)

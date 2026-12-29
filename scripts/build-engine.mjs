@@ -5,7 +5,11 @@ import {join,resolve} from 'node:path';
 import {tmpdir} from 'node:os';
 import assert from 'node:assert/strict';
 const work=mkdtempSync(join(tmpdir(),'tgd-engine-'));
-const source=process.argv[2]?resolve(process.argv[2]):join(work,'source');
+const args=process.argv.slice(2);
+const release=args.includes('--release');
+const paths=args.filter(arg=>arg!=='--release');
+assert(paths.length<=1 && !paths.some(p=>p.startsWith('-')), 'Usage: node scripts/build-engine.mjs [upstream] [--release]');
+const source=paths.length?resolve(paths[0]):join(work,'source');
 const dest=resolve(process.env.ENGINE_TARGET_DIR||'target/engine');
 const run=(cwd,command,...args)=>execFileSync(command,args,{cwd,stdio:'inherit'});
 function checkout(dir,commit,relative){
@@ -16,7 +20,7 @@ function checkout(dir,commit,relative){
   execFileSync('git',['archive','--format=tar','-o',archive,commit],{cwd:dir});
   const output=join(work,'build',relative);
   mkdirSync(output,{recursive:true});
-  run(output,'tar','-xf','tree.tar'.replace('tree.tar',relative?'../../../tree.tar':'../tree.tar'));
+  run(output,'tar','-xf',relative?'../../../tree.tar':'../tree.tar');
 }
 function modify(path,changes){
   const file=join(work,'build',path);
@@ -28,7 +32,7 @@ function modify(path,changes){
   writeFileSync(file,text);
 }
 try {
-  if(!process.argv[2]){
+  if(!paths.length){
     run(work,'git','clone','--branch','v0.7.0','--depth','1','https://github.com/tangyoha/tmd-grammers.git',source);
     run(source,'git','submodule','update','--init','--depth','1');
   }
@@ -220,7 +224,12 @@ fn desktop_command_contract() {
   mkdirSync(dest,{recursive:true});
   process.env.CARGO_TARGET_DIR=dest;
   run(build,'cargo','test','--locked');
-  const release=process.argv.includes('--release');
   run(build,'cargo','build','--locked',...(release?['--release']:[]));
-  console.log(join(dest,release?'release':'debug','tdl-rust.exe'));
+  const binary=join(dest,release?'release':'debug',process.platform==='win32'?'tdl-rust.exe':'tdl-rust');
+  if(release && process.platform!=='win32'){
+    // Tauri strips the host triple when it installs an externalBin sidecar.
+    const host=execFileSync('rustc',['-vV'],{encoding:'utf8'}).match(/^host: (\S+)/m)[1];
+    copyFileSync(binary,`${binary}-${host}`);
+  }
+  console.log(binary);
 } finally {rmSync(work,{recursive:true,force:true});}

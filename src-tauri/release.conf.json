@@ -2,6 +2,7 @@
   "bundle": {
     "resources": {
       "../target/engine/release/tdl-rust.exe": "tdl-rust.exe",
+      "../LICENSE": "LICENSE",
       "../licenses/tmd-grammers/": "licenses/tmd-grammers/",
       "../licenses/THIRD-PARTY.txt": "licenses/THIRD-PARTY.txt",
       "../docs/FIRST-RUN.md": "FIRST-RUN.md"

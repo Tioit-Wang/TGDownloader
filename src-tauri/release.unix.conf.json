@@ -1,0 +1,14 @@
+{
+  "bundle": {
+    "externalBin": ["../target/engine/release/tdl-rust"],
+    "resources": {
+      "../LICENSE": "LICENSE",
+      "../licenses/tmd-grammers/": "licenses/tmd-grammers/",
+      "../licenses/THIRD-PARTY.txt": "licenses/THIRD-PARTY.txt",
+      "../docs/FIRST-RUN.md": "FIRST-RUN.md"
+    },
+    "category": "Utility",
+    "shortDescription": "Telegram media download manager",
+    "publisher": "TG Downloader contributors"
+  }
+}

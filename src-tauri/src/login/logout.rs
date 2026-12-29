@@ -377,12 +377,17 @@ fn logout_switch_restart_and_rebind() {
     activate(&db, 42, "a".repeat(64)).unwrap();
     let profile = Profile::acquire(data, NonZeroU64::MIN).unwrap();
     let dir = data.join("engine-v1/1/.telegram_media_downloader/default");
-    for file in [
-        "grammers.dpapi",
+    let files = [
+        crate::profile::SESSION,
+        #[cfg(unix)]
+        "profile.key",
         "grammers-peers.dpapi",
-        "grammers-cooldown-ms",
-    ] {
-        std::fs::write(dir.join(file), b"fixture").unwrap()
+        "grammers-media.dpapi",
+        "grammers-salts.dpapi",
+        ".preview-v1-1ff",
+    ];
+    for file in files.into_iter().chain(["grammers-cooldown-ms", "unknown"]) {
+        tests::write(dir.join(file), b"fixture");
     }
     db.call(|c|{c.execute_batch("INSERT INTO bot_tokens VALUES(42,x'01'); INSERT INTO subscriptions(account,peer,root,options) VALUES(42,-1,'root','{}'); INSERT INTO tasks(account,peer,message,media,bytes) VALUES(42,-1,1,'photo:1',3);")?;Ok(())}).unwrap();
     assert!(deactivate(&db, 7).is_err());
@@ -395,8 +400,10 @@ fn logout_switch_restart_and_rebind() {
     drop(db);
     recover(data).unwrap();
     recover(data).unwrap();
-    assert!(!dir.join("grammers.dpapi").exists());
-    assert!(!dir.join("grammers-peers.dpapi").exists());
+    for file in files {
+        assert!(!dir.join(file).exists(), "{file}");
+    }
+    assert!(dir.join("unknown").exists());
     assert!(dir.join("grammers-cooldown-ms").exists());
     let db = Store::open(&path).unwrap();
     require_empty(&db).unwrap();

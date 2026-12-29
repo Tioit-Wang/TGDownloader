@@ -1,5 +1,6 @@
 use super::*;
 use std::process::{Command, Stdio};
+#[cfg(windows)]
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
@@ -11,7 +12,8 @@ pub(crate) fn with_profile(profile: Profile, mode: &str) -> Worker {
 }
 
 pub(crate) fn open(mode: &str) -> Result<Worker> {
-    let child = Command::new("node")
+    let mut command = Command::new("node");
+    command
         .arg("-e")
         .arg(if mode == "shared" {
             include_str!("shared.cjs")
@@ -20,9 +22,11 @@ pub(crate) fn open(mode: &str) -> Result<Worker> {
         })
         .arg(mode)
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stdout(Stdio::piped());
+    #[cfg(windows)]
+    let child = command.spawn().unwrap();
+    #[cfg(unix)]
+    let child = spawn_guarded(command).unwrap();
     Worker::attach(child, &std::env::temp_dir(), 42, &"a".repeat(64), WAIT)
 }
 #[test]
@@ -138,6 +142,23 @@ fn eof_crash_timeout_and_restart() {
 #[test]
 fn drop_reaps_process() {
     let w = open("hang").unwrap();
+    #[cfg(unix)]
+    {
+        let pid = w.core.process.lock().unwrap().0.id() as libc::pid_t;
+        // SAFETY: query our fixture only, without sending any signals.
+        assert_eq!(unsafe { libc::getpgid(pid) }, pid);
+        drop(w);
+        // SAFETY: no status buffer is required. The child must already be reaped.
+        assert_eq!(
+            unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+    #[cfg(windows)]
     // SAFETY: retain a separate synchronization handle across Worker destruction.
     unsafe {
         let raw = OpenProcess(
@@ -150,6 +171,14 @@ fn drop_reaps_process() {
         drop(w);
         assert_eq!(WaitForSingleObject(handle.as_raw_handle(), 3000), 0);
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn shared_engine_outlives_launching_thread() {
+    let mut w = thread::spawn(|| open("ok").unwrap()).join().unwrap();
+    w.send(json!({"method":"status"}), WAIT).unwrap();
+    assert_eq!(w.receive().unwrap().kind, Kind::Result);
 }
 
 #[test]

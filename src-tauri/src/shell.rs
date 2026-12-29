@@ -1,18 +1,52 @@
+use std::{fs, path::Path};
+#[cfg(windows)]
 use std::{
-    fs, io,
+    io,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    path::Path,
 };
 use tauri::{
     Emitter, Listener, LogicalSize, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+};
+#[cfg(any(windows, target_os = "macos"))]
+use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
+#[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::{ERROR_ALREADY_EXISTS, GetLastError, WAIT_OBJECT_0},
     System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForSingleObject},
 };
 
+#[cfg(windows)]
+type Instance = OwnedHandle;
+#[cfg(unix)]
+pub struct Instance {
+    _lock: fs::File,
+}
+
+#[cfg(unix)]
+fn lock_instance(dir: &Path) -> std::io::Result<Option<Instance>> {
+    fs::create_dir_all(dir)?;
+    // Keep the inode in place across launches; the kernel releases the lock on exit.
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("desktop.lock"))?;
+    match fs2::FileExt::try_lock_exclusive(&file) {
+        Ok(()) => Ok(Some(Instance { _lock: file })),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(unix)]
+pub fn claim(app: &tauri::AppHandle) -> Result<Option<Instance>, Box<dyn std::error::Error>> {
+    Ok(lock_instance(&app_data_dir(app)?)?)
+}
+
+#[cfg(windows)]
 fn event(name: &str, wake: bool) -> io::Result<Option<OwnedHandle>> {
     let wide: Vec<_> = name.encode_utf16().chain([0]).collect();
     // An auto-reset event retains a wake request even during WebView startup.
@@ -30,9 +64,11 @@ fn event(name: &str, wake: bool) -> io::Result<Option<OwnedHandle>> {
     }
     Ok(None)
 }
+#[cfg(windows)]
 fn hidden() -> bool {
     std::env::args_os().skip(1).any(|a| a == "--tray")
 }
+#[cfg(windows)]
 pub fn instance_name(default: &str, profile: Option<&Path>) -> String {
     let Some(raw) = profile else {
         return default.to_owned();
@@ -45,12 +81,14 @@ pub fn instance_name(default: &str, profile: Option<&Path>) -> String {
     raw.hash(&mut hasher);
     format!("{default}.{:016x}", hasher.finish())
 }
+#[cfg(windows)]
 pub fn claim(name: &str) -> io::Result<Option<OwnedHandle>> {
     event(name, !hidden())
 }
 fn app_data_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
     Ok(tg_downloader::workspace::data_dir(app)?)
 }
+#[cfg(any(windows, target_os = "macos"))]
 fn reveal(w: &WebviewWindow) {
     let _ = w.show();
     let _ = w.unminimize();
@@ -176,6 +214,18 @@ fn revoke(label: &str) {
     }
 }
 
+fn player_navigation(url: &tauri::Url) -> bool {
+    if url.path() != "/player.html" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let origin = (url.scheme(), url.host_str(), url.port());
+    #[cfg(windows)]
+    let bundled = ("http", Some("tauri.localhost"), None);
+    #[cfg(unix)]
+    let bundled = ("tauri", Some("localhost"), None);
+    origin == bundled || cfg!(debug_assertions) && origin == ("http", Some("localhost"), Some(1420))
+}
+
 // Only the main webview can request a player. No create-window capability
 // or application bootstrap in the secondary webview.
 fn install_player(main: &WebviewWindow) {
@@ -222,15 +272,7 @@ fn install_player(main: &WebviewWindow) {
                 } else {
                     builder = builder.center();
                 }
-                let result = builder
-                    .on_navigation(|url| {
-                        url.path() == "/player.html"
-                            && (url.origin().ascii_serialization() == "http://tauri.localhost"
-                                || cfg!(debug_assertions)
-                                    && url.origin().ascii_serialization()
-                                        == "http://localhost:1420")
-                    })
-                    .build();
+                let result = builder.on_navigation(player_navigation).build();
                 if let Ok(player) = result {
                     if !video_webview(&label) {
                         let _ = player.destroy();
@@ -290,7 +332,9 @@ pub fn quit(w: &WebviewWindow) {
     destroy_players(w);
     w.app_handle().exit(0);
 }
-pub fn install(app: &tauri::App, instance: OwnedHandle) -> Result<(), Box<dyn std::error::Error>> {
+pub fn install(app: &tauri::App, instance: Instance) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(unix)]
+    app.manage(instance);
     let window = app.get_webview_window("main").ok_or("主窗口不可用")?;
     install_player(&window);
     if let Some(m) = window.current_monitor()? {
@@ -305,6 +349,56 @@ pub fn install(app: &tauri::App, instance: OwnedHandle) -> Result<(), Box<dyn st
         window.set_size(saved)?;
         let _ = window.center();
     }
+    #[cfg(windows)]
+    install_tray(app)?;
+    #[cfg(target_os = "macos")]
+    if let Err(error) = install_tray(app) {
+        eprintln!("托盘不可用: {error}");
+    }
+    let w = window.clone();
+    window.on_window_event(move |ev| {
+        if matches!(ev, tauri::WindowEvent::Destroyed) {
+            destroy_players(&w);
+        }
+        if let tauri::WindowEvent::CloseRequested { api, .. } = ev {
+            #[cfg(windows)]
+            {
+                remember(&w);
+                if w.hide().is_ok() {
+                    let _ = w.eval("window.dispatchEvent(new Event('media-pause'))");
+                    api.prevent_close()
+                }
+            }
+            #[cfg(unix)]
+            {
+                api.prevent_close();
+                quit(&w);
+            }
+        }
+    });
+    // Linux panels need not expose tray icons. Never rely on a tray to recover a Unix window.
+    #[cfg(unix)]
+    window.show()?;
+    #[cfg(windows)]
+    if !hidden() {
+        window.show()?;
+    }
+    #[cfg(windows)]
+    std::thread::Builder::new()
+        .name("instance-wake".into())
+        .spawn(move || {
+            while unsafe { WaitForSingleObject(instance.as_raw_handle(), INFINITE) }
+                == WAIT_OBJECT_0
+            {
+                reveal(&window);
+                let _ = tauri::Emitter::emit_to(&window, "main", "instance-wake", ());
+            }
+        })?;
+    Ok(())
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn install_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let show = MenuItem::with_id(app, "show", "打开 TG Downloader", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "退出并停止任务", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &quit_item])?;
@@ -338,34 +432,35 @@ pub fn install(app: &tauri::App, instance: OwnedHandle) -> Result<(), Box<dyn st
             }
         })
         .build(app)?;
-    let w = window.clone();
-    window.on_window_event(move |ev| {
-        if matches!(ev, tauri::WindowEvent::Destroyed) {
-            destroy_players(&w);
-        }
-        if let tauri::WindowEvent::CloseRequested { api, .. } = ev {
-            remember(&w);
-            if w.hide().is_ok() {
-                let _ = w.eval("window.dispatchEvent(new Event('media-pause'))");
-                api.prevent_close()
-            }
-        }
-    });
-    if !hidden() {
-        window.show()?;
-    }
-    std::thread::Builder::new()
-        .name("instance-wake".into())
-        .spawn(move || {
-            while unsafe { WaitForSingleObject(instance.as_raw_handle(), INFINITE) }
-                == WAIT_OBJECT_0
-            {
-                reveal(&window);
-                let _ = tauri::Emitter::emit_to(&window, "main", "instance-wake", ());
-            }
-        })?;
     Ok(())
 }
+#[test]
+fn player_navigation_is_local_only() {
+    let allowed = |raw: &str| player_navigation(&tauri::Url::parse(raw).unwrap());
+    assert_eq!(allowed("tauri://localhost/player.html#token"), cfg!(unix));
+    assert_eq!(
+        allowed("http://tauri.localhost/player.html#token"),
+        cfg!(windows)
+    );
+    assert_eq!(
+        allowed("http://localhost:1420/player.html"),
+        cfg!(debug_assertions)
+    );
+    assert!(!allowed("tauri://localhost:1420/player.html"));
+    assert!(!allowed("tauri://localhost/index.html"));
+    assert!(!allowed("tauri://localhost.example/player.html"));
+}
+#[cfg(all(test, unix))]
+#[test]
+fn profile_lock_releases_on_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = lock_instance(dir.path()).unwrap().unwrap();
+    assert!(lock_instance(dir.path()).unwrap().is_none());
+    assert!(lock_instance(&dir.path().join("other")).unwrap().is_some());
+    drop(owner);
+    assert!(lock_instance(dir.path()).unwrap().is_some());
+}
+#[cfg(windows)]
 #[test]
 fn single_instance_wakes_and_releases() {
     let name = format!(r"Local\tg-test-{}", std::process::id());
@@ -398,6 +493,7 @@ fn restore_window_bounds() {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn profile_events_are_independent() {
     let tmp = tempfile::tempdir().unwrap();

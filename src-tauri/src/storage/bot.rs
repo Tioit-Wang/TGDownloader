@@ -3,7 +3,6 @@ use super::{Error, Result, Store, queue::Control};
 use rusqlite::{TransactionBehavior, params};
 use serde_json::Value;
 mod pending;
-#[cfg(windows)]
 pub mod vault;
 pub(super) use pending::PENDING_SCHEMA;
 pub(crate) use pending::Pending;

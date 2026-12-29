@@ -78,7 +78,10 @@ fn batch_parallel_receipts_network_and_quota() {
         for invalid in [0, 5] {
             assert!(batch.run(&mut w, invalid).is_err());
         }
-        let outcome = batch.run(&mut w, files).unwrap().unwrap();
+        let outcome = batch
+            .run_with(&mut w, files, disk::test_guard)
+            .unwrap()
+            .unwrap();
         assert_eq!(outcome.completed, expected, "{mode}: {:?}", outcome.error);
         assert_eq!(
             outcome.error.is_some(),
@@ -144,13 +147,25 @@ pub(crate) fn test_pair(db: &Store, root: &Path, data: &Path, mode: &str) {
         events: &events,
     };
     let mut worker = crate::ipc::tests::open(mode).unwrap();
-    let outcome = batch.run(&mut worker, 2).unwrap().unwrap();
+    let outcome = batch
+        .run_with(&mut worker, 2, disk::test_guard)
+        .unwrap()
+        .unwrap();
     assert_eq!(outcome.completed, 2, "{:?}", outcome.error);
     assert!(outcome.reconnect.is_empty());
 }
 
-impl Batch<'_> {
+impl<'a> Batch<'a> {
     pub fn run(&self, worker: &mut Worker, files: usize) -> Result<Option<Outcome>> {
+        self.run_with(worker, files, disk::Guard::new)
+    }
+
+    fn run_with(
+        &self,
+        worker: &mut Worker,
+        files: usize,
+        guard_for: impl Fn(&'a Path, &'a Path, u64) -> Result<disk::Guard<'a>>,
+    ) -> Result<Option<Outcome>> {
         if !(1..=MAX_FILES).contains(&files) {
             return Err("并发文件数无效");
         }
@@ -204,7 +219,7 @@ impl Batch<'_> {
             let prepare = (|| {
                 let size = job.row["size"].as_u64().ok_or("大小未知")?;
                 let sum = needed.checked_add(size).ok_or("大小异常")?;
-                let guard = disk::Guard::new(self.root, self.data, sum)?;
+                let guard = guard_for(self.root, self.data, sum)?;
                 self.events
                     .send(json!({"at":job.id,"bytes":0,"total":size}))
                     .map_err(|_| "窗口已关闭")?;

@@ -19,7 +19,6 @@ impl Store {
     }
 }
 
-#[cfg(windows)]
 #[tauri::command]
 pub async fn favorite_group(
     app: tauri::AppHandle,

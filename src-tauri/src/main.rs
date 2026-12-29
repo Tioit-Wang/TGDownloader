@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[tauri::command]
 fn desktop_version() -> &'static str {
@@ -8,20 +8,29 @@ fn desktop_version() -> &'static str {
 mod shell;
 
 fn main() {
-    let profile = tg_downloader::workspace::isolated_dir().expect("隔离目录初始化失败");
-    if let Some(root) = &profile {
-        // SAFETY: Windows-only entry point, before Tauri/WebView2 or worker threads start.
-        unsafe { std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", root.join("WebView2")) };
-    }
-    let Some(instance) = shell::claim(&shell::instance_name(
-        r"Local\app.tgdownloader.desktop.show",
-        profile.as_deref(),
-    ))
-    .expect("无法建立单实例事件") else {
-        return;
+    #[cfg(windows)]
+    let instance = {
+        let profile = tg_downloader::workspace::isolated_dir().expect("隔离目录初始化失败");
+        if let Some(root) = &profile {
+            // SAFETY: Windows-only entry point, before Tauri/WebView2 or worker threads start.
+            unsafe { std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", root.join("WebView2")) };
+        }
+        let Some(instance) = shell::claim(&shell::instance_name(
+            r"Local\app.tgdownloader.desktop.show",
+            profile.as_deref(),
+        ))
+        .expect("无法建立单实例事件") else {
+            return;
+        };
+        instance
     };
     tauri::Builder::default()
         .setup(move |app| {
+            #[cfg(unix)]
+            let Some(instance) = shell::claim(app.handle())? else {
+                app.handle().exit(0);
+                return Ok(());
+            };
             tg_downloader::login::recover_logout(app.handle())?;
             shell::install(app, instance)?;
             tg_downloader::links::history::start_scheduler(app.handle().clone())?;

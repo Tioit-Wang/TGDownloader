@@ -2,7 +2,28 @@ use super::*;
 use std::{fs, path::PathBuf};
 
 const PROXY: &str = "127.0.0.1:31415";
+#[cfg(windows)]
 const SESSION: &str = ".telegram_media_downloader/default/grammers.dpapi";
+#[cfg(unix)]
+const SESSION: &str = ".telegram_media_downloader/default/grammers.vault";
+
+pub(super) fn write(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) {
+    use std::io::Write;
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .unwrap()
+        .write_all(contents.as_ref())
+        .unwrap();
+}
 fn attempt() -> String {
     "a".repeat(32)
 }
@@ -18,6 +39,11 @@ fn setup(data: &Path) -> Store {
     require_empty(&db).unwrap();
     let slot = acquire(data);
     let _stage = slot.login_stage(&attempt(), true).unwrap();
+    #[cfg(unix)]
+    write(
+        home(data).join(SESSION).with_file_name("profile.key"),
+        [23; 32],
+    );
     prepare(&db, attempt(), PROXY).unwrap();
     assert!(prepare(&db, "b".repeat(32), PROXY).is_err());
     assert!(require_empty(&db).is_err());
@@ -33,11 +59,13 @@ fn precommit_failure_only_tidies_empty_stage() {
     let stage = slot.login_stage(&attempt(), true).unwrap();
     assert!(slot.login_stage(&attempt(), true).is_err());
     let dir = home(data).join(SESSION).parent().unwrap().to_owned();
-    fs::write(dir.join("client.lock"), b"fixture").unwrap();
+    write(dir.join("client.lock"), b"fixture");
+    #[cfg(unix)]
+    write(dir.join("profile.key"), [3; 32]);
     stage.tidy_stage();
     assert!(!home(data).exists());
     let stage = slot.login_stage(&attempt(), true).unwrap();
-    fs::write(dir.join("grammers.dpapi"), b"unexpected").unwrap();
+    write(dir.join(crate::profile::SESSION), b"unexpected");
     stage.tidy_stage();
     assert_eq!(fs::read(home(data).join(SESSION)).unwrap(), b"unexpected");
 }
@@ -50,13 +78,13 @@ fn restart_never_discards_unverified_or_normal_session() {
     let stage = acquire(data).login_stage(&attempt(), false).unwrap();
     assert!(verified(&db, attempt(), 42, "c".repeat(64), &stage).is_err());
     let staged = home(data).join(SESSION);
-    fs::write(&staged, b"unverified").unwrap();
+    write(&staged, b"unverified");
     assert!(verified(&db, attempt(), 42, "z".repeat(64), &stage).is_err());
     assert!(state(data).is_err());
     drop(stage);
     drop(db);
     let normal = data.join("engine-v1/1").join(SESSION);
-    fs::write(&normal, b"normal").unwrap();
+    write(&normal, b"normal");
     for _ in 0..2 {
         assert_eq!(
             state(data).unwrap(),
@@ -81,7 +109,7 @@ fn active_account_and_unsafe_file_block_discard() {
     let db = setup(data);
     let staged = home(data).join(SESSION);
     let other = data.join("fixture");
-    fs::write(&other, b"fixture").unwrap();
+    write(&other, b"fixture");
     fs::hard_link(&other, &staged).unwrap();
     assert!(discard(&db, acquire(data), attempt()).is_err());
     assert!(pending(&db).unwrap().is_some());
@@ -101,7 +129,12 @@ fn restart_after_verified_and_interrupted_move() {
         let stage = acquire(data).login_stage(&attempt(), false).unwrap();
         let staged = home(data).join(SESSION);
         let normal = data.join("engine-v1/1").join(SESSION);
-        fs::write(&staged, [7; 9000]).unwrap();
+        write(&staged, [7; 9000]);
+        write(normal.with_file_name("grammers-cooldown-ms"), b"12345");
+        write(
+            normal.with_file_name("grammers-cooldown-ms.pending"),
+            b"23456\n",
+        );
         verified(&db, attempt(), 42, "c".repeat(64), &stage).unwrap();
         drop(stage);
         assert!(discard(&db, acquire(data), attempt()).is_err());
@@ -116,6 +149,19 @@ fn restart_after_verified_and_interrupted_move() {
         assert_eq!(state(data).unwrap(), expected);
         assert_eq!(state(data).unwrap(), expected);
         assert_eq!(fs::read(&normal).unwrap(), [7; 9000]);
+        #[cfg(unix)]
+        assert_eq!(
+            fs::read(normal.with_file_name("profile.key")).unwrap(),
+            [23; 32]
+        );
+        assert_eq!(
+            fs::read(normal.with_file_name("grammers-cooldown-ms")).unwrap(),
+            b"12345"
+        );
+        assert_eq!(
+            fs::read(normal.with_file_name("grammers-cooldown-ms.pending")).unwrap(),
+            b"23456\n"
+        );
         assert!(!home(data).exists());
     }
 }
@@ -128,15 +174,17 @@ fn rejects_changed_stage_and_conflicting_normal_profile() {
     let stage = acquire(data).login_stage(&attempt(), false).unwrap();
     let staged = home(data).join(SESSION);
     let normal = data.join("engine-v1/1").join(SESSION);
-    fs::write(&staged, b"verified").unwrap();
+    write(&staged, b"verified");
     verified(&db, attempt(), 42, "c".repeat(64), &stage).unwrap();
     drop(stage);
-    fs::write(&staged, b"replaced").unwrap();
+    write(&staged, b"replaced");
     assert_eq!(state(data).unwrap()["pending"], true);
     assert_eq!(fs::read(&staged).unwrap(), b"replaced");
     assert!(!normal.exists());
-    fs::write(&staged, b"verified").unwrap();
-    fs::write(&normal, b"normal").unwrap();
+    write(&staged, b"verified");
+    write(&normal, b"normal");
+    #[cfg(unix)]
+    write(normal.with_file_name("profile.key"), [41; 32]);
     assert!(state(data).is_err());
     assert_eq!(fs::read(normal).unwrap(), b"normal");
     assert_eq!(fs::read(staged).unwrap(), b"verified");
@@ -150,7 +198,7 @@ fn missing_staged_file_is_recoverable_by_confirmation() {
     let db = setup(data);
     let stage = acquire(data).login_stage(&attempt(), false).unwrap();
     let staged = home(data).join(SESSION);
-    fs::write(&staged, b"fixture").unwrap();
+    write(&staged, b"fixture");
     verified(&db, attempt(), 42, "c".repeat(64), &stage).unwrap();
     drop(stage);
     fs::remove_file(&staged).unwrap();
@@ -159,6 +207,32 @@ fn missing_staged_file_is_recoverable_by_confirmation() {
     discard(&db, acquire(data), attempt()).unwrap();
     require_empty(&db).unwrap();
     assert!(!home(data).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn vault_key_is_bound_to_verified_attempt_and_never_overwrites_live_key() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path();
+    let db = setup(data);
+    let stage = acquire(data).login_stage(&attempt(), false).unwrap();
+    let staged = home(data).join(SESSION);
+    let key = staged.with_file_name("profile.key");
+    let live = data.join("engine-v1/1").join(SESSION);
+    let live_key = live.with_file_name("profile.key");
+    write(&staged, b"verified");
+    verified(&db, attempt(), 42, "c".repeat(64), &stage).unwrap();
+    drop(stage);
+    write(&key, [42; 32]);
+    assert_eq!(state(data).unwrap()["pending"], true);
+    assert!(!live.exists() && !live_key.exists());
+    write(&key, [23; 32]);
+    write(&live_key, [87; 32]);
+    assert!(complete(&db, acquire(data), attempt()).is_err());
+    assert!(!live.exists());
+    assert_eq!(fs::read(live_key).unwrap(), [87; 32]);
+    assert_eq!(fs::read(key).unwrap(), [23; 32]);
+    assert_eq!(db.owner().unwrap(), None);
 }
 
 #[test]

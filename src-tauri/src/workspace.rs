@@ -39,16 +39,57 @@ fn prepare_dir(path: &Path) -> Result<PathBuf> {
     if !path.is_absolute() {
         return Err("TGD_PROFILE_DIR 必须是绝对目录");
     }
-    std::fs::create_dir_all(path).map_err(|_| "隔离应用目录不可用")?;
-    path.canonicalize().map_err(|_| "无法解析隔离应用目录")
+    #[cfg(unix)]
+    {
+        crate::storage::unix::directory(path, true)
+            .map_err(|_| "应用目录不可用，请检查所有者和私有目录权限 (0700)")
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(path).map_err(|_| "隔离应用目录不可用")?;
+        path.canonicalize().map_err(|_| "无法解析隔离应用目录")
+    }
 }
 pub fn data_dir(app: &AppHandle) -> Result<PathBuf> {
     if let Some(path) = isolated_dir()? {
+        #[cfg(unix)]
+        return prepare_dir(&path);
+        #[cfg(not(unix))]
         return Ok(path);
     }
-    app.path()
+    let path = app
+        .path()
         .app_local_data_dir()
-        .map_err(|_| "本机目录不可用")
+        .map_err(|_| "本机目录不可用")?;
+    // Tauri/WebKit may create this directory with 0755 before setup. Keep
+    // credentials in a separate 0700 child instead of chmod'ing WebKit data.
+    #[cfg(unix)]
+    let path = prepare_dir(&path.join("private"))?;
+    Ok(path)
+}
+
+/// Callers supply only checked absolute media paths or numeric Telegram URLs.
+pub(crate) fn open_external(target: &std::ffi::OsStr) -> std::io::Result<()> {
+    use std::process::Command;
+    #[cfg(windows)]
+    {
+        let windows = std::env::var_os("SystemRoot").ok_or(std::io::ErrorKind::NotFound)?;
+        Command::new(PathBuf::from(windows).join("explorer.exe"))
+            .arg(target)
+            .spawn()?;
+    }
+    #[cfg(unix)]
+    {
+        #[cfg(target_os = "macos")]
+        let opener = "/usr/bin/open";
+        #[cfg(not(target_os = "macos"))]
+        let opener = "/usr/bin/xdg-open";
+        // Reap the helper and surface desktop launch failures. No shell parsing.
+        if !Command::new(opener).arg(target).status()?.success() {
+            return Err(std::io::Error::other("desktop opener failed"));
+        }
+    }
+    Ok(())
 }
 fn owner(data: &Path) -> Result<Option<(u64, String)>> {
     let path = data.join("tasks.db");
@@ -69,10 +110,32 @@ pub async fn local_owner(app: AppHandle) -> Result<Option<String>> {
     .map_err(|_| "读取本机授权失败")?
 }
 pub(crate) fn inspect(root: &Path, data: &Path) -> Result<u64> {
+    #[cfg(unix)]
+    if !root.is_absolute() || root.to_str().is_none() {
+        return Err("媒体目录必须是有效的绝对路径");
+    }
     let path = root.canonicalize().map_err(|_| "媒体目录不存在")?;
     let app = data.canonicalize().map_err(|_| "应用目录无法访问")?;
     if !path.is_dir() || path.starts_with(&app) || app.starts_with(&path) {
         return Err("请选择与应用数据分开的媒体目录");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // Catch bind mounts and case aliases on case-insensitive volumes.
+        let identity = |p: &Path| {
+            p.metadata()
+                .map(|m| (m.dev(), m.ino()))
+                .map_err(|_| "无法检查目录边界")
+        };
+        for (child, parent) in [(&path, &app), (&app, &path)] {
+            let id = identity(parent)?;
+            for ancestor in child.ancestors() {
+                if identity(ancestor)? == id {
+                    return Err("请选择与应用数据分开的媒体目录");
+                }
+            }
+        }
     }
     let free = fs2::available_space(&path).map_err(|_| "无法读取磁盘余量")?;
     let probe = path.join(format!(
@@ -110,6 +173,17 @@ pub async fn pick_root(app: AppHandle, restore: Option<bool>) -> Result<Option<V
                 return Ok(None);
             };
             folder.into_path().map_err(|_| "请选择本地目录")?
+        };
+        #[cfg(unix)]
+        let root = {
+            if !root.is_absolute() {
+                return Err("媒体目录必须是绝对路径");
+            }
+            let canonical = root.canonicalize().map_err(|_| "媒体目录不存在")?;
+            if restore == Some(true) && canonical != root {
+                return Err("媒体目录指向已改变，请重新选择");
+            }
+            canonical
         };
         let free = inspect(&root, &data)?;
         if restore != Some(true) {
@@ -429,4 +503,19 @@ fn isolated_profile_paths() {
     assert_eq!(prepare_dir(&path.join(".")).unwrap(), root);
     std::fs::write(root.join("window.json"), b"[]").unwrap();
     assert!(prepare_dir(&root.join("window.json")).is_err());
+}
+
+#[cfg(all(unix, test))]
+#[test]
+fn unix_private_profile_rejects_links_and_shared_permissions() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    let temp = tempfile::tempdir().unwrap();
+    let profile = prepare_dir(&temp.path().join("profile")).unwrap();
+    assert_eq!(profile.metadata().unwrap().mode() & 0o777, 0o700);
+    let alias = temp.path().join("alias");
+    symlink(&profile, &alias).unwrap();
+    assert!(prepare_dir(&alias).is_err());
+    assert!(inspect(&alias, &profile).is_err());
+    std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(prepare_dir(&profile).is_err());
 }

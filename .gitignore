@@ -44,6 +44,8 @@ dist-ssr
 /data/
 /tdata/
 **/engine-v1/
+**/.bot-vault/
+**/.telegram_media_downloader/
 *.pfx
 *.p12
 *.jks

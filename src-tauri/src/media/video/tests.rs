@@ -1,5 +1,5 @@
 use super::*;
-#[cfg(feature = "custom-protocol")]
+#[cfg(all(windows, feature = "custom-protocol"))]
 mod webview;
 fn request(path: &str, origin: &str) -> Request<Vec<u8>> {
     Request::builder()
@@ -14,6 +14,13 @@ fn desktop_only_numeric_ids_and_ranges() {
     assert_eq!(access(&r, true), Some((42, ORIGIN)));
     assert!(access(&r, false).is_none());
     assert!(access(&request("/42", "http://127.0.0.1"), true).is_none());
+    for invalid in [
+        "null",
+        "tauri://localhost.example",
+        "http://tauri.localhost.example",
+    ] {
+        assert!(access(&request("/42", invalid), true).is_none());
+    }
     for path in ["/0", "/-1", "/12?file=x", "/folder/a.mp4", "/01"] {
         assert!(access(&request(path, ORIGIN), true).is_none())
     }

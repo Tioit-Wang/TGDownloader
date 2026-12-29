@@ -33,23 +33,35 @@ pub(super) struct Guard<'a> {
     data: &'a Path,
     target: PathBuf,
     last: Instant,
+    space: fn(u64) -> u64,
 }
 impl<'a> Guard<'a> {
     pub(super) fn new(root: &'a Path, data: &'a Path, needed: u64) -> Result<Self> {
+        Self::with_space(root, data, needed, |free| free)
+    }
+    fn with_space(
+        root: &'a Path,
+        data: &'a Path,
+        needed: u64,
+        space: fn(u64) -> u64,
+    ) -> Result<Self> {
         let target = root.canonicalize().map_err(|_| LOST)?;
-        capacity(inspect(root, data).map_err(|_| LOST)?, needed)?;
+        let free = space(inspect(root, data).map_err(|_| LOST)?);
+        capacity(free, needed)?;
         Ok(Self {
             root,
             data,
             target,
             last: Instant::now(),
+            space,
         })
     }
     fn check(&self) -> Result<()> {
         if self.root.canonicalize().map_err(|_| LOST)? != self.target || !self.root.is_dir() {
             return Err(LOST);
         }
-        capacity(fs2::available_space(self.root).map_err(|_| LOST)?, 0)
+        let free = fs2::available_space(self.root).map_err(|_| LOST)?;
+        capacity((self.space)(free), 0)
     }
     pub(super) fn poll(&mut self) -> Result<()> {
         if self.last.elapsed() >= Duration::from_millis(500) {
@@ -72,6 +84,12 @@ impl<'a> Guard<'a> {
         }
     }
 }
+// The synthetic batch tests create only a few bytes. CI disks may have <50 GB free.
+#[cfg(test)]
+pub(super) fn test_guard<'a>(root: &'a Path, data: &'a Path, needed: u64) -> Result<Guard<'a>> {
+    Guard::with_space(root, data, needed, |_| FLOOR + 1024)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,6 +138,7 @@ mod tests {
             data: &data,
             target: root.canonicalize().unwrap(),
             last: Instant::now() - Duration::from_secs(1),
+            space: |free| free,
         };
         std::fs::rename(&root, &moved).unwrap();
         assert_eq!(guard.poll(), Err(LOST));

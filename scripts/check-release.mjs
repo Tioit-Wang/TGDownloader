@@ -47,7 +47,7 @@ const notice='licenses/THIRD-PARTY.txt';
 assert.equal(text(notice),text(join(dir,notice)));
 assert(nsi.includes('/oname=licenses\\THIRD-PARTY.txt"'));
 const bundle=join(dir,'bundle/nsis');
-const setup='TG Downloader_0.1.0_x64-setup.exe';
+const setup=`TG Downloader_${JSON.parse(text('package.json')).version}_x64-setup.exe`;
 const files=[setup,'tg-downloader.exe','tdl-rust.exe','FIRST-RUN.md',notice,...['LICENSE','LICENSE-MIT','LICENSE-APACHE'].map(f=>'licenses/tmd-grammers/'+f)];
 const sums=files.map(f=>createHash('sha256').update(readFileSync(join(f===setup?bundle:dir,f))).digest('hex')+'  '+f+'\n').join('');
 writeFileSync(join(bundle,'SHA256SUMS'),sums);

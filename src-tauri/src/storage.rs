@@ -80,6 +80,8 @@ pub mod quota;
 pub mod scan;
 pub mod schedule;
 pub mod subscriptions;
+#[cfg(unix)]
+pub(crate) mod unix;
 #[derive(Debug)]
 pub enum Error {
     Sql(rusqlite::Error),
@@ -112,6 +114,15 @@ fn connect(path: &Path) -> Result<Connection> {
     if rusqlite::version_number() < 3_051_003 {
         return Err(Error::UnsafeSqlite);
     }
+    #[cfg(unix)]
+    let mut db = {
+        let path = unix::database(path, true).map_err(|_| Error::UnsafeSqlite)?;
+        Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?
+    };
+    #[cfg(not(unix))]
     let mut db = Connection::open(path)?;
     db.busy_timeout(Duration::from_secs(5))?;
     let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;

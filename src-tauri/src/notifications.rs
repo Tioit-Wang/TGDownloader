@@ -1,5 +1,10 @@
-use crate::storage::{Result, Store};
-use std::{sync::Arc, time::Duration};
+#[cfg(any(windows, test))]
+use crate::storage::Result;
+use crate::storage::Store;
+use std::sync::Arc;
+#[cfg(windows)]
+use std::time::Duration;
+#[cfg(windows)]
 use windows::{
     Data::Xml::Dom::XmlDocument,
     UI::Notifications::{ToastNotification, ToastNotificationManager},
@@ -8,6 +13,7 @@ use windows::{
 };
 
 // One row per queue connection, independent of Bot enable/disable. Changes roll back with tasks.
+#[cfg(any(windows, test))]
 fn install(db: &Store, owner: i64) -> Result<()> {
     db.call(move|conn|{
  let tx=conn.transaction()?;
@@ -22,6 +28,7 @@ fn install(db: &Store, owner: i64) -> Result<()> {
  tx.commit()?;Ok(())
  })
 }
+#[cfg(any(windows, test))]
 fn drain(db: &Store) -> Result<Option<String>> {
     db.call(|conn| {
         let counts: [i64; 4] = conn.query_row(
@@ -48,6 +55,7 @@ fn drain(db: &Store) -> Result<Option<String>> {
     })
 }
 // Only fixed labels and integer counts from drain() are inserted into XML.
+#[cfg(windows)]
 fn show(id: &str, summary: &str) -> windows::core::Result<()> {
     let xml = XmlDocument::new()?;
     xml.LoadXml(&HSTRING::from(format!(r#"<toast><visual><binding template="ToastGeneric"><text>TG Downloader</text><text>{summary}</text></binding></visual><audio silent="true"/></toast>"#)))?;
@@ -55,6 +63,10 @@ fn show(id: &str, summary: &str) -> windows::core::Result<()> {
     toast.SetTag(&HSTRING::from("queue"))?;
     ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(id))?.Show(&toast)
 }
+// Do not install queue triggers or spawn a worker without a native toast backend.
+#[cfg(not(windows))]
+pub(crate) fn start(_db: &Arc<Store>, _owner: i64, _id: String) {}
+#[cfg(windows)]
 pub(crate) fn start(db: &Arc<Store>, owner: i64, id: String) {
     if install(db, owner).is_err() {
         eprintln!("桌面通知初始化失败");
@@ -120,6 +132,7 @@ fn committed_changes_only() {
     );
     assert!(drain(&db).unwrap().is_none());
 }
+#[cfg(windows)]
 #[test]
 #[ignore = "sends one silent Windows test notification"]
 fn native_toast() {

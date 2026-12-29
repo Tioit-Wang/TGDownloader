@@ -73,14 +73,37 @@ pub(crate) fn verify(root: &Path, row: &Value, reply: &Value) -> Result<(String,
     if reply["bytes"] != expected || reply["reused_bytes"].as_u64().is_none_or(|n| n > expected) {
         return Err("回执字节数异常");
     }
-    let path = root
-        .join(row["path"].as_str().ok_or("路径缺失")?)
-        .canonicalize()
-        .map_err(|_| "下载文件缺失")?;
-    if !path.starts_with(root.canonicalize().map_err(|_| "目录失效")?) {
+    let relative = Path::new(row["path"].as_str().ok_or("路径缺失")?);
+    if relative
+        .components()
+        .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
         return Err("文件路径越界");
     }
-    let mut file = std::fs::File::open(&path).map_err(|_| "文件不可读")?;
+    let base = root.canonicalize().map_err(|_| "目录失效")?;
+    let path = root
+        .join(relative)
+        .canonicalize()
+        .map_err(|_| "下载文件缺失")?;
+    if !path.starts_with(&base) || path == base {
+        return Err("文件路径越界");
+    }
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if path != base.join(relative) || !path.is_file() {
+            return Err("文件路径或类型异常");
+        }
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = options.read(true).open(&path).map_err(|_| "文件不可读")?;
+    if !file
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.len() == expected)
+    {
+        return Err("磁盘文件大小或 SHA-256 不匹配");
+    }
     let mut hash = Sha256::new();
     let mut bytes = 0u64;
     let mut buf = vec![0u8; 256 * 1024];
@@ -100,7 +123,7 @@ pub(crate) fn verify(root: &Path, row: &Value, reply: &Value) -> Result<(String,
     if bytes != expected || reply["sha256"].as_str() != Some(&digest) {
         return Err("磁盘文件大小或 SHA-256 不匹配");
     }
-    Ok((path.to_string_lossy().into_owned(), digest))
+    Ok((path.to_str().ok_or("文件路径编码无效")?.to_owned(), digest))
 }
 #[cfg(test)]
 fn record(db: &Store, user: u64, row: Value, receipt: Value) -> Result<()> {
@@ -235,10 +258,7 @@ pub async fn open_message(app: tauri::AppHandle, id: i64) -> Result<()> {
         let row = db.call(move |conn|Ok(conn.query_row("SELECT peer,message FROM tasks WHERE account=? AND root=? AND rowid=?",rusqlite::params![user,root,id],|r|Ok(json!({"peer":r.get::<_,i64>(0)?.to_string(),"message":r.get::<_,i64>(1)?})))?)).map_err(|_|"任务不存在")?;
         let url = message_url(&row)
             .ok_or("此来源不支持消息链接")?;
-        let windows = std::env::var_os("SystemRoot").ok_or("无法定位系统目录")?;
-        std::process::Command::new(PathBuf::from(windows).join("explorer.exe"))
-            .arg(url)
-            .spawn()
+        crate::workspace::open_external(std::ffi::OsStr::new(&url))
             .map_err(|_| "无法打开原消息")?;
         Ok(())
     })
@@ -473,6 +493,19 @@ mod tests {
         for bad in ["xyz", "ab"] {
             std::fs::write(&path, bad).unwrap();
             assert!(verify(root, &row, &reply).is_err());
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn verify_rejects_aliases_and_non_relative_receipts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let file = root.join("file.jpg");
+        std::fs::write(&file, b"abc").unwrap();
+        std::os::unix::fs::symlink(&file, root.join("alias.jpg")).unwrap();
+        let reply = json!({"bytes":3,"reused_bytes":0,"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"});
+        for path in ["alias.jpg", file.to_str().unwrap(), "sub/../file.jpg"] {
+            assert!(verify(root, &json!({"path":path,"size":3}), &reply).is_err());
         }
     }
     #[test]

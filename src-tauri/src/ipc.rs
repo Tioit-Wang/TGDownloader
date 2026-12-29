@@ -3,17 +3,19 @@
 mod router;
 use crate::profile::Profile;
 use serde_json::{Value, json};
+#[cfg(windows)]
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::{Arc, Mutex};
 use std::{
     collections::BTreeMap,
     io::{self, BufRead, BufReader, Read, Write},
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::Path,
     process::Child,
     sync::mpsc::{self, Receiver, SyncSender},
     thread,
     time::{Duration, Instant},
 };
+#[cfg(windows)]
 use windows_sys::Win32::System::JobObjects::*;
 
 const LIMIT: usize = 1048576;
@@ -43,6 +45,64 @@ pub enum Kind {
     Error,
 }
 
+// Both Unix engine modes monitor their private stdin for EOF: a crashed GUI
+// closes the only writer, cancelling login or draining outstanding IPC work.
+// Linux additionally kills the engine even if it is stuck before the handshake.
+#[cfg(unix)]
+pub(crate) fn spawn_guarded(mut command: std::process::Command) -> io::Result<Child> {
+    use std::os::unix::process::CommandExt;
+    command.process_group(0);
+    #[cfg(target_os = "macos")]
+    {
+        command.spawn()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let parent = std::process::id() as libc::pid_t;
+        // SAFETY: only raw system calls and errno access between fork and exec.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::getppid() != parent {
+                    return Err(io::Error::from_raw_os_error(libc::ESRCH));
+                }
+                Ok(())
+            });
+        }
+        // PDEATHSIG follows the spawning *thread*, not its process. A worker
+        // shared by several views must survive the original blocking-pool task.
+        type Launch = (std::process::Command, SyncSender<io::Result<Child>>);
+        static LAUNCHER: std::sync::OnceLock<Option<mpsc::Sender<Launch>>> =
+            std::sync::OnceLock::new();
+        let launcher = LAUNCHER.get_or_init(|| {
+            let (send, requests) = mpsc::channel::<Launch>();
+            thread::Builder::new()
+                .name("engine-launch".into())
+                .spawn(move || {
+                    for (mut command, reply) in requests {
+                        if let Err(mpsc::SendError(Ok(mut child))) = reply.send(command.spawn()) {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                        }
+                    }
+                })
+                .ok()?;
+            Some(send)
+        });
+        let failed = || io::Error::other("engine launcher unavailable");
+        let (reply, child) = mpsc::sync_channel(0);
+        launcher
+            .as_ref()
+            .ok_or_else(failed)?
+            .send((command, reply))
+            .map_err(|_| failed())?;
+        child.recv().map_err(|_| failed())?
+    }
+}
+
+#[cfg(windows)]
 pub fn supervise(child: &Child) -> io::Result<OwnedHandle> {
     // SAFETY: CreateJobObjectW yields an owned, non-inheritable handle. The
     // extended limit buffer and both handles remain valid for the calls.
@@ -67,17 +127,41 @@ pub fn supervise(child: &Child) -> io::Result<OwnedHandle> {
         Ok(job)
     }
 }
-struct Process(Child);
-impl Drop for Process {
-    fn drop(&mut self) {
+
+pub(crate) struct Process(pub(crate) Child, #[cfg(windows)] Option<OwnedHandle>);
+impl Process {
+    pub(crate) fn new(child: Child) -> io::Result<Self> {
+        #[cfg(windows)]
+        {
+            let mut process = Self(child, None);
+            process.1 = Some(supervise(&process.0)?);
+            Ok(process)
+        }
+        #[cfg(unix)]
+        {
+            Ok(Self(child))
+        }
+    }
+    fn stop(&mut self) {
+        #[cfg(unix)]
+        if matches!(self.0.try_wait(), Ok(None)) {
+            // SAFETY: our still-unreaped child owns the dedicated process group.
+            unsafe {
+                libc::kill(-(self.0.id() as libc::pid_t), libc::SIGKILL);
+            }
+        }
         let _ = self.0.kill();
         let _ = self.0.wait();
+    }
+}
+impl Drop for Process {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
 struct Transport {
     process: Mutex<Process>,
-    _job: OwnedHandle,
     _profile: Option<Profile>,
     tx: SyncSender<Vec<u8>>,
     router: router::Router,
@@ -108,8 +192,7 @@ impl Worker {
     fn abort(&self, error: Failure) {
         self.core.router.fail(error);
         if let Ok(mut p) = self.core.process.lock() {
-            let _ = p.0.kill();
-            let _ = p.0.wait();
+            p.stop();
         }
     }
     fn bind(&mut self, profile: Profile) {
@@ -140,16 +223,16 @@ impl Worker {
         binding: &str,
         timeout: Duration,
     ) -> Result<Self> {
-        let mut process = Process(child);
+        let mut process = Process::new(child).map_err(|_| Failure::Disconnected)?;
         if user == 0
             || !root.is_absolute()
+            || root.to_str().is_none()
             || !root.is_dir()
             || binding.len() != 64
             || !binding.bytes().all(|b| b.is_ascii_hexdigit())
         {
             return Err(Failure::InvalidRequest);
         }
-        let job = supervise(&process.0).map_err(|_| Failure::Disconnected)?;
         let mut input = process.0.stdin.take().ok_or(Failure::Disconnected)?;
         let mut output = BufReader::new(process.0.stdout.take().ok_or(Failure::Disconnected)?);
         let (tx, outbound) = mpsc::sync_channel::<Vec<u8>>(16);
@@ -205,7 +288,6 @@ impl Worker {
         }
         Ok(Self::client(Arc::new(Transport {
             process: Mutex::new(process),
-            _job: job,
             _profile: None,
             tx,
             router,

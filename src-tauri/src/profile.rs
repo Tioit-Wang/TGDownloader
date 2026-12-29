@@ -1,20 +1,70 @@
-//! Windows tdl-rust 0.7.0 resolves its account relative to USERPROFILE, not TMD_PROFILE_DIR.
+//! A slot owns its engine home. Each login attempt gets its own home and vault.
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+#[cfg(windows)]
+use std::os::windows::{fs::MetadataExt, process::CommandExt};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, ErrorKind, Read},
     num::NonZeroU64,
-    os::windows::{fs::MetadataExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
 };
 
+#[cfg(windows)]
 const REPARSE: u32 = 0x400;
+#[cfg(windows)]
 const NO_WINDOW: u32 = 0x08000000;
+#[cfg(windows)]
+pub(crate) const SESSION: &str = "grammers.dpapi";
+#[cfg(unix)]
+pub(crate) const SESSION: &str = "grammers.vault";
+const ACCOUNT: &str = ".telegram_media_downloader/default";
+#[cfg(unix)]
+const KEY: &str = "profile.key";
 
 fn reject() -> io::Error {
     io::Error::new(ErrorKind::PermissionDenied, "unsafe engine profile")
 }
 
+#[cfg(unix)]
+fn directory(path: &Path) -> io::Result<()> {
+    if crate::storage::unix::directory(path, true)? != path {
+        return Err(reject());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_private(meta: &fs::Metadata) -> io::Result<()> {
+    // SAFETY: geteuid has no arguments or preconditions.
+    if !meta.is_file()
+        || meta.uid() != unsafe { libc::geteuid() }
+        || meta.nlink() != 1
+        || meta.mode() & 0o7777 != 0o600
+    {
+        return Err(reject());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_file(path: &Path) -> io::Result<()> {
+    check_private(&path.symlink_metadata()?)
+}
+
+fn open_private(path: &Path) -> io::Result<File> {
+    check_file(path)?;
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = options.read(true).open(path)?;
+    #[cfg(unix)]
+    check_private(&file.metadata()?)?;
+    Ok(file)
+}
+
+#[cfg(windows)]
 fn directory(path: &Path) -> io::Result<()> {
     match fs::create_dir(path) {
         Ok(()) => (),
@@ -28,6 +78,7 @@ fn directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn check_file(path: &Path) -> io::Result<()> {
     let meta = path.symlink_metadata()?;
     if !meta.is_file() || meta.file_attributes() & REPARSE != 0 {
@@ -63,8 +114,30 @@ impl Profile {
         if !data.is_absolute() {
             return Err(reject());
         }
-        fs::create_dir_all(data)?;
-        directory(data)?;
+        #[cfg(windows)]
+        {
+            fs::create_dir_all(data)?;
+            directory(data)?;
+        }
+        #[cfg(unix)]
+        let data = {
+            // Avoid creating directories below a caller-supplied symlink. macOS
+            // exposes its system temporary directories through these two aliases.
+            let normalized: PathBuf = data.components().collect();
+            for part in normalized.ancestors() {
+                #[cfg(target_os = "macos")]
+                if part == Path::new("/var") || part == Path::new("/tmp") {
+                    continue;
+                }
+                match part.symlink_metadata() {
+                    Ok(m) if !m.is_dir() => return Err(reject()),
+                    Ok(_) => (),
+                    Err(e) if e.kind() == ErrorKind::NotFound => (),
+                    Err(e) => return Err(e),
+                }
+            }
+            crate::storage::unix::directory(&normalized, false)?
+        };
         let base = data.join("engine-v1");
         directory(&base)?;
         let lock = base.join("active.lock");
@@ -73,12 +146,19 @@ impl Profile {
             Err(e) if e.kind() == ErrorKind::NotFound => (),
             Err(e) => return Err(e),
         }
-        let lease = OpenOptions::new()
+        let mut options = OpenOptions::new();
+        #[cfg(unix)]
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let lease = options
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(&lock)?;
+        #[cfg(unix)]
+        check_private(&lease.metadata()?)?;
         check_file(&lock)?;
         lease.try_lock().map_err(io::Error::from)?;
         let home = base.join(slot.to_string());
@@ -113,7 +193,10 @@ impl Profile {
         self.validate()?;
         let home = self.home.join(format!("login-{attempt}"));
         if create {
+            #[cfg(windows)]
             fs::create_dir(&home)?;
+            #[cfg(unix)]
+            fs::DirBuilder::new().mode(0o700).create(&home)?;
         }
         let stage = Self {
             home,
@@ -125,20 +208,27 @@ impl Profile {
     }
 
     fn session(&self) -> PathBuf {
-        self.home
-            .join(".telegram_media_downloader/default/grammers.dpapi")
+        self.home.join(ACCOUNT).join(SESSION)
     }
 
     pub(crate) fn session_digest(&self) -> io::Result<Option<Vec<u8>>> {
         use sha2::{Digest, Sha256};
         self.validate()?;
-        let path = self.session();
-        match check_file(&path) {
+        let mut file = match open_private(&self.session()) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             status => status?,
-        }
+        };
         let mut hasher = Sha256::new();
-        let mut file = File::open(path)?;
+        #[cfg(unix)]
+        {
+            let mut key = open_private(&self.home.join(ACCOUNT).join(KEY))?;
+            if key.metadata()?.len() != 32 {
+                return Err(reject());
+            }
+            let mut bytes = [0; 32];
+            key.read_exact(&mut bytes)?;
+            hasher.update(bytes);
+        }
         let mut chunk = [0; 8192];
         let mut count = file.read(&mut chunk)?;
         if count == 0 {
@@ -152,14 +242,23 @@ impl Profile {
     }
 
     pub(crate) fn install_session(&self, stage: &Self, digest: &[u8]) -> io::Result<()> {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
         match (stage.session_digest()?, self.session_digest()?) {
             // Crash after the move, before the transaction committed.
             (None, Some(saved)) if saved == digest => return Ok(()),
             (Some(saved), None) if saved == digest => (),
             _ => return Err(reject()),
         }
+        self.publish(stage)?;
+        if self.session_digest()?.as_deref() != Some(digest) {
+            return Err(reject());
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn publish(&self, stage: &Self) -> io::Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
         let wide = |path: PathBuf| {
             path.as_os_str()
                 .encode_wide()
@@ -175,6 +274,85 @@ impl Profile {
         Ok(())
     }
 
+    #[cfg(unix)]
+    fn publish(&self, stage: &Self) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let parent = |p: &Self| {
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(p.home.join(".telegram_media_downloader"))
+        };
+        let src = parent(stage)?;
+        let dst = parent(self)?;
+        let live = self.home.join(ACCOUNT);
+        let staged = stage.home.join(ACCOUNT);
+        // Only move the engine's known files. A previous logout may have left
+        // its lock and cooldown; carry the latter forward without resetting it.
+        for entry in fs::read_dir(&staged)? {
+            let entry = entry?;
+            match entry.file_name().to_str() {
+                Some(SESSION | KEY | "client.lock") => (),
+                Some("grammers-cooldown-ms" | "grammers-cooldown-ms.pending") => {
+                    // Retry after a partial copy; the original is still live.
+                    check_file(&live.join(entry.file_name()))?;
+                    fs::remove_file(entry.path())?;
+                }
+                _ => return Err(reject()),
+            }
+        }
+        for entry in fs::read_dir(&live)? {
+            let entry = entry?;
+            match entry.file_name().to_str() {
+                Some("client.lock") => (),
+                Some("grammers-cooldown-ms" | "grammers-cooldown-ms.pending") => {
+                    let mut input = open_private(&entry.path())?.take(22);
+                    let mut output = OpenOptions::new()
+                        .create_new(true)
+                        .write(true)
+                        .mode(0o600)
+                        .open(staged.join(entry.file_name()))?;
+                    if io::copy(&mut input, &mut output)? > 21 {
+                        return Err(reject());
+                    }
+                    output.sync_all()?;
+                }
+                _ => return Err(reject()),
+            }
+        }
+        File::open(&staged)?.sync_all()?;
+        // Atomically exchange both vault files together. Both parents are held
+        // by descriptor and the exclusive lease covers checks through DB commit.
+        // SAFETY: valid directory descriptors and static NUL-terminated basenames.
+        let name = c"default".as_ptr();
+        #[cfg(target_os = "linux")]
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                src.as_raw_fd(),
+                name,
+                dst.as_raw_fd(),
+                name,
+                libc::RENAME_EXCHANGE,
+            )
+        };
+        #[cfg(target_os = "macos")]
+        let rc = unsafe {
+            libc::renameatx_np(
+                src.as_raw_fd(),
+                name,
+                dst.as_raw_fd(),
+                name,
+                libc::RENAME_SWAP,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        dst.sync_all()?;
+        src.sync_all()
+    }
+
     pub(crate) fn tidy_stage(&self) {
         // Best effort only: never recursively delete unknown files.
         let parent = self.home.join(".telegram_media_downloader");
@@ -182,6 +360,16 @@ impl Profile {
         let lock = dir.join("client.lock");
         if self.validate().is_err() {
             return;
+        }
+        #[cfg(unix)]
+        if self
+            .session()
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == ErrorKind::NotFound)
+        {
+            for name in [KEY, "grammers-cooldown-ms", "grammers-cooldown-ms.pending"] {
+                let _ = remove_private(&dir.join(name));
+            }
         }
         if check_file(&lock).is_ok() {
             let _ = fs::remove_file(lock);
@@ -193,21 +381,33 @@ impl Profile {
 
     pub(crate) fn forget_login(&self) -> io::Result<()> {
         self.validate()?;
-        let dir = self.home.join(".telegram_media_downloader/default");
+        let dir = self.home.join(ACCOUNT);
         // Keep the platform cooldown and never touch a download path.
         for name in [
-            "grammers.dpapi",
+            SESSION,
+            #[cfg(unix)]
+            KEY,
             "grammers-peers.dpapi",
             "grammers-media.dpapi",
             "grammers-salts.dpapi",
         ] {
-            let path = dir.join(name);
-            match check_file(&path) {
-                Ok(()) => fs::remove_file(path)?,
-                Err(e) if e.kind() == ErrorKind::NotFound => (),
-                Err(e) => return Err(e),
+            remove_private(&dir.join(name))?;
+        }
+        // These bounded encrypted preview slots are scoped to the old login.
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            if let Some(slot) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_prefix(".preview-v1-"))
+                && slot.len() == 3
+                && u16::from_str_radix(slot, 16).is_ok_and(|n| n < 512)
+            {
+                remove_private(&entry.path())?;
             }
         }
+        #[cfg(unix)]
+        File::open(dir)?.sync_all()?;
         Ok(())
     }
 
@@ -216,17 +416,35 @@ impl Profile {
             return Err(reject());
         }
         self.validate()?;
-        Command::new(exe)
+        let mut command = Command::new(exe);
+        #[cfg(windows)]
+        command
             .creation_flags(NO_WINDOW)
+            .env_remove("TMD_PROFILE_DIR")
+            .env_remove("TMD_KEY_FILE");
+        #[cfg(unix)]
+        {
+            let account = self.home.join(ACCOUNT);
+            command
+                .env("TMD_PROFILE_DIR", &account)
+                .env("TMD_KEY_FILE", account.join(KEY));
+        }
+        command
             .current_dir(&self.home)
             .env("USERPROFILE", &self.home)
             .env("HOME", &self.home)
-            .env_remove("TMD_PROFILE_DIR")
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            command.spawn()
+        }
+        #[cfg(unix)]
+        {
+            crate::ipc::spawn_guarded(command)
+        }
     }
 
     pub fn login(&self, exe: &Path) -> io::Result<Child> {
@@ -253,6 +471,14 @@ impl Profile {
                 &self.tuning.bps.to_string(),
             ],
         )
+    }
+}
+
+fn remove_private(path: &Path) -> io::Result<()> {
+    match check_file(path) {
+        Ok(()) => fs::remove_file(path),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
 }
 
