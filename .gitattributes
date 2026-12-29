@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.ico binary
+*.png binary
+*.icns binary
+# Preserve the exact upstream license bodies hashed by scripts/notices.mjs.
+licenses/THIRD-PARTY.txt whitespace=-trailing-space

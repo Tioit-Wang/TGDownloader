@@ -1,0 +1,4 @@
+[
+  "binding", "identity", "history", "messages", "album", "download", "cancel",
+  "status", "dialogs", "cleanup", "byte_pacing_v1", "byte_pacing_unlimited_v1", "video_part", "media_cover"
+]

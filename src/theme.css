@@ -1,0 +1,221 @@
+/*
+ * TG Downloader 设计契约（0.2）
+ * - 名称：TG Downloader；桌面入口为本地 React + WebView2，无外部字体与 CDN。
+ * - 字体：Segoe UI Variable / Segoe UI / Microsoft YaHei UI；数据与代码使用等宽字体。
+ * - 间距与圆角：4/8px 节奏；小控件 6–8px，卡片 12px，大容器 16–22px。
+ * - 色彩：青绿色强调色 + 语义色（成功/警告/错误/信息/中性），全部通过 CSS 变量切换明暗。
+ * - 明暗：默认跟随系统；用户选择写入 localStorage（仅点击时写入，不在加载时创建存储）。
+ * - 动效：仅状态反馈；120–180ms ease-out；prefers-reduced-motion 下关闭位移和动画。
+ */
+:root{
+  color-scheme:light;
+  --font-sans:"Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif;
+  --font-mono:"Cascadia Mono","Cascadia Code",Consolas,SFMono-Regular,monospace;
+  --text-xs:11px;
+  --text-sm:12px;
+  --text-md:13px;
+  --text-base:15px;
+  --text-lg:18px;
+  --text-xl:24px;
+  --text-hero:clamp(23px,3vw,34px);
+  --space-1:4px;
+  --space-2:8px;
+  --space-3:12px;
+  --space-4:16px;
+  --space-5:20px;
+  --space-6:24px;
+  --space-8:32px;
+  --radius-sm:6px;
+  --radius-md:8px;
+  --radius-lg:12px;
+  --radius-xl:16px;
+  --radius-card:22px;
+  --radius-pill:999px;
+  --ease-out:cubic-bezier(.2,.8,.2,1);
+  --dur-fast:120ms;
+  --dur:180ms;
+
+  --bg:#f3f6fa;
+  --surface:#ffffff;
+  --surface-muted:#f8fbfd;
+  --surface-tint:#f3f8fa;
+  --surface-hover:#eef4f8;
+  --surface-active:#e9f2f6;
+  --surface-input:#fbfcfe;
+  --surface-code:#eef3f8;
+  --surface-disabled:#f0f3f6;
+  --surface-selected:#f2fbf9;
+
+  --ink:#172e47;
+  --ink-soft:#334d63;
+  --ink-input:#193850;
+  --ink-muted:#51677a;
+  --ink-faint:#5f7387;
+  --on-accent:#ffffff;
+
+  --line:#dfe7ef;
+  --line-strong:#cbd6e1;
+  --line-hover:#aebfce;
+  --line-subtle:#d8e3ec;
+
+  --accent:#087868;
+  --accent-strong:#07695e;
+  --accent-ink:#07695e;
+  --accent-ink-strong:#05564d;
+  --accent-soft:#e4f4ef;
+  --accent-soft-strong:#e0f4f0;
+  --accent-line:#a9ddd4;
+  --accent-line-strong:#7cc9be;
+  --accent-tint:#f4fbf9;
+  --progress-track:#d9ebe7;
+
+  --danger:#a03924;
+  --danger-soft:#fbece8;
+  --danger-line:#edc4ba;
+  --danger-line-strong:#d69a8e;
+  --danger-hover:#8a2f1c;
+  --danger-soft-strong:#f3d6cf;
+
+  --warn:#7a5200;
+  --warn-soft:#fdf3dd;
+  --warn-line:#f0d59a;
+  --warn-soft-strong:#fff2cf;
+  --warn-hover-bg:#ffe9b5;
+  --warn-hover-line:#d9ad55;
+  --warn-hover:#7a4600;
+
+  --info:#1f5f8b;
+  --info-soft:#e7f1f8;
+  --info-line:#bdd7ea;
+
+  --neutral:#41586e;
+  --neutral-soft:#eef3f8;
+  --neutral-line:#d8e3ec;
+  --neutral-muted:#5b6c7c;
+  --neutral-soft-muted:#f0f3f6;
+  --neutral-line-muted:#dce4eb;
+
+  --focus:#0f8f7f;
+  --focus-hero:#7ee3d4;
+  --focus-glow:rgba(8,120,104,.16);
+
+  --hero-from:#133852;
+  --hero-to:#104e55;
+  --hero-ink:#ffffff;
+  --hero-muted:#c6dce5;
+  --hero-tag:#8de1cb;
+  --hero-line:#80bdb6;
+
+  --thumb-bg:#e8eef4;
+  --thumb-error-bg:#eef3f7;
+  --thumb-pending:#8fa3b5;
+  --skeleton-base:#e6edf3;
+  --skeleton-highlight:#f4f8fb;
+  --empty-icon-bg:#e8f1f6;
+  --empty-icon-ink:#5c7b92;
+  --error-input-bg:#fff9f7;
+  --error-input-line:#c97a68;
+
+  --shadow-card:0 12px 50px rgba(23,57,87,.06);
+  --shadow-sm:0 2px 6px rgba(20,51,75,.09);
+  --shadow-md:0 6px 18px rgba(23,57,87,.08);
+  --shadow-pop:0 10px 28px rgba(16,40,59,.21);
+  --shadow-dialog:0 24px 70px rgba(6,20,32,.4);
+  --shadow-thumb:0 2px 8px rgba(16,47,68,.2);
+  --scrim:rgba(6,20,32,.7);
+}
+
+:root[data-theme="dark"]{
+  color-scheme:dark;
+  --bg:#0b131b;
+  --surface:#121d27;
+  --surface-muted:#0e1821;
+  --surface-tint:#162430;
+  --surface-hover:#1b2c3a;
+  --surface-active:#1e3241;
+  --surface-input:#0d1720;
+  --surface-code:#172631;
+  --surface-disabled:#182430;
+  --surface-selected:#0f2c2a;
+
+  --ink:#e6f0f7;
+  --ink-soft:#c3d4e0;
+  --ink-input:#e6f0f7;
+  --ink-muted:#a5b8c8;
+  --ink-faint:#8ea3b4;
+  --on-accent:#ffffff;
+
+  --line:#243545;
+  --line-strong:#354a5d;
+  --line-hover:#4b6982;
+  --line-subtle:#2a3d4e;
+
+  --accent:#0c8274;
+  --accent-strong:#0a6e62;
+  --accent-ink:#6fe0ce;
+  --accent-ink-strong:#9bf0e2;
+  --accent-soft:#10312e;
+  --accent-soft-strong:#113a36;
+  --accent-line:#1f5c54;
+  --accent-line-strong:#2e8b7e;
+  --accent-tint:#0e2826;
+  --progress-track:#1a3d39;
+
+  --danger:#ffa08b;
+  --danger-soft:#3a1f1a;
+  --danger-line:#70402f;
+  --danger-line-strong:#8e5443;
+  --danger-hover:#ffc0b0;
+  --danger-soft-strong:#4b2a23;
+
+  --warn:#f1c56d;
+  --warn-soft:#382c14;
+  --warn-line:#6a5326;
+  --warn-soft-strong:#423416;
+  --warn-hover-bg:#4e3d19;
+  --warn-hover-line:#8b6c2f;
+  --warn-hover:#ffdb9a;
+
+  --info:#93cbf2;
+  --info-soft:#122b3c;
+  --info-line:#28526f;
+
+  --neutral:#b9cbd9;
+  --neutral-soft:#192a37;
+  --neutral-line:#2c4154;
+  --neutral-muted:#9eb1c1;
+  --neutral-soft-muted:#1a2834;
+  --neutral-line-muted:#2b3d4d;
+
+  --focus:#6ee7d6;
+  --focus-hero:#8af0e1;
+  --focus-glow:rgba(111,224,206,.2);
+
+  --hero-from:#0b2534;
+  --hero-to:#0d3a40;
+  --hero-ink:#f2f8fc;
+  --hero-muted:#b9d2dc;
+  --hero-tag:#8ae3d1;
+  --hero-line:#5e9993;
+
+  --thumb-bg:#172633;
+  --thumb-error-bg:#14212d;
+  --thumb-pending:#7e95a8;
+  --skeleton-base:#1a2a38;
+  --skeleton-highlight:#24394b;
+  --empty-icon-bg:#192d3c;
+  --empty-icon-ink:#8fb2c9;
+  --error-input-bg:#2a1a17;
+  --error-input-line:#a85a4a;
+
+  --shadow-card:0 12px 50px rgba(0,0,0,.42);
+  --shadow-sm:0 2px 6px rgba(0,0,0,.35);
+  --shadow-md:0 6px 18px rgba(0,0,0,.38);
+  --shadow-pop:0 12px 30px rgba(0,0,0,.55);
+  --shadow-dialog:0 24px 70px rgba(0,0,0,.65);
+  --shadow-thumb:0 2px 8px rgba(0,0,0,.45);
+  --scrim:rgba(2,8,12,.72);
+}
+
+[hidden]{display:none!important}
+::selection{background:var(--accent);color:var(--on-accent)}

@@ -1,0 +1,14 @@
+{
+  "bundle": {
+    "resources": {
+      "../target/engine/release/tdl-rust.exe": "tdl-rust.exe",
+      "../licenses/tmd-grammers/": "licenses/tmd-grammers/",
+      "../licenses/THIRD-PARTY.txt": "licenses/THIRD-PARTY.txt",
+      "../docs/FIRST-RUN.md": "FIRST-RUN.md"
+    },
+    "windows": {
+      "webviewInstallMode": { "type": "downloadBootstrapper", "silent": true },
+      "nsis": { "installMode": "currentUser", "languages": ["SimpChinese", "English"] }
+    }
+  }
+}
