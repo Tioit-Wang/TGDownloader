@@ -39,6 +39,15 @@ try {
   checkout(source,'3af9f4113ddbdf36b68f7b5b08ba999a089813c5','');
   checkout(join(source,'third_party/grammers'),'52cb7034be37b3f346738eb0bba898f901372ad9','third_party/grammers');
   const build=join(work,'build');
+  // Keep the checkpoint alive with the verifier's returned file. When the
+  // awaiting future is cancelled, Tokio may drop the result after the closure
+  // exits. Drop the file first so drain_output cannot wake a retry too early.
+  modify('src/transfer.rs', [
+    ['            check(digest)?;\n            Ok((file, Some(digest), start.elapsed()))',
+     '            check(digest)?;\n            Ok((file, Some(digest), start.elapsed(), checkpoint_guard))'],
+    ['        .map_err(|_| "read_result")??\n    } else {\n        (file, None, Duration::ZERO)',
+     '        .map_err(|_| "read_result")?\n        .map(|(file, digest, elapsed, _guard)| (file, digest, elapsed))?\n    } else {\n        (file, None, Duration::ZERO)'],
+  ]);
   copyFileSync(new URL('../engine/dialogs.rs',import.meta.url),join(build,'src/user/dialogs.rs'));
   copyFileSync(new URL('../engine/pace.rs',import.meta.url),join(build,'src/ipc/pace.rs'));
   copyFileSync(new URL('../engine/poster.rs',import.meta.url),join(build,'src/user/poster.rs'));

@@ -77,7 +77,9 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     env:
-      RUST_TEST_THREADS: '2'
+      # On Darwin, parallel process-spawning fixtures can transiently inherit
+      # another test's listener or flock. Keep concurrency inside each test.
+      RUST_TEST_THREADS: ${{ matrix.bundle == 'dmg' && '1' || '2' }}
       CARGO_INCREMENTAL: '0'
       CARGO_TERM_COLOR: always
       CARGO_PROFILE_RELEASE_LTO: thin

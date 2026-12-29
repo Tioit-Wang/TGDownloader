@@ -196,7 +196,10 @@ async fn read_only_shutdown_rebind() {
             response.status(),
             Code::NOT_FOUND | Code::METHOD_NOT_ALLOWED
         ));
+        // Drain the body before shutting down the listener, even for 404/405.
+        response.bytes().await.unwrap();
     }
+    drop(c);
     let active = db.claim_next(42, "root".into()).unwrap().unwrap();
     s.stop().await;
     let _rebound = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
