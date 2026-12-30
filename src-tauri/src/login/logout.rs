@@ -190,7 +190,7 @@ fn unmatched(c: &Connection, slot: &Profile, attempt: &str) -> Result<bool> {
 fn state(data: &Path) -> std::result::Result<Value, &'static str> {
     let path = data.join("tasks.db");
     if !path.try_exists().map_err(|_| "无法检查数据库")? {
-        return Ok(json!({"user":null,"proxy":null,"pending":false}));
+        return Ok(json!({"user":null,"proxy":crate::proxy::DEFAULT_PROXY,"pending":false}));
     }
     let db = Store::open(&path).map_err(|_| "数据库不可用")?;
     let mut unfinished = false;
@@ -217,7 +217,11 @@ fn state(data: &Path) -> std::result::Result<Value, &'static str> {
         if tx.query_row("SELECT count(*)>1 FROM active_accounts",[],|r| r.get::<_,bool>(0))? {
             return Err(Error::WrongAccount);
         }
-        let proxy = owner.and_then(|(_,port)| port).filter(|p| (1..=65535).contains(p)).map(|p|format!("127.0.0.1:{p}"));
+        let proxy = match owner.and_then(|(_, port)| port) {
+            None => crate::proxy::DEFAULT_PROXY.to_owned(),
+            Some(port @ 1..=65535) => format!("127.0.0.1:{port}"),
+            Some(_) => return Err(Error::WrongAccount),
+        };
         Ok(json!({"user":owner.map(|(u,_)|u.to_string()),"proxy":proxy,"pending":unfinished && owner.is_none()}))
     }).map_err(|_| "无法确认账号与代理，请重新检查")
 }
@@ -298,7 +302,9 @@ pub async fn save_proxy(
     tauri::async_runtime::spawn_blocking(move || {
         let data = crate::workspace::data_dir(&app)?;
         let db = Store::open(&data.join("tasks.db")).map_err(|_| "数据库不可用")?;
-        update_proxy(&db, account, &proxy)
+        let saved = update_proxy(&db, account, &proxy)?;
+        crate::links::discovery::watch::stop_all();
+        Ok(saved)
     })
     .await
     .map_err(|_| "保存代理线程异常")?

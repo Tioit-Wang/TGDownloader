@@ -68,6 +68,12 @@ secrets.*
 # Local planning and test evidence (not product documentation)
 /PLAN.md
 /TODO.md
+/v1.1/PLAN.md
+/v1.1/TODO.md
+/v1.1/tasks/
+/v1.1/AI-DEVELOPMENT.md
+/v1.1/AI-NOTE.md
+/v1.1/process/
 /docs/evidence/
 /docs/REVIEW-VERIFICATION.md
 /docs/MEDIA-PLAN.md

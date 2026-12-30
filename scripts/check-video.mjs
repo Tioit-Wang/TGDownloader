@@ -8,9 +8,9 @@ import assert from 'node:assert/strict';
 const exe=['C:/Program Files/Google/Chrome/Application/chrome.exe','C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'].find(existsSync);
 assert(exe);
 const profile=mkdtempSync(join(process.env.PI_SCRATCH_DIR||tmpdir(),'video-'));
-const server=await createServer({configFile:false,optimizeDeps:{entries:['src/main.tsx']},esbuild:{jsx:'automatic'},server:{host:'127.0.0.1',port:0,watch:null,hmr:false}});
+const server=await createServer({configFile:false,envDir:false,optimizeDeps:{entries:['src/main.tsx']},esbuild:{jsx:'automatic'},server:{host:'127.0.0.1',port:0,watch:null,hmr:false}});
 await server.listen();
-const browser=spawn(exe,['--headless=new','--disable-background-networking','--no-first-run','--disable-extensions','--remote-debugging-port=0',`--user-data-dir=${profile}`,'about:blank'],{stdio:['ignore','ignore','pipe']});
+const browser=spawn(exe,['--headless=new','--disable-background-networking','--disable-sync','--disable-component-update','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1','--no-first-run','--disable-extensions','--remote-debugging-port=0',`--user-data-dir=${profile}`,'about:blank'],{stdio:['ignore','ignore','pipe']});
 let ws;
 const deadline=setTimeout(()=>{browser.kill();process.exit(1)},50000);
 try{
@@ -19,32 +19,160 @@ try{
  ws=new WebSocket(page.webSocketDebuggerUrl);await once(ws,'open');let id=0;
  const send=(method,params={})=>new Promise((resolve,reject)=>{const key=++id;function read(e){const m=JSON.parse(e.data);if(m.id===key){ws.removeEventListener('message',read);if(m.error)reject(Error(m.error.message));else resolve(m.result)}}ws.addEventListener('message',read);ws.send(JSON.stringify({id:key,method,params}))});
  await send('Page.enable');
- const loaded=new Promise(ok=>ws.addEventListener('message',e=>{if(JSON.parse(e.data).method==='Page.loadEventFired')ok()}));
- await send('Page.navigate',{url:server.resolvedUrls.local[0]+'src/desktop.ts?raw'});await loaded;
- const test=process.argv.includes('--queue')?(await import('./queue-fixture.mjs')).default:fixture;
- const result=await send('Runtime.evaluate',{awaitPromise:true,userGesture:true,returnByValue:true,expression:`(${test.toString()})()`});
+ console.log('Browser',(await send('Browser.getVersion')).product);
+ async function navigate(phase){
+   const loaded=new Promise(ok=>{function read(e){if(JSON.parse(e.data).method==='Page.loadEventFired'){ws.removeEventListener('message',read);ok()}}ws.addEventListener('message',read)});
+   await send('Page.navigate',{url:server.resolvedUrls.local[0]+'src/desktop.ts?raw&phase='+phase});await loaded;
+ }
+ const native=process.argv.includes('--native-buffer');
+ const test=native?(await import('./check-native-buffer.mjs')).default:process.argv.includes('--queue')?(await import('./queue-fixture.mjs')).default:fixture;
+ if(test===fixture)for(const phase of ['cold','reopen','cleaned']){
+   await navigate(phase);
+   const checked=await send('Runtime.evaluate',{awaitPromise:true,returnByValue:true,expression:`(${retention.toString()})('${phase}',${previewIPC.toString()})`});
+   assert(!checked.exceptionDetails,checked.exceptionDetails?.exception?.description||'retention error');
+   console.log('PREVIEW_ASSERT',phase,checked.result.value);
+   console.log('UI_ASSERT '+JSON.stringify({phase,...checked.result.value}));
+ }
+ await navigate('suite');
+ const result=await send('Runtime.evaluate',{awaitPromise:true,userGesture:true,returnByValue:true,expression:`(${test.toString()})(${test===fixture?previewIPC.toString():''})`});
  assert(!result.exceptionDetails,result.exceptionDetails?.exception?.description||'browser error');
- console.log(test===fixture?'PASS Chrome synthetic silent WebM:':'PASS Chrome queue:',result.result.value);
+ const suite=native?'native-buffer':test===fixture?'video':'queue';
+ console.log('PASS Chrome '+suite+':',result.result.value);
+ console.log('UI_ASSERT '+JSON.stringify({suite,result:result.result.value}));
 }finally{
  clearTimeout(deadline);if(ws?.readyState===1)ws.send(JSON.stringify({id:9999,method:'Browser.close'}));else browser.kill();
  if(browser.exitCode===null)await once(browser,'exit');ws?.close();await server.close();rmSync(profile,{recursive:true,force:true,maxRetries:3});
 }
-async function fixture(){
+// Simulate only the native boundary. The real desktop.ts adapters must send
+// flat account/root parameters. Like preview_ref, the key does not include root.
+function previewIPC(){
+ const stats={reads:0,writes:0,plans:0,confirmed:0,invalid:0};
+ const entries=()=>Object.keys(sessionStorage).filter(id=>id.startsWith('preview:'));
+ window.__TAURI_INTERNALS__={invoke:async(command,{account,root,key,value,scope,token})=>{
+   const invalid=()=>{stats.invalid++;(stats.invalidCommands??=[]).push(command);throw Error('invalid preview IPC')};
+   const roots={'42':['test-root','other'],'43':['test-root'],'test-user':['demo-root'],'84':['simultaneous']};
+   if(!roots[account]?.includes(root))return invalid();
+   if(command==='preview_cleanup'){
+     if(account!=='42'||root!=='test-root'||scope.peer!=='local'||scope.categories.join()!=='cover')return invalid();
+     const ids=entries().filter(id=>{const [owner,k]=JSON.parse(id.slice(8));return owner===account&&k.peer===scope.peer&&scope.categories.includes(k.category)});
+     const result={count:ids.length,bytes:ids.reduce((n,id)=>n+atob(sessionStorage.getItem(id).split(',')[1]).length,0),busy:0,token:'fixture-confirm'};
+     stats.selectedBytes=result.bytes;
+     if(token===undefined)stats.plans++;
+     else{
+       if(!stats.plans||token!==result.token)return invalid();
+       stats.confirmed++;ids.forEach(id=>sessionStorage.removeItem(id));
+     }
+     return result;
+   }
+   if(command!=='preview_cache'||!key?.peer||!key.resource||key.variant!=='jpeg'||!['photo','cover'].includes(key.category))return invalid();
+   const id='preview:'+JSON.stringify([account,key]);
+   if(value===undefined)stats.reads++;
+   else{
+     if(!value.startsWith('data:image/jpeg;base64,'))return invalid();
+     stats.writes++;sessionStorage.setItem(id,value);
+   }
+   return sessionStorage.getItem(id);
+ }};
+ return stats;
+}
+
+async function retention(phase,install){
+ const {desktop}=await import('/src/desktop.ts');
+ const {configurePreviewStore,previewSession}=await import('/src/previewStore.ts');
+ const {cache,coverKey}=await import('/src/Cover.tsx');
+ const {remember,snapshot}=await import('/src/browseCache.ts');
+ const stats=install(),ctx={account:'42',root:'test-root'},warnings=[];
+ const check=(ok,label)=>{if(!ok)throw Error(phase+': '+label)};
+ const scope=({account,root})=>JSON.stringify([account,root]);
+ const register=(workspace=ctx)=>configurePreviewStore({...workspace,onWarning:m=>warnings.push(m)});
+ let revoke=register();
+ const local=n=>'local-video-v1:'+n.toString(16).padStart(64,'0');
+ const snap=n=>JSON.stringify(['browse-v2',ctx.account,ctx.root,String(-n)]);
+ const groupList=JSON.stringify(['groups',ctx.account,ctx.root]);
+ const jpeg=(n,size=16)=>{
+   const canvas=document.createElement('canvas');canvas.width=canvas.height=size;
+   const c=canvas.getContext('2d');c.fillStyle=`rgb(${n*5},20,70)`;c.fillRect(0,0,size,size);
+   c.fillStyle='white';for(let x=5;x<size;x+=7)c.fillRect(x,0,2,size);
+   return canvas.toDataURL('image/jpeg');
+ };
+ const a=1,b=2,c=3,d=4,small=jpeg(a,4),large=jpeg(d,128);
+ check(small.length<jpeg(a).length&&large.length>jpeg(d).length,'invalid size fixture');
+ const expected=n=>n===a?small:n===d?large:jpeg(n);
+ const write=async(n,value)=>check(await cache(local(n),value)===value,'write '+n);
+ const verify=async(n,value)=>check(await cache(local(n))===value,'read '+n);
+ const row={peer:'-7',message_id:7,media_id:'document:7',size:100,kind:'video'};
+ const remote=workspace=>({peer:row.peer,resource:coverKey(scope(workspace),row),category:'cover',variant:'jpeg'});
+ const group=remote(ctx),other={account:'43',root:ctx.root};
+ const photo={...group,category:'photo',peer:'local',resource:local(1)};
+ const now=Date.now;
+ try{
+   Date.now=()=>100+(phase==='cold'?0:8*86400000);
+   if(phase==='cold'){
+     // The historical same-ms access order, shrink and growth now require
+     // every other entry to survive. No capacity or age based eviction.
+     await write(a,jpeg(a));await write(b,jpeg(b));await verify(a,jpeg(a));await write(c,jpeg(c));
+     for(const n of [b,a,c])await verify(n,jpeg(n));
+     await write(a,small);await write(d,jpeg(d));
+     for(const n of [c,a,b,d])await verify(n,n===a?small:jpeg(n));
+     await write(d,large);
+     for(const n of [a,b,c,d])await verify(n,expected(n));
+     for(let n=5;n<=45;n++)await write(n,expected(n));
+     check(await remember(groupList,[{id:row.peer}]),'seed group list');
+     for(let n=1;n<=45;n++)check(await remember(snap(n),{n}),'snapshot write');
+     check(await previewSession(scope(ctx)).cache(group,jpeg(47))===jpeg(47),'group write');
+     check(await previewSession(scope(ctx)).cache(photo,jpeg(48))===jpeg(48),'photo write');
+     check(await remember(groupList,[]),'clear group list');
+     const sibling={...ctx,root:'other'};
+     revoke();revoke=register(sibling);
+     check(!previewSession(scope(ctx))&&remote(sibling).resource!==group.resource,'directory identity');
+     check(await previewSession(scope(sibling)).cache(remote(sibling))===undefined,'cross-directory hit');
+     revoke();revoke=register(other);await verify(a,undefined);await write(a,jpeg(8));
+     revoke();revoke=register();
+   }
+   if(phase==='reopen')check(await remember(snap(46),{n:46}),'write after 8 days');
+   const cleared=phase==='cleaned';
+   check((await snapshot(groupList))?.value.length===0,'group list restored');
+   let frames=0,snapshots=0;
+   for(let n=1;n<=45;n++){
+     await verify(n,cleared?undefined:expected(n));
+     const entry=await snapshot(snap(n));
+     check(cleared&&n===1?entry===undefined:entry?.value.n===n&&entry.at===100,'snapshot '+n);
+     if(!cleared)frames++;
+     if(entry)snapshots++;
+   }
+   if(phase==='reopen'){
+     const selection={peer:'local',categories:['cover']};
+     const plan=await desktop.previewCleanup(ctx,selection);
+     const bytes=Array.from({length:45},(_,i)=>atob(expected(i+1).split(',')[1]).length).reduce((a,b)=>a+b);
+     check(plan.count===45&&plan.bytes===bytes&&!plan.busy&&plan.token&&stats.plans===1&&!stats.confirmed,'cleanup plan');
+     for(let n=1;n<=45;n++)await verify(n,expected(n));
+     const result=await desktop.previewCleanup(ctx,selection,plan.token);
+     check(stats.confirmed===1&&result.count===45&&result.bytes===bytes,'confirmation');
+     for(let n=1;n<=45;n++){
+       await verify(n,undefined);
+       check((await snapshot(snap(n)))?.value.n===n,'preview cleanup deleted snapshot '+n);
+     }
+     check(await remember(snap(1))&&!await snapshot(snap(1)),'explicit snapshot delete');
+   }
+   check(await previewSession(scope(ctx)).cache(group)===jpeg(47),'unselected group lost');
+   check(await previewSession(scope(ctx)).cache(photo)===jpeg(48),'unselected category lost');
+   if(phase!=='cold')check((await snapshot(snap(46)))?.value.n===46,'new snapshot lost');
+   revoke();revoke=register(other);await verify(a,jpeg(8));
+   check(!warnings.length&&!stats.invalid&&stats.writes===(phase==='cold'?50:0),'unexpected IPC or warning');
+   check(stats.confirmed===(phase==='reopen'?1:0)&&stats.plans===stats.confirmed,'unsolicited cleanup');
+   return {...stats,framesOnLoad:frames,originalSnapshotsOnLoad:snapshots,isolated:true};
+ }finally{Date.now=now;revoke()}
+}
+
+async function fixture(install){
  const React=window.React=(await import('/node_modules/.vite/deps/react.js')).default;
  const {createRoot}=(await import('/node_modules/.vite/deps/react-dom_client.js')).default;
  const {desktop}=await import('/src/desktop.ts');const {default:Library}=await import('/src/MediaLibrary.tsx');
- const {cache}=await import('/src/Cover.tsx');
- const now=Date.now;
- try {
-   Date.now=()=>100;
-   const access=(key,value)=>cache(key,value,8);
-   await access('a','aa');await access('b','bb');await access('a');await access('c','cc');
-   if(await access('b')!==undefined||await access('a')!=='aa')throw Error('same-ms LRU eviction');
-   await access('a','a');await access('d','d');
-   if(await access('c')!=='cc')throw Error('replacement size overcounted');
-   await access('d','dddd');
-   if(await access('a')||await access('c')||await access('d')!=='dddd')throw Error('multi-row eviction');
- } finally {Date.now=now}
+ const {configurePreviewStore}=await import('/src/previewStore.ts');
+ const stats=install();
+ const register=()=>configurePreviewStore({account:'test-user',root:'demo-root'});
+ let revoke=register();
+ // BEGIN WEBVIEW VP8 FIXTURE
  const canvas=document.createElement('canvas'),ctx=canvas.getContext('2d');
  // Assemble a deterministic one-second WebM without relying on headless MediaRecorder.
  const element=(id,...parts)=>{
@@ -70,6 +198,7 @@ async function fixture(){
  const tracks=element([22,84,174,107],element([174],element([215],[1]),element([115,197],[1]),element([131],[1]),element([134],text('V_VP8')),element([224],element([176],[1,44]),element([186],[150]))));
  const cluster=element([31,67,182,117],element([231],[0]),...blocks);
  const chunks=[new Blob([new Uint8Array([...header,...element([24,83,128,103],info,tracks,cluster)])])];
+ // END WEBVIEW VP8 FIXTURE
  const urls=[null,URL.createObjectURL(new Blob(chunks,{type:'video/webm'})),URL.createObjectURL(new Blob(['bad'],{type:'video/webm'}))];
  const calls=[],pages=[];
  Object.assign(desktop,{available:()=>true,videoUrl:id=>urls[id===9000?1:3-id],mediaAction:async(id,action)=>calls.push([id,action]),mediaPage:async({before})=>{
@@ -99,12 +228,37 @@ async function fixture(){
   let stopped=false;try{mergePage(gap,{rows:[],next},89)}catch{stopped=true}
   if(!stopped)throw Error('cursor did not stop '+next);
  }
- Object.assign(desktop,{mediaGroups:async()=>[],preview:async({before})=>{if(offline)throw Error('offline');return before?page(before-1,null):page(newest,newest-31)},stream:async(_proxy,_row,close)=>{if(close)closed++;return 9000}});
+ const recorded=new Map();
+ const annotate=r=>({...r,catalog:{version:r.media_id,remote:'normal',local:'none',versions:1,item:0,category:r.kind??'video'}});
+ let cursor=null,gaps=[];
+ function commit(batch,next,gap=false){
+   for(const r of batch.rows)recorded.set(r.message_id,annotate(r));
+   cursor=next;gaps=gap?[{lo:66,hi:next-1}]:[];
+   return batch;
+ }
+ // FeedReady now reads first-index counts independently of the preview cache.
+ desktop.search=async(account,root,q)=>{
+   if(account!=='test-user'||root!==args.root||q.peer!==args.group||q.includeRemoved||q.category!=='all'||q.limit!==1){
+     stats.invalid++;throw Error('unexpected first-index query');
+   }
+   const all=recorded.size,audio=Number(recorded.has(33));
+   return {rows:[...recorded.values()].slice(0,1),counts:{all,video:all-audio,audio,image:0,gif:0,files:0},total:newest,complete:all===newest};
+ };
+ desktop.preferences=async(account,root,peer)=>{
+   if(account!=='test-user'||root!==args.root||peer!==args.group)throw Error('unexpected preference scope');
+   // This mixed fixture includes a browse-only audio item (#33).
+   return {category:'all',sort:'newest',filenameOnly:false};
+ };
+ Object.assign(desktop,{mediaGroups:async()=>[],feed:async(account,peer,root,anchor)=>{
+   if(account!=='test-user'||peer!==args.group||root!==args.root||anchor)throw Error('unexpected catalog scope');
+   const rows=Array.from(recorded.values()).sort((a,b)=>b.message_id-a.message_id);
+   return {root,rows,anchor:null,next:cursor,gaps,newest:rows[0]?.message_id,count:rows.length,bytes:1000*rows.length};
+ },preview:async({before})=>{if(offline)throw Error('offline');return before?commit(page(before-1,null),null):commit(page(newest,newest-31),recorded.has(1)?null:newest-31)},stream:async(_proxy,_row,close)=>{if(close)closed++;return 9000}});
  const {default:Host}=await import('/src/MediaHost.tsx');
  const workspaceScope=JSON.stringify(['test-user','demo-root']);
  const enqueue=async rows=>{received.push(...rows.map(r=>r.message_id));return {status:'added',count:rows.length,message:'ok'}};
  desktop.covers=async(_proxy,_peer,rows)=>rows.map(()=>poster);
- const show=key=>root.render(React.createElement(Host,{key,scope:workspaceScope,view:'groups',jobs:[],proxy:args.proxy,download:enqueue},React.createElement(GroupFeed,{scope,args,active:true,busy:false,enqueue})));
+ const show=key=>root.render(React.createElement(Host,{key,scope:workspaceScope,view:'groups',jobs:[],proxy:args.proxy,download:enqueue},React.createElement(GroupFeed,{account:'test-user',scope,args,active:true,busy:false,enqueue})));
  show(1);const first=await wait('.candidate-check');first.click();await wait('.candidate-slot:nth-child(32)');window.scrollTo(0,document.body.scrollHeight);
  await wait('.candidate-slot:nth-child(64)');document.querySelector('.candidate-slot:last-child .candidate-check').click();
  newest=65;(await wait('.preview-tools button.plain:not(:disabled)')).click();await wait('.candidate-slot:nth-child(65)');
@@ -123,7 +277,12 @@ async function fixture(){
  document.querySelector('.fp-btn-close').click();await wait('body:not(:has(.fp-video))');
  (await wait('.selection-bar button:last-child')).click();(await wait('dialog[open] button:last-child')).click();
  if(received.join()!=='64,1'||closed!==1)throw Error('selection or release '+JSON.stringify({received,closed}));
- offline=true;show(2);await wait('[role=alert]');if(document.querySelectorAll('.candidate').length!==65)throw Error('offline cache miss');
+ // This offline visit needs a new head check, not the last refresh's 30s result.
+ const realNow=Date.now;
+ try{
+   Date.now=()=>realNow()+30001;
+   offline=true;show(2);await wait('[role=alert]');if(document.querySelectorAll('.candidate').length!==65)throw Error('offline cache miss');
+ }finally{Date.now=realNow}
  const {createItem,matchesFilter,defaultFilter}=await import('/src/candidateModel.ts');
  const item=createItem({line:1,message_id:123,name:'Original.MP4',path:'1/123.mp4'},0,'test',{favorite:false,local:false,progress:0});
  const matches=query=>matchesFilter(item,{...defaultFilter,query},0);
@@ -136,9 +295,9 @@ async function fixture(){
  const catchUp=[];let finishGap;
  desktop.preview=async({before})=>{
    catchUp.push(before??0);
-   if(!before)return page(150,119);
-   if(before===119)return {...page(118,87),rows:[]};
-   if(before===87)return new Promise(ok=>{finishGap=()=>ok(page(86,55))});
+   if(!before)return commit(page(150,119),119,true);
+   if(before===119)return commit({...page(118,87),rows:[]},87,true);
+   if(before===87)return new Promise(ok=>{finishGap=()=>ok(commit(page(86,55),null))});
    throw Error('gap skipped '+before);
  };
  const pin=document.querySelector('.candidate-slot:nth-child(36)');pin.querySelector('.candidate-check').click();
@@ -288,26 +447,53 @@ async function fixture(){
  const {default:Groups}=await import('/src/Groups.tsx');
  const {previewTuning,transferKey}=await import('/src/transfer.ts');
  localStorage.setItem(transferKey,JSON.stringify({files:4,connections:6,unlimited:true,rate:'1.5'}));
- let endQueue, starts=0, stops=0, runArgs, groupReads=0;
+ let endQueue, reportProgress, starts=0, stops=0, runArgs, groupReads=0;
+ const verifiedDialogs=Promise.withResolvers();
+ revoke(); // Groups registers its own workspace in its layout effect.
  Object.assign(desktop,{
    folder:async()=>({path:'simultaneous',free:1e12}),subscriptions:async()=>[],
-   groups:async()=>{groupReads++;return {me:{title:'offline'},groups:['-7','-8'].map(id=>({id,kind:'group',title:'group'+id,protected:false}))}},
+   volume:async()=>({reserveGib:5,status:{allowed:true,warning:false}}),
+   tracking:async()=>({generation:1,groups:['-7','-8'].map(peer=>({peer,removed:false,pending:false,permission:'allowed',dialog:{id:peer,title:'group'+peer,kind:'group',protected:false}}))}),
+   preferences:async(account,root,peer)=>{
+     if(account!=='84'||root!=='simultaneous'||!['-7','-8'].includes(peer))throw Error('incorrect tracked preference scope');
+     return {category:'media',sort:'newest',filenameOnly:false};
+   },
+   dispatch:async()=>({idle:false,queued:0,running:0,cooling:false}),
+   manage:async(account,generation,row,action)=>{
+     if(account!=='84'||generation!==1||!['-7','-8'].includes(row.peer)||action.kind!=='visit')throw Error('unexpected tracking action');
+     return desktop.tracking(account);
+   },
+   feed:async(account,peer,root)=>{
+     if(account!=='84'||root!=='simultaneous'||!['-7','-8'].includes(peer))throw Error('incorrect workspace');
+     return {root,rows:[annotate({...rowOf(peer==='-7'?701:801),peer,duration:45})],count:1,bytes:1000,next:null,anchor:null,gaps:[]};
+   },
+   groups:async()=>{groupReads++;await verifiedDialogs.promise;return {me:{title:'offline'},groups:['-7','-8'].map(id=>({id,kind:'group',title:'group'+id,protected:false}))}},
    queue:async()=>({rows:[{id:1,state:'waiting',peer:'-7',message:1,bytes:321,attempt:0,available:0,path:'sample.webm'}],changed:0}),
    preview:async f=>({root:f.root,rows:[{...rowOf(f.group==='-7'?701:801),peer:f.group,duration:45}],count:1,bytes:1000,next:null}),
    mediaPage:async()=>({rows:[],more:false}),mediaGroups:async()=>[],
    quota:async()=>({daily:1e8,monthly:1e9,start:0,end:0,today:0,month:0,confirmed:0,day:'test',open:true}),
    bot:async()=>({running:false,status:''}),web:async()=>({running:false}),
    stream:async(_proxy,row,close)=>{if(close){stops++;return 0}starts++;return 9000+starts},
-   run:async(_proxy,...args)=>{runArgs=args.slice(0,3);return new Promise(ok=>{endQueue=ok})},
+   run:async(_proxy,...args)=>{runArgs=args.slice(0,3);reportProgress=args[3];return new Promise(ok=>{endQueue=ok})},
  });
  const workspace=view=>root.render(React.createElement(Groups,{user:'84',version:'test',view,proxy:'127.0.0.1:11080',navigate:()=>{}}));
  workspace('groups');(await wait('.group-open:not(:disabled)')).click();
+ (await wait('.candidate-play')).click();
+ await until(()=>document.body.innerText.includes('当前来源不可用'),'unverified group refused');
+ if(starts!==0||document.querySelector('.fp-video[src]'))throw Error('unverified group opened remote');
+ document.querySelector('.fp-btn-close').click();await wait('body:not(:has(.fp-video))');
+ verifiedDialogs.resolve();
+ await until(()=>groupReads===1&&document.querySelector('.group-open')?.innerText.includes('已跟踪')&&!document.querySelector('.cg-meta [aria-label="暂时无法核验远端状态"]'),'online permission established');
  (await wait('.candidate-play')).click();const concurrent=await wait('.fp-video[src]');
  concurrent.muted=true;await concurrent.play();await until(()=>concurrent.currentTime>.05,'before queue');
  const beforeQueue=concurrent.currentTime;
  workspace('queue');(await wait('.queue-primary:not(:disabled)')).click();
  await until(()=>!!endQueue&&document.querySelector('.queue-running'),'queue pending');
  if(runArgs.join()!=='4,6,0'||previewTuning().join()!=='6,0')throw Error('inconsistent tuning '+runArgs);
+ reportProgress({at:1,bytes:128,total:321,bps:2048,eta:1});
+ await until(()=>document.querySelector('.desk-stats b')?.textContent==='2.0 KB/s','active speed');
+ reportProgress({at:1,bytes:321,total:321,bps:2048,eta:0});
+ await until(()=>document.querySelector('.desk-stats b')?.textContent==='0 B/s'&&document.querySelector('.qc-progress-speed')?.textContent.includes('校验'),'no stale speed on verification');
  await until(()=>!concurrent.paused&&concurrent.currentTime>beforeQueue+.1,'playback continues while downloading');
  if(starts!==1||stops!==0)throw Error('queue disrupted video');
  press(' ');await until(()=>stops===1&&!concurrent.hasAttribute('src'),'pause while downloading');
@@ -320,6 +506,7 @@ async function fixture(){
  const switched=await wait('.fp-video[src]');await until(()=>switched.currentTime>.05,'second video started');
  const beforeEnd=switched.currentTime;endQueue(1);await until(()=>!document.querySelector('.queue-running')&&!switched.paused&&switched.currentTime>beforeEnd+.05,'queue ended without interrupting playback');
  root.render(React.createElement('div'));await wait('body:not(:has(.fp-video))');
+ revoke=register();
  localStorage.removeItem(transferKey);
  const clockOpens=[];
  desktop.stream=async(_proxy,row,close)=>{if(close)return 0;clockOpens.push(row.media_id);return 9000};
@@ -385,5 +572,7 @@ async function fixture(){
    },'after end '+mode+start);
  }
  URL.revokeObjectURL(longUrl);
- root.unmount();return 'concurrent queue/playback, 4 files unlimited, pause/resume, group switch and refresh, group gap backfill, scroll, selection, offline cache, library auto-fill, VP8 playback, fallback, close, frozen pagination, hover, LRU, shortcuts, five modes, 12s watch history reload';
+ root.unmount();revoke();
+ if(stats.invalid||!stats.reads||stats.plans||stats.confirmed)throw Error('unexpected preview IPC '+JSON.stringify(stats));
+ return 'concurrent queue/playback, 4 files unlimited, pause/resume, group switch and refresh, group gap backfill, scroll, selection, offline cache, library auto-fill, VP8 playback, fallback, close, frozen pagination, hover, retention and explicit cleanup, shortcuts, five modes, 12s watch history reload';
 }

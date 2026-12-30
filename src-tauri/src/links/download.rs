@@ -1,3 +1,16 @@
+mod remote;
+mod subscriptions;
+#[cfg(test)]
+pub(crate) fn stage_test(db: &Store, root: String) -> crate::storage::Result<usize> {
+    subscriptions::stage(db, 1, root)
+}
+pub mod automatic;
+pub use automatic::{start_dispatch,transfer_policy};
+static RUN: Mutex<()> = Mutex::new(());
+static WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+fn manual_pending() -> bool {
+    WAITING.load(std::sync::atomic::Ordering::SeqCst) != 0
+}
 use super::*;
 use crate::storage::Store;
 use sha2::{Digest, Sha256};
@@ -69,6 +82,11 @@ impl Plans {
     }
 }
 pub(crate) fn verify(root: &Path, row: &Value, reply: &Value) -> Result<(String, String)> {
+    // A terminal that merely found an existing output is not proof that this
+    // task produced it. Receipt-backed reuse goes through reuse::lookup instead.
+    if row.get("path_slot").is_some() && reply["skipped"] == true {
+        return Err("目标文件存在，不会覆盖");
+    }
     let expected = row["size"].as_u64().ok_or("预览大小无效")?;
     if reply["bytes"] != expected || reply["reused_bytes"].as_u64().is_none_or(|n| n > expected) {
         return Err("回执字节数异常");
@@ -85,14 +103,14 @@ pub(crate) fn verify(root: &Path, row: &Value, reply: &Value) -> Result<(String,
         .join(relative)
         .canonicalize()
         .map_err(|_| "下载文件缺失")?;
-    if !path.starts_with(&base) || path == base {
+    if !path.starts_with(&base) || path == base || path != base.join(relative) {
         return Err("文件路径越界");
     }
     let mut options = std::fs::OpenOptions::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        if path != base.join(relative) || !path.is_file() {
+        if !path.is_file() {
             return Err("文件路径或类型异常");
         }
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
@@ -132,6 +150,7 @@ fn record(db: &Store, user: u64, row: Value, receipt: Value) -> Result<()> {
  }).map_err(|_|"文件已校验，但回执写入失败")
 }
 mod disk;
+mod paths;
 mod recovery;
 use recovery::{Action, record_event};
 pub mod remove;
@@ -139,26 +158,12 @@ mod reuse;
 fn validate_source(worker: &mut Worker, row: &Value) -> Result<()> {
     let link = Link {
         peer: row["peer"].as_str().ok_or("来源缺失")?.into(),
-        id: row["message_id"].as_i64().ok_or("消息缺失")? as i32,
+        id: i32::try_from(row["message_id"].as_i64().ok_or("消息缺失")?).map_err(|_| "消息无效")?,
         single: true,
     };
     let source = resolve(worker, &link)?;
     let original = source.first().ok_or("消息不可用")?;
-    let message = &resolve_version(original, row["media_id"].as_str().ok_or("媒体标识缺失")?)?;
-    let fresh = layout::apply(
-        row["layout"].as_str().unwrap_or(layout::LEGACY),
-        message,
-        media(message)?,
-    )?;
-    if fresh["path"] != row["path"]
-        || fresh["peer"] != row["peer"]
-        || fresh["message_id"] != row["message_id"]
-        || fresh["size"] != row["size"]
-        || fresh["media_id"] != row["media_id"]
-    {
-        return Err("媒体已变更，请重新预览");
-    }
-    Ok(())
+    paths::validate(row, original)
 }
 mod multiplex;
 #[cfg(test)]
@@ -189,7 +194,6 @@ pub(super) fn account_store(app: &tauri::AppHandle) -> Result<(Arc<Store>, i64)>
         let _lock = crate::profile::Profile::acquire(&data, std::num::NonZeroU64::MIN)
             .map_err(|_| "账号正在使用，请稍后刷新")?;
         db.recover_queue(user as i64).map_err(|_| "队列恢复失败")?;
-        db.recover_sync(user as i64).map_err(|_| "订阅恢复失败")?;
         let db = Arc::new(db);
         crate::notifications::start(&db, user as i64, app.config().identifier.clone());
         *slot = Some(db);
@@ -204,6 +208,7 @@ pub async fn download_preview(
     ticket: String,
     proxy: String,
     indices: Option<Vec<usize>>,
+    save_copy: Option<bool>,
 ) -> Result<usize> {
     tauri::async_runtime::spawn_blocking(move || {
         let (db, user, root) = context(&app)?;
@@ -212,7 +217,7 @@ pub async fn download_preview(
             return Err("账号、代理或目录已改变，请重新预览");
         }
         let items = plan.select(indices)?;
-        db.enqueue(user, root, items).map_err(|_| "入队失败")
+        db.enqueue_manual(user, root, items, save_copy.unwrap_or(false)).map_err(|_| "入队失败")
     })
     .await
     .map_err(|_| "入队线程异常")?
@@ -235,6 +240,9 @@ pub async fn queue_action(app: tauri::AppHandle, action: String, ids: Vec<i64>) 
         } else {
             0
         };
+        if action == "list" || action == "resume" {
+            disk::recover(&db, user, &root, &crate::workspace::data_dir(&app)?)?;
+        }
         let rows = db.queue_rows(user, root).map_err(|_| "队列读取失败")?;
         Ok(json!({"rows":rows,"changed":changed}))
     })
@@ -287,6 +295,19 @@ pub async fn download_quota(app: tauri::AppHandle, settings: Option<[i64; 4]>) -
     .await
     .map_err(|_| "额度线程异常")?
 }
+#[tauri::command]
+pub async fn volume_settings(app: tauri::AppHandle, reserve_gib: Option<u64>) -> Result<Value> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use crate::storage::volume;
+        let (db,_)=account_store(&app)?;
+        let reserve=db.volume_reserve(reserve_gib)?;
+        let status=app.state::<crate::workspace::Workspace>().selected().and_then(|root|{
+            if !root.is_dir(){return Err(volume::LOST)}
+            volume::status(&db,&root,0)
+        });
+        Ok(json!({"reserveGib":reserve/volume::GIB,"status":status.as_ref().ok(),"error":status.as_ref().err()}))
+    }).await.map_err(|_|"磁盘设置线程异常")?
+}
 mod batch;
 pub mod settings;
 #[cfg(test)]
@@ -304,9 +325,14 @@ pub async fn run_queue(
         if !(1..=crate::storage::speed::MAX_FILES).contains(&files) {
             return Err("并发文件数仅支持 1 至 4");
         }
-        static RUN: Mutex<()> = Mutex::new(());
-        let _run = RUN.try_lock().map_err(|_| "队列正在执行")?;
+        let expected = context(&app)?;
+        WAITING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let run = RUN.lock();
+        WAITING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        let _run = run.map_err(|_| "队列不可用")?;
         let (db, user, directory) = context(&app)?;
+        if expected.1!=user || expected.2!=directory {return Err("账号或目录已改变")}
+        transfer_policy(files,connections,bps)?;
         if db.cooling(user).map_err(|_| "读取冷却状态失败")? {
             return Err("平台等待尚未结束，请稍后执行队列");
         }

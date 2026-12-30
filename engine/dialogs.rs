@@ -62,12 +62,14 @@ impl Account<'_> {
                 ..Default::default()
             };
             let mut iter = self.client.iter_dialogs();
-            while let Some(item) = self
-                .pool
-                .control_rpc(|| iter.next())
-                .await
-                .map_err(control_error)?
-            {
+            while let Some(item) = match iter.next_buffered_dialog() {
+                Some(item) => item.map_err(|_| "dialog_buffer")?,
+                None => self
+                    .pool
+                    .control_rpc(|| iter.next())
+                    .await
+                    .map_err(control_error)?,
+            } {
                 let e::Dialog::Dialog(raw) = &item.raw else {
                     continue;
                 };

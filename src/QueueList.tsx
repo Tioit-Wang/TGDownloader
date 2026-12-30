@@ -1,7 +1,7 @@
 import {useLayoutEffect,useRef,useState,type ReactNode} from 'react';
 import {createPortal} from 'react-dom';
 import type {Job,MutateAction} from './desktop';
-import {ACTIONS,ACTION_STATES,RUNNING_ACTIONS} from './queue';
+import {ACTIONS,allowsQueueAction,RUNNING_ACTIONS} from './queue';
 
 type Props={jobs:Job[];selected:Set<number>;select:(ids:Set<number>)=>void;locked:boolean;running:boolean;act:(action:MutateAction)=>void;children:ReactNode};
 type Anchor={x:number;y:number;trigger:HTMLInputElement};
@@ -52,7 +52,7 @@ export default function QueueList({jobs,selected,select,locked,running,act,child
     }}>
       <div><strong>已选 {selected.size} 项</strong>
         {ACTIONS.map(a=>{
-          const count=jobs.filter(j=>selected.has(j.id)&&ACTION_STATES[a.key].has(j.state)).length;
+          const count=jobs.filter(j=>selected.has(j.id)&&allowsQueueAction(a.key,j)).length;
           return <button type="button" key={a.key} title={a.title} disabled={locked||!count||(running&&!RUNNING_ACTIONS.has(a.key))} onClick={()=>{show(null);act(a.key)}}>{a.label}<span>{count}</span></button>;
         })}
         <button type="button" onClick={()=>show(null)}>关闭菜单<span>Esc</span></button>

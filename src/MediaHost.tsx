@@ -1,9 +1,13 @@
 import {useCallback,useEffect,useMemo,useRef,useState,type ReactNode} from 'react';
 import {desktop,type Job,type Preview,type Row} from './desktop';
+import {attemptId,monitor,trace} from './mediaTrace';
+import {activity,streamMeter} from './streamMeter';
+import {startSignal,type PlaybackSignal} from './playbackSignal';
 import {MediaContext} from './mediaContext';
 import {extendPlayback,type GroupPlayback} from './candidateModel';
 import {serialized} from './browseCache';
 import {choose,preferences} from './quality';
+import {localSource,openLocal,releasePlayback,remoteBlocked} from './catalogPlayback';
 import Collection,{useCollection} from './Collection';
 import FloatingPlayer from './FloatingPlayer';
 import type {View} from './Navigation';
@@ -15,13 +19,20 @@ type Props={jobs:Job[];scope:string;proxy:string;view:View;download:(rows:Row[],
 
 const PAGE_YIELD_INTERVAL=16;
 
+type HoverPhase='prepare'|'connecting'|'loading'|'buffering'|'local'|'playing';
+const CARD_PHASE:Record<HoverPhase,string>={prepare:'准备中',connecting:'连接中',loading:'加载中',buffering:'缓冲中',local:'本地',playing:''};
+const BADGE_PHASE:Record<HoverPhase,string>={prepare:'准备预览',connecting:'正在连接',loading:'加载视频',buffering:'缓冲中',local:'本地预览',playing:''};
+
 export default function MediaHost({jobs,scope,proxy,view,download,pager:groupPager,children}:Props){
  const store=useCollection(scope);
  const locals=useMemo(()=>new Map(jobs.filter(j=>j.state==='completed'&&j.media_id).map(j=>[`${j.peer}/${j.message}/${j.media_id}/${j.bytes}`,j.id])),[jobs]);
  const lookup=useCallback((r:Row):Row=>{
+  if(r.catalog)return {...r,localId:undefined,variants:r.variants?.map(v=>({...v,localId:undefined}))};
   const find=(v:{media_id?:string;size?:number})=>locals.get(`${r.peer}/${r.message_id}/${v.media_id}/${v.size}`);
-  const variants=r.variants?.map(v=>({...v,localId:find(v)}));
-  return {...r,variants,localId:find(r)??r.localId};
+  // An explicit library or comparison handle identifies the chosen physical
+  // copy. Queue lookup is only a fallback for rows without a handle.
+  const variants=r.variants?.map(v=>({...v,localId:v.localId??find(v)}));
+  return {...r,variants,localId:r.localId??find(r)};
  },[locals]);
  const lookupRef=useRef(lookup);
  lookupRef.current=lookup;
@@ -30,34 +41,108 @@ export default function MediaHost({jobs,scope,proxy,view,download,pager:groupPag
  const pagerRef=useRef<PagerState|null>(null);
  const serial=useRef(0);
  const stop=useRef<()=>void>(()=>{});
+ const opening=useRef<PlaybackSignal|undefined>(undefined);
  const [notice,setNotice]=useState('');
- const hover=useCallback((row?:Row,element?:HTMLElement)=>{
+ const hover=useCallback((row?:Row,element?:HTMLElement,boundary?:HTMLElement)=>{
   stop.current();const p=preferences();
   if(!row||!element||!p.enabled||player||document.hidden)return;
+  const host=element;
   let active=true,id:number|undefined,video:HTMLVideoElement|undefined;
-  const release=(n:number)=>void serialized(()=>desktop.stream('',undefined,n)).catch(()=>{});
+  let signal:PlaybackSignal|undefined,unwatch:(()=>void)|undefined;
+  const attempt=attemptId();trace('hover-arm',attempt,p.delay);activity(true);
+  const card=host.classList.contains('cg-face');
+  const surface=boundary??host;
+  const badge=card?undefined:document.createElement('span');
+  if(badge)badge.className='media-preview-state';
+  let phase:HoverPhase='prepare',speed='';
+  let nodes:{root:HTMLSpanElement;phase:HTMLSpanElement;speed:HTMLSpanElement}|undefined;
+  const label=(value:HoverPhase)=>card?CARD_PHASE[value]:BADGE_PHASE[value];
+  const paint=()=>{
+   if(badge){
+    const text=[label(phase),speed].filter(Boolean).join(' · ');
+    badge.textContent=text;badge.hidden=!text;
+    return;
+   }
+   if(!nodes)return;
+   nodes.root.dataset.phase=phase;
+   nodes.root.dataset.state=phase==='playing'?'playing':'loading';
+   nodes.root.dataset.hasSpeed=speed?'true':'false';
+   nodes.phase.textContent=label(phase);
+   nodes.speed.textContent=speed?`↓ ${speed}`:'暂无速度';
+  };
+  const mount=()=>{
+   if(badge){host.appendChild(badge);paint();return}
+   const root=document.createElement('span');root.className='cg-hover-loading';
+   const ring=document.createElement('span');ring.className='cg-hover-ring';ring.setAttribute('aria-hidden','true');
+   const caption=document.createElement('span');caption.className='cg-hover-caption';
+   const phaseNode=document.createElement('span');phaseNode.className='cg-hover-phase';phaseNode.setAttribute('role','status');phaseNode.setAttribute('aria-live','polite');
+   const sep=document.createElement('span');sep.className='cg-hover-sep';sep.setAttribute('aria-hidden','true');sep.textContent='·';
+   const speedNode=document.createElement('span');speedNode.className='cg-hover-speed';
+   caption.append(phaseNode,sep,speedNode);root.append(ring,caption);host.appendChild(root);
+   nodes={root,phase:phaseNode,speed:speedNode};paint();
+  };
+  const meter=streamMeter(attempt,value=>{speed=value;paint()});
+  const release=releasePlayback;
+  const visibility=new IntersectionObserver(([entry])=>{if(!entry.isIntersecting)cancel()});
+  const inside=()=>host.isConnected&&!document.hidden&&(host.matches(':hover')||!!boundary?.matches(':hover'));
   const timer=window.setTimeout(async()=>{
-   if(!active||!element.isConnected||!element.matches(':hover')||document.hidden){cancel();return}
+   if(!active||!inside()){cancel();return}
+   trace('hover-start',attempt);mount();
    try{
+    signal=startSignal();
     const item=lookup(row);
     const v=choose(item.variants||[],p.hover);
-    const local=item.localId||v?.localId;
-    if(!local){const n=await serialized(async()=>active?desktop.stream(proxy,v?{...item,...v}:item):undefined);if(!n)return;if(!active){release(n);return}id=n}
-    if(!active||!element.isConnected||!element.matches(':hover')){cancel();return}
+    const source=localSource(item,v?.media_id)??localSource(item);
+    let local=item.localId||v?.localId;
+    if(source){
+     const lease=await openLocal(scope,item,source);
+     if(!active){release(lease);return}
+     id=local=lease;
+    }else if(remoteBlocked(item)){cancel();return}
+    if(!local){
+     phase='prepare';paint();
+     const n=await serialized(async()=>{if(!active)return;phase='connecting';paint();trace('resolve',attempt);return desktop.stream(proxy,v?{...item,...v}:item,undefined,meter.part)});
+     if(!n){cancel();return}if(!active){release(n);return}id=n;trace('resolved',attempt);
+    }
+    if(!active||!inside()){cancel();return}
 
     video=document.createElement('video');video.crossOrigin='anonymous';video.muted=true;video.playsInline=true;
     video.style.cssText='position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#101010;pointer-events:none;z-index:1';
-    video.onended=cancel;video.onerror=cancel;video.src=desktop.videoUrl(local||id!);element.appendChild(video);await video.play();
-   }catch{cancel()}
+    phase=local?'local':'loading';paint();unwatch=monitor(video,attempt);
+    video.onwaiting=video.onseeking=()=>{signal?.waiting();phase='buffering';paint()};
+    video.onplaying=()=>{if(active&&!video?.paused){signal?.playing(video);phase='playing';paint()}};
+    video.onpause=()=>{if(video?.paused)cancel()};
+    video.onended=cancel;video.onerror=fail;video.src=desktop.videoUrl(local||id!);host.appendChild(video);await video.play();
+   }catch{fail()}
   },p.delay);
-  const cancel=()=>{if(!active)return;active=false;clearTimeout(timer);element.removeEventListener('mouseleave',cancel);if(video){video.pause();video.removeAttribute('src');video.load();video.remove()}if(id)release(id)};
-  element.addEventListener('mouseleave',cancel);stop.current=cancel;
- },[lookup,player,proxy]);
- useEffect(()=>()=>stop.current(),[view,proxy]);
+  function fail(){
+   if(!active)return;trace('failed',attempt);cancel();
+   const note=document.createElement('span');note.className='media-preview-state';note.textContent='预览失败 · 点击重试';
+   host.appendChild(note);window.setTimeout(()=>note.remove(),2000);
+  }
+  const cancel=()=>{
+   if(!active)return;active=false;clearTimeout(timer);surface.removeEventListener('mouseleave',cancel);
+   visibility.disconnect();
+   signal?.end();
+   unwatch?.();meter.close();badge?.remove();nodes?.root.remove();nodes=undefined;trace('hover-stop',attempt);activity(false);
+   if(video){video.pause();video.removeAttribute('src');video.load();video.remove()}if(id)release(id);
+  };
+  visibility.observe(host);
+  surface.addEventListener('mouseleave',cancel);stop.current=cancel;
+ },[lookup,player,proxy,scope]);
+ useEffect(()=>()=>stop.current(),[view,proxy,scope]);
+ useEffect(()=>{if(!player)return;activity(true);return()=>activity(false)},[player?.id]);
  useEffect(()=>{
   const handoff=()=>stop.current();
   window.addEventListener('media-handoff',handoff);
-  return ()=>window.removeEventListener('media-handoff',handoff);
+  window.addEventListener('media-pause',handoff);
+  window.addEventListener('pagehide',handoff);
+  window.addEventListener('player-exit',handoff);
+  return ()=>{
+   opening.current?.end();
+   window.removeEventListener('pagehide',handoff);window.removeEventListener('player-exit',handoff);
+   window.removeEventListener('media-handoff',handoff);window.removeEventListener('media-pause',handoff);
+  };
  },[]);
  useEffect(()=>{const hide=()=>{if(document.hidden){stop.current();window.dispatchEvent(new Event('media-pause'))}};document.addEventListener('visibilitychange',hide);return()=>document.removeEventListener('visibilitychange',hide)},[]);
  useEffect(()=>{
@@ -113,26 +198,37 @@ export default function MediaHost({jobs,scope,proxy,view,download,pager:groupPag
   return()=>{window.removeEventListener('media-need-more',onMore);pagerRef.current=null;playerRef.current=undefined};
  },[store]);
  const open=(row:Row,rows:Row[],session?:GroupPlayback)=>{
+  const signal=startSignal();
+  opening.current?.end();opening.current=signal;
   stop.current();
   const initial=lookup(row),list=rows.map(lookup),id=++serial.current;
   const cursor=session?.next;
-  if(groupPager&&session&&cursor&&Number.isSafeInteger(cursor)&&cursor>1&&row.peer===groupPager.group&&
+  if(!remoteBlocked(row)&&groupPager&&session&&cursor&&Number.isSafeInteger(cursor)&&cursor>1&&row.peer===groupPager.group&&
      (groupPager.root===undefined||groupPager.root===session.root)&&list.every(r=>r.peer===row.peer)){
    pagerRef.current={id,pager:groupPager,session,cursor,busy:false,done:false};
   }else pagerRef.current=null;
   const next:PlayerState={initial,rows:list,id};
   playerRef.current=next;setPlayer(next);
  };
- const close=()=>{pagerRef.current=null;playerRef.current=undefined;setPlayer(undefined)};
+ const close=()=>{opening.current?.end();opening.current=undefined;pagerRef.current=null;playerRef.current=undefined;setPlayer(undefined)};
  const context={scope,proxy,open,
   toggle:(row:Row)=>store.toggle(row),favorite:(row:Row)=>store.favorite(row),progress:(row:Row)=>store.progress(row),position:(row:Row)=>store.position(row),record:(row:Row,s:number,d:number)=>store.record(row,s,d),
   download,
-  local:(row:Row)=>{const r=lookup(row);return !!r.localId||!!r.variants?.some(v=>v.localId)},
-  folder:(row:Row)=>{const r=lookup(row),id=r.localId||r.variants?.find(v=>v.localId)?.localId;if(id)void desktop.mediaAction(id,'folder').catch(e=>setNotice(String(e)))},hover};
+  local:(row:Row)=>{if(row.catalog)return !!localSource(row);const r=lookup(row);return !!r.localId||!!r.variants?.some(v=>v.localId)},
+  folder:(row:Row)=>{
+   if(row.catalog){
+    const source=localSource(row,row.media_id)??localSource(row);
+    if(!source){setNotice('当前版本没有可定位的本地文件');return}
+    const [account,root]=JSON.parse(scope);
+    void desktop.catalogFolder(account,root,row,source).catch(e=>setNotice(String(e)));return;
+   }
+   const r=lookup(row),id=r.localId||r.variants?.find(v=>v.localId)?.localId;
+   if(id)void desktop.mediaAction(id,'folder').catch(e=>setNotice(String(e)));
+  },hover};
  return <MediaContext.Provider value={context}>
   {children}
   {(view==='favorites'||view==='watched')&&<Collection store={store} history={view==='watched'}/>}
   {notice&&<p role="alert">{notice}<button onClick={()=>setNotice('')}>关闭</button></p>}
-  {player&&<FloatingPlayer key={player.id} initial={player.initial} rows={player.rows} proxy={proxy} close={close}/>}
+  {player&&<FloatingPlayer key={player.id} opening={opening.current} initial={player.initial} rows={player.rows} proxy={proxy} close={close}/>}
  </MediaContext.Provider>;
 }

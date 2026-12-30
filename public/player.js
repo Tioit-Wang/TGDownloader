@@ -4,9 +4,25 @@ if (!/^[a-f0-9]{32}$/.test(token)) throw Error('Invalid player session');
 const channel = new BroadcastChannel('tg-player-' + token);
 const $ = selector => document.querySelector(selector);
 let video = $('video'), gen = -1, dragging = false;
-const post = (type, value) => channel.postMessage({type, value, gen, time:video.currentTime,
+let heartbeat, pendingSeek, seekId = 0;
+function bufferedAhead() {
+  if (dragging || video.paused || video.seeking || video.readyState < 3) return 0;
+  try {
+    const at = video.currentTime, ranges = video.buffered;
+    for (let i = 0; i < ranges.length; i++) {
+      const end = ranges.end(i);
+      if (ranges.start(i) <= at && at < end && Number.isFinite(end - at)) return end - at;
+    }
+  } catch { /* Source detached during sampling. */ }
+  return 0;
+}
+const post = (type, value) => channel.postMessage({type, value, gen, seekId, time:video.currentTime,
+  buffered:type === 'playing' || type === 'buffer' ? bufferedAhead() : 0,
   duration:video.duration, rate:video.playbackRate, at:performance.now()});
 function reset() {
+  clearInterval(heartbeat);
+  pendingSeek = undefined;
+  dragging = false;
   video.pause();
   video.removeAttribute('src');
   video.load();
@@ -45,21 +61,36 @@ channel.onmessage = ({data:s}) => {
       video.hidden = false;
     }
   }
-  if ('seek' in s && video.readyState) video.currentTime = s.seek;
+  if ('seek' in s) {
+    seekId = s.seekId;
+    clearInterval(heartbeat);
+    if (video.readyState) video.currentTime = s.seek;
+    else pendingSeek = s.seek;
+  }
   if (!s.src) return;
   reset();
   gen = s.gen;
+  seekId = 0;
   const el = video;
   for (const name of ['playing','seeking','waiting','ended','error','pause','timeupdate']) {
     el.addEventListener(name, () => {
       if (el !== video) return;
+      if (name !== 'timeupdate') clearInterval(heartbeat);
+      if (name === 'playing') {
+        if (el.paused || el.seeking) return;
+        heartbeat = setInterval(() => {
+          if (el === video && !dragging && !el.paused && !el.seeking) post('buffer');
+        }, 1000);
+        if (dragging) return;
+      }
       if (name === 'timeupdate' && (el.paused || el.seeking || el.readyState < 2)) return;
       post(name);
     });
   }
   el.onloadedmetadata = () => {
     if (el !== video) return;
-    if (s.start > 0) el.currentTime = s.start;
+    const start = pendingSeek ?? s.start;
+    if (start > 0) el.currentTime = start;
     el.play().catch(() => { if (video === el) post('error'); });
   };
   el.src = s.src;
@@ -67,7 +98,10 @@ channel.onmessage = ({data:s}) => {
 };
 for (const b of document.querySelectorAll('button')) b.onclick = () => post(b.dataset.action);
 for (const id of ['seek','rate','volume']) $('#' + id).onchange = e => { dragging = false; post(id, Number(e.target.value)); };
-$('#seek').oninput = () => { dragging = true; };
+$('#seek').oninput = () => {
+  if (!dragging) post('seeking');
+  dragging = true;
+};
 $('#seek').onblur = () => { dragging = false; };
 $('main').onclick = () => post('toggle');
 window.onkeydown = e => {

@@ -64,7 +64,7 @@ pub(super) async fn flush(
         .map(|(label, n)| format!("{label} {n} 项"))
         .collect::<Vec<_>>()
         .join("\n");
-    bot.send_message(ChatId(owner), text).await?;
+    measured(bot.send_message(ChatId(owner), text)).await?;
     let _ = acknowledge(db, counts);
     Ok(())
 }

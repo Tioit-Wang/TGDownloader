@@ -9,7 +9,7 @@ export type MediaActions={
   record:(row:Row,seconds:number,duration:number)=>void;
   download:(rows:Row[],variantId?:string)=>Promise<import('./desktop').EnqueueResult>;
   local:(row:Row)=>boolean;folder:(row:Row)=>void;
-  hover:(row?:Row,element?:HTMLElement)=>void;
+  hover:(row?:Row,element?:HTMLElement,boundary?:HTMLElement)=>void;
 };
 export const MediaContext=createContext<MediaActions|null>(null);
 export function useMedia(){const actions=useContext(MediaContext);if(!actions)throw new Error('媒体工作区未挂载');return actions}

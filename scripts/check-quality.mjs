@@ -1,6 +1,7 @@
 // node --experimental-strip-types scripts/check-quality.mjs
 import assert from 'node:assert/strict';
 import {choose,downloadRow,downloadSize,preferences,savePreferences,selectPlayback,playVariant,manualPlayback,forDownload,forDownloadSize} from '../src/quality.ts';
+import {videoVersions,samplePlaybackRate} from '../src/quality.ts';
 import {downloadQuality} from '../src/quality.ts';
 import {rowsAtIndices} from '../src/candidateModel.ts';
 const storage=new Map();globalThis.localStorage={getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)};
@@ -19,6 +20,15 @@ for(const [target,edge,size,altEdge,altSize,want] of [
 }
 savePreferences({...preferences(),download:999});assert.equal(downloadQuality(),'original');
 const mixed=row(2160,1080,720);
+const cached=videoVersions({...mixed,kind:'video',variants:[...mixed.variants,{mime:'application/x-mpegurl',size:120},{mime:'image/jpeg',size:100}]});
+assert.equal(cached.variants.length,3);
+assert.equal(choose(cached.variants,'smallest').width,720);
+const adaptive={...row(1080,720,480),duration:10};
+adaptive.variants.forEach((v,i)=>v.size=[9000000,2000000,800000][i]);
+assert.equal(playVariant(adaptive).width,480);
+samplePlaybackRate(400000);assert.equal(playVariant(adaptive).width,720);
+assert.equal(forDownload(adaptive).width,1080);
+selectPlayback(adaptive,adaptive.variants[0]);assert.equal(playVariant(adaptive).width,1080);selectPlayback(adaptive);
 assert.equal(downloadRow(mixed,'primary').media_id,'document:2160');
 assert.equal(downloadSize(mixed,'primary'),21600);
 assert.equal(downloadSize(mixed,'best'),21600);

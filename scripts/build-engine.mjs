@@ -4,6 +4,8 @@ import {mkdtempSync,readFileSync,writeFileSync,copyFileSync,mkdirSync,rmSync} fr
 import {join,resolve} from 'node:path';
 import {tmpdir} from 'node:os';
 import assert from 'node:assert/strict';
+import injectPlayback from './engine-playback.mjs';
+import injectHints from './engine-hints.mjs';
 const work=mkdtempSync(join(tmpdir(),'tgd-engine-'));
 const args=process.argv.slice(2);
 const release=args.includes('--release');
@@ -39,6 +41,82 @@ try {
   checkout(source,'3af9f4113ddbdf36b68f7b5b08ba999a089813c5','');
   checkout(join(source,'third_party/grammers'),'52cb7034be37b3f346738eb0bba898f901372ad9','third_party/grammers');
   const build=join(work,'build');
+  // A successful unfiltered GetHistory end is distinct from an empty DTO page.
+  modify('src/user/history.rs', [
+    ['    pub next_cursor: Option<i32>,', `    pub next_cursor: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history_end_before: Option<i32>,`],
+    ['        Ok(Page { items, next_cursor })', `        let history_end_before = (!self.ascending && self.end == 0 && self.cursor > 1
+            && (last.is_none() || last == Some(1)) && items.is_empty())
+            .then_some(self.cursor);
+        Ok(Page { items, next_cursor, history_end_before })`],
+    ['    fn sparse_ids_holes_and_upper_bound() {', `    fn history_end_is_bound_to_the_descending_request() {
+        let h = History { cursor: 420, end: 0, ascending: false, limit: 32 };
+        let page = |h: History, rows| h.page(rows, PAGE_BYTES).unwrap().history_end_before;
+        assert_eq!(page(h, vec![]), Some(420));
+        assert_eq!(page(h, vec![(7, None)]), None);
+        assert_eq!(page(h, vec![(1, None)]), Some(420));
+        assert_eq!(page(History { cursor: 0, ..h }, vec![]), None);
+        assert_eq!(page(History { ascending: true, ..h }, vec![]), None);
+        assert_eq!(page(History { end: 50, ..h }, vec![]), None);
+    }
+    #[test]
+    fn sparse_ids_holes_and_upper_bound() {`],
+  ]);
+  copyFileSync(new URL('../engine/reserve.rs',import.meta.url),join(build,'src/reserve.rs'));
+  modify('src/lib.rs', [['pub mod transfer;', 'pub mod transfer;\npub mod reserve;']]);
+  modify('src/ipc/wire.rs', [['    "download",','    "disk_reserve_v1",\n    "disk_reserve_live_v1",\n    "download",']]);
+  copyFileSync(new URL('../engine/catalog_review.rs',import.meta.url),join(build,'src/user/catalog_review.rs'));
+  copyFileSync(new URL('../engine/catalog_counts.rs',import.meta.url),join(build,'src/user/catalog_counts.rs'));
+  modify('src/user/mod.rs', [['mod dto;', 'mod dto;\nmod catalog_review;\nmod catalog_counts;']]);
+  modify('src/ipc/wire.rs', [['    "messages",','    "catalog_counts",\n    "catalog_review",\n    "messages",']]);
+  modify('src/ipc/mod.rs', [['            Query::Messages { peer, ids } => {', `            Query::CatalogCounts { peer } => user.catalog_counts(&peer).await?,
+            Query::CatalogReview { peer, ids } => user.catalog_review(&peer, &ids).await?,
+            Query::Messages { peer, ids } => {`]]);
+  // Keep storage errors intact across the writer and verifier boundaries.
+  modify('src/transfer.rs', [
+    ['    hashes.set_len(parts * HASH)?;\n',''],
+    ['    let (missing, mut verified) =', `    let index_len = size.div_ceil(block) * HASH;
+    let old_len = hashes.metadata().map_err(|_| "read_checkpoint")?.len();
+    if index_len != old_len {
+        let _permit = crate::reserve::acquire(&hashes, index_len.saturating_sub(old_len))?;
+        hashes.set_len(index_len).map_err(|_| "read_checkpoint")?;
+    }
+    let (missing, mut verified) =`],
+    ['        file.seek(SeekFrom::Start(offset))\n            .and_then(|_| file.write_all(&bytes))', `        // A late out-of-order part may also extend the file across a hole.
+        let length = file.metadata().map_err(|_| "stat")?.len();
+        let charge = bytes.len() as u64 + offset.saturating_sub(length);
+        let permit = crate::reserve::acquire(&file, charge)?;
+        file.seek(SeekFrom::Start(offset))
+            .and_then(|_| file.write_all(&bytes))`],
+    ['        hashes\n            .seek(SeekFrom::Start(offset / block * HASH))', `        drop(permit);
+        let digest = Sha256::digest(&bytes);
+        let permit = crate::reserve::acquire(&hashes, HASH)?;
+        hashes
+            .seek(SeekFrom::Start(offset / block * HASH))`],
+    ['.and_then(|_| hashes.write_all(&Sha256::digest(&bytes)))\n            .map_err(|_| "write_checkpoint")?;', `.and_then(|_| hashes.write_all(&digest))
+            .map_err(|_| "write_checkpoint")?;
+        drop(permit);`],
+    ['    const ID: &str = "document:123";', `    const ID: &str = "document:123";
+    include!("reserve_tests.rs");`],
+  ]);
+  copyFileSync(new URL('../engine/reserve_tests.rs',import.meta.url),join(build,'src/reserve_tests.rs'));
+  modify('src/queue.rs', [
+    ['fn retryable(error: &str) -> bool {', `#[cfg(test)]
+#[path = "reserve_process.rs"]
+mod reserve_process;
+
+fn retryable(error: &str) -> bool {`],
+    ['                let result = file\n                    .write_all(actual.as_bytes())', `                let _permit = tdl_rust::reserve::acquire(&file, actual.len() as u64).inspect_err(|_| {
+                    #[cfg(windows)]
+                    let _ = crate::transfer::unlink_open(&file);
+                    #[cfg(unix)]
+                    let _ = crate::transfer::unlink_unix(&file, &tmp);
+                })?;
+                let result = file
+                    .write_all(actual.as_bytes())`],
+  ]);
+  copyFileSync(new URL('../engine/reserve_process.rs',import.meta.url),join(build,'src/reserve_process.rs'));
   // Keep the checkpoint alive with the verifier's returned file. When the
   // awaiting future is cancelled, Tokio may drop the result after the closure
   // exits. Drop the file first so drain_output cannot wake a retry too early.
@@ -48,6 +126,24 @@ try {
     ['        .map_err(|_| "read_result")??\n    } else {\n        (file, None, Duration::ZERO)',
      '        .map_err(|_| "read_result")?\n        .map(|(file, digest, elapsed, _guard)| (file, digest, elapsed))?\n    } else {\n        (file, None, Duration::ZERO)'],
   ]);
+  // Only refill the iterator through the RPC gate. A cached dialog is not an RPC.
+  modify('third_party/grammers/grammers-client/src/client/dialogs.rs', [
+    ['impl DialogIter {', `impl DialogIter {
+    /// Never contacts Telegram. None means the caller must perform a paced refill.
+    pub fn next_buffered_dialog(&mut self) -> Option<Result<Option<Dialog>, InvocationError>> {
+        self.next_raw()
+    }`],
+  ]);
+  modify('src/user/mod.rs', [[`            let item = self
+                .pool
+                .control_rpc(|| dialogs.next())
+                .await
+                .map_err(control_error)?;`, `            let item = match dialogs.next_buffered_dialog() {
+                Some(item) => item.map_err(|_| "dialog_buffer")?,
+                None => self.pool.control_rpc(|| dialogs.next()).await.map_err(control_error)?,
+            };`]]);
+  // Match the engine's no-forward / expiring message policy before showing a selectable row.
+  modify('src/user/dto.rs', [['result.protected |= m.noforwards;', 'result.protected |= m.noforwards || m.ttl_period.is_some();']]);
   copyFileSync(new URL('../engine/dialogs.rs',import.meta.url),join(build,'src/user/dialogs.rs'));
   copyFileSync(new URL('../engine/pace.rs',import.meta.url),join(build,'src/ipc/pace.rs'));
   copyFileSync(new URL('../engine/poster.rs',import.meta.url),join(build,'src/user/poster.rs'));
@@ -56,6 +152,17 @@ try {
   copyFileSync(new URL('../engine/sparse.rs',import.meta.url),join(build,'src/ipc/sparse.rs'));
   copyFileSync(new URL('../engine/selection.rs',import.meta.url),join(build,'src/telegram/selection.rs'));
   copyFileSync(new URL('../engine/cover.rs',import.meta.url),join(build,'src/telegram/cover.rs'));
+  copyFileSync(new URL('../engine/photo.rs',import.meta.url),join(build,'src/telegram/photo.rs'));
+  // Pin exactly the decoder already used by the host, including its locked
+  // checksum. Never update unrelated upstream dependencies in the build tree.
+  const localLock=readFileSync(new URL('../Cargo.lock',import.meta.url),'utf8').replaceAll('\r\n','\n');
+  const decoder=localLock.split('[[package]]').filter(part=>/^\s*name = "zune-(core|jpeg)"/m.test(part));
+  assert.equal(decoder.length,2);
+  assert(decoder.some(part=>part.includes('name = "zune-jpeg"\nversion = "0.5.19"')));
+  modify('Cargo.toml', [['[dependencies]\nbase64 = "0.22"','[dependencies]\nzune-jpeg = "=0.5.19"\nbase64 = "0.22"']]);
+  const crate='name = "tdl-rust"\nversion = "0.7.0"\ndependencies = [';
+  modify('Cargo.lock', [[crate,crate+'\n "zune-jpeg",']]);
+  writeFileSync(join(build,'Cargo.lock'),decoder.map(part=>'\n[[package]]'+part.trimEnd()+'\n').join(''),{flag:'a'});
   copyFileSync(new URL('../engine/media_cover.rs',import.meta.url),join(build,'src/ipc/media_cover.rs'));
   modify('src/ipc/media_cover.rs', [['service.backend.admit(len).await;', 'service.backend.admit_preview(len).await;']]);
   modify('src/main.rs',[['    connections: usize,','    connections: usize,\n    bytes_per_second: usize,']]);
@@ -79,7 +186,33 @@ try {
     pub async fn admit_preview(&self, bytes: usize) { self.1.admit_preview(bytes).await; }
     pub fn report(&self, status: &mut Value, block: usize) {
         status["bytes_per_second"] = json!(self.1.bytes_per_second);`]]);
+  injectPlayback(modify);
+  injectHints(modify,build);
+  copyFileSync(new URL('../engine/commit_tests.rs',import.meta.url),join(build,'src/ipc/download/commit_tests.rs'));
+  // A checksum is durable before the exclusive rename. Until the data part
+  // disappears it can verify a resume, but cannot vouch for a competing file.
+  copyFileSync(new URL('../engine/commit.rs',import.meta.url),join(build,'src/transfer/commit.rs'));
+  modify('src/transfer.rs', [['mod unix;', 'mod unix;\nmod commit;\npub use commit::ensure_published;']]);
   modify('src/ipc/download.rs', [
+    ['fn complete(\n    path: &Path,', 'fn complete(\n    path: &Path,\n    key: &str,'],
+    ['    let mut buf = vec![0u8; 256 * 1024];', `    transfer::ensure_published(path, key, size)?;
+    let mut buf = vec![0u8; 256 * 1024];`],
+    ['            let size = item.size;', '            let size = item.size;\n            let verify_key = key.clone();'],
+    ['complete(&locked.path, &verify, size, verify_stop)', 'complete(&locked.path, &verify_key, &verify, size, verify_stop)'],
+  ]);
+  // Preserve both upstream restart assertions; supply the same synthetic key as check().
+  modify('src/ipc/download/restart.rs', [
+    ['    let verify = check(&path, "offline").unwrap();', `    let verify = check(&path, "offline").unwrap();
+    let complete = |path: &Path, verify: &queue::Check, size, stop| super::complete(path, "offline", verify, size, stop);`],
+  ]);
+  modify('src/ipc/delivery.rs', [['        Ok(file)', `        tdl_rust::transfer::ensure_published(&out.path, &key, item.size)?;
+        Ok(file)`]]);
+  modify('src/ipc/download.rs', [['mod restart;', 'mod restart;\n#[cfg(test)]\nmod commit_tests;']]);
+  modify('src/ipc/download.rs', [
+    // Disk progress includes resumed and sparse preview parts. Publish the
+    // cumulative verified remote payload instead, including earlier attempts.
+    ['"bytes":bytes,"total":total,"part_retries":prior', '"bytes":bytes,"total":total,"fetchedBytes":accounting.fetched.get().saturating_add(input.fetched()),"part_retries":prior'],
+    ['"skipped":false,"reused_bytes":accounting.reused(item.size)', '"skipped":false,"fetchedBytes":accounting.fetched.get(),"reused_bytes":accounting.reused(item.size)'],
     ['        let workers = input.workers(part_size);', `        // Only after live resolution, source identity checks and backend authorization.
         let sparse = super::sparse::Media::new(user.id, &item.peer, item.message_id, &item.media_id, item.size);
         let workers = input.workers(part_size);`],
@@ -99,6 +232,79 @@ try {
   modify('src/ipc/download.rs', [
     ['telegram::Source::from_peer(user.client, pool, d.reference, item.message_id).await?', 'telegram::Source::for_media(user.client, pool, d.reference, item.message_id, &item.media_id, item.size).await?'],
     [`        if d.chat.id != item.peer {\n            return Err("wrong_peer");\n        }`, `        if d.chat.id != item.peer {\n            return Err("wrong_peer");\n        }\n        if d.chat.protected {\n            return Err("content_protected");\n        }`]]);
+  // Keep the old flat download command. Bound downloads never adopt an
+  // existing target, even if a legacy checksum would have allowed a skip.
+  copyFileSync(new URL('../engine/download_proof.rs',import.meta.url),join(build,'src/ipc/download/proof.rs'));
+  modify('src/ipc/wire.rs', [['    "download",','    "download_proof_v1",\n    "download",']]);
+  modify('src/ipc/mod.rs', [
+    ['Download(download::Item),', 'Download(download::proof::Request),'],
+    ...[7,3].map(n=>{
+      const start=`Command::Download(download::Item {\n            peer: "9".into(),\n            message_id: ${n},`;
+      return [start,start.replace('download::Item','download::proof::Request::Legacy(download::Item')];
+    }),
+    ['        });\n        a.workers = Some(1);','        }));\n        a.workers = Some(1);'],
+    ['        });\n        let task = active.admit(6, &job).unwrap();','        }));\n        let task = active.admit(6, &job).unwrap();'],
+  ]);
+  // Charge before each transport submission (including redirects, retries,
+  // rehomes and cancelled in-flight pieces), not when a read future resolves.
+  modify('crates/desktop-download/src/file.rs', [
+    ['    fetched: AtomicU64,', '    fetched: AtomicU64,\n    meter: Option<Arc<AtomicU64>>,'],
+    ['            fetched: AtomicU64::new(0),','            fetched: AtomicU64::new(0),\n            meter: None,'],
+    ['    pub fn fetched(&self) -> u64 {', `    pub fn meter(&mut self, counter: Arc<AtomicU64>) { self.meter = Some(counter); }
+    fn charge(&self) {
+        if let Some(counter) = &self.meter {
+            let _ = counter.fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_add(PART as u64)));
+        }
+    }
+    pub fn fetched(&self) -> u64 {`],
+    ['ReadPart::source(v.doc.location.clone(), offset)', 'self.charge(); ReadPart::source(v.doc.location.clone(), offset)'],
+    ['|| ReadPart::cdn(c.token.clone(), offset)', '|| { self.charge(); ReadPart::cdn(c.token.clone(), offset) }'],
+  ]);
+  modify('src/ipc/engine.rs', [['    pub fn fetched(&self) -> u64 {', `    pub fn meter(&mut self, counter: std::sync::Arc<std::sync::atomic::AtomicU64>) {
+        self.0.meter(counter);
+    }
+    pub fn fetched(&self) -> u64 {`]]);
+  modify('src/ipc/download.rs', [
+    ['impl Item {','pub(super) mod proof;\n\nimpl Item {'],
+    ['        accounting: &Accounting,','        accounting: &Accounting,\n        attempt: &proof::Attempt,'],
+    ['        let input = self.backend.open(id, &source).await?;', `        let mut input = self.backend.open(id, &source).await?;
+        if attempt.token.is_some() { input.meter(attempt.dispatched.clone()); }`],
+    ['        let disk = disk?;', '        let disk = disk?;\n        attempt.published.set(true);'],
+    ['            let digest = digest.clone();\n            let _ = tokio::task::spawn_blocking(move || {', `            let digest = digest.clone();
+            let challenge = attempt.token.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Some(token) = challenge {
+                    // A failed marker write cannot unpublish the data; without
+                    // the marker a later restart will conservatively refuse it.
+                    let _ = proof::record(&out.path, &key, &token, identity, &digest);
+                }`],
+    ['        item: Item,\n        mut stop:', '        request: proof::Request,\n        mut stop:'],
+    ['        item.validate()?;\n        let out = Arc::new(self.root.output(&item.path, true)?);', `        let (item, token, proof_only) = request.unpack()?;
+        item.validate()?;
+        let attempt = proof::Attempt { token, ..Default::default() };
+        let out = Arc::new(match self.root.output(&item.path, !proof_only) {
+            Err("missing_parent") if proof_only => return Ok(Value::Null),
+            other => other?,
+        });`],
+    ['            let locked = out.clone();', `            let locked = out.clone();
+            if proof_only {
+                let token = attempt.token.clone().ok_or("invalid_job")?;
+                let key = key.clone();
+                let size = item.size;
+                return tokio::task::spawn_blocking(move || proof::lookup(&locked, &key, size, &token, verify_stop))
+                    .await.map_err(|_| "read_result")?;
+            }
+            if attempt.token.is_some() && paths::regular(&out.path)?.is_some() { return Err("output_exists"); }`],
+    ['                return Ok(done);','                if attempt.token.is_some() { return Err("output_exists"); }\n                return Ok(done);'],
+    ['self.fetch(id, &item, &out, &key, &accounting).await','self.fetch(id, &item, &out, &key, &accounting, &attempt).await'],
+    ['        if let Some(cache) = self.cache {','        if proof_only { return result; }\n        if let Some(cache) = self.cache {'],
+    ['        result\n    }\n}', '        attempt.finish(result, item.size)\n    }\n}'],
+  ]);
+  modify('src/ipc/paths/unix.rs', [['        Err(_) => Err("unsafe_path"),\n    }\n}', `        Err(e) if e.kind() == ErrorKind::NotFound => Err("missing_parent"),
+        Err(_) => Err("unsafe_path"),
+    }\n}`]]);
+  modify('src/ipc/paths/windows.rs', [['        .open(path)\n        .map_err(|_| "unsafe_path")?;', `        .open(path)
+        .map_err(|e| if e.kind() == ErrorKind::NotFound { "missing_parent" } else { "unsafe_path" })?;`]]);
   // Decode only the inline thumbnail already returned by get_me. No extra RPC or cache.
   writeFileSync(join(build,'third_party/grammers/grammers-client/src/media/photo_sizes.rs'),`
 impl PhotoSize {
@@ -127,8 +333,10 @@ mod poster;`],
   modify('src/ipc/mod.rs',[
     ['enum Query {', `enum Query {
     Dialogs { cursor: Option<String>, limit: usize },
+    CatalogReview { peer: String, ids: Vec<i32> },
+    CatalogCounts { peer: String },
     VideoPart { peer: String, message_id: i32, media_id: String, size: u64, offset: u64 },
-    MediaCover { peer: String, message_id: i32, media_id: String, size: u64 },`],
+    MediaCover { peer: String, message_id: i32, media_id: String, size: u64, #[serde(default)] photo: Option<tdl_rust::telegram::photo::Request> },`],
     ['Query::Identity => json!(user.me.chat),',`Query::Identity => {
                 use base64::Engine;
                 let mut me = json!(user.me.chat);
@@ -150,7 +358,7 @@ mod poster;`],
     ['let kind = album_kind(info.as_ref().ok_or("invalid_album")?.kind)?;', 'let kind = album_kind(info.as_ref().ok_or("invalid_album")?.source_kind)?;']]);
   modify('src/user/delivery/upload.rs', [['force_file: media.kind == "document",', 'force_file: media.source_kind == "document",']]);
   modify('src/telegram.rs', [
-    ['mod desktop;', `mod desktop;\npub mod cover;\npub mod selection;\npub mod video;`],
+    ['mod desktop;', `mod desktop;\npub mod cover;\npub mod photo;\npub mod selection;\npub mod video;`],
     [`use grammers_client::{\n    Client, InvocationError,\n    media::{Downloadable, Media},\n    tl,\n};`, `use grammers_client::{Client, InvocationError, tl};`],
     [`async fn resolve(\n    client: &Client,\n    pool: &FilePool,\n    peer: PeerRef,\n    message_id: i32,\n) -> Result<(String, u64, Reference)> {`, `async fn resolve(\n    client: &Client,\n    pool: &FilePool,\n    peer: PeerRef,\n    message_id: i32,\n    want: Option<(&str, u64)>,\n) -> Result<(String, u64, Reference)> {`],
     [`    let media = message.media().ok_or("no_media")?;\n    let size = media.size().filter(|n| *n > 0).ok_or("unknown_size")? as u64;\n    let id = match &media {\n        Media::Photo(p) => format!("photo:{}", p.id()),\n        Media::Document(d) => format!("document:{}", d.id()),\n        Media::Sticker(s) => format!("document:{}", s.document.id()),\n        _ => return Err("unsupported_media"),\n    };\n    Ok((\n        id,\n        size,\n        Reference {\n            location: media.to_raw_input_location().ok_or("no_location")?,\n            dc: media.dc_id().ok_or("no_dc")?,\n            revision: 0,\n        },\n    ))`, `    let tl::enums::Message::Message(raw) = &message.raw else {\n        return Err("unsupported_media");\n    };\n    if raw.noforwards || raw.ttl_period.is_some() {\n        return Err("content_protected");\n    }\n    let media = raw.media.as_ref().ok_or("no_media")?;\n    let selected = selection::resolve(media, want)?;\n    Ok((\n        selected.identity,\n        selected.size,\n        Reference {\n            location: selected.location,\n            dc: selected.dc,\n            revision: 0,\n        },\n    ))`],
@@ -167,9 +375,9 @@ mod poster;`],
   modify('src/ipc/mod.rs', [
     ['async fn read(&self, query: Query) -> Result<Value> {', 'async fn read(&self, id: u64, query: Query) -> Result<Value> {'],
     ['result=self.read(q)=>result,', 'result=self.read(id, q)=>result,'],
-    [`            Query::Dialogs { cursor, limit } => user.dialogs(cursor.as_deref(), limit).await?,`, `            Query::Dialogs { cursor, limit } => user.dialogs(cursor.as_deref(), limit).await?,\n            Query::VideoPart { peer, message_id, media_id, size, offset } => {\n                video_part::read(self, id, &peer, message_id, &media_id, size, offset).await?\n            }\n            Query::MediaCover { peer, message_id, media_id, size } => {\n                media_cover::read(self, id, &peer, message_id, &media_id, size).await?\n            }`],
+    [`            Query::Dialogs { cursor, limit } => user.dialogs(cursor.as_deref(), limit).await?,`, `            Query::Dialogs { cursor, limit } => user.dialogs(cursor.as_deref(), limit).await?,\n            Query::VideoPart { peer, message_id, media_id, size, offset } => {\n                video_part::read(self, id, &peer, message_id, &media_id, size, offset).await?\n            }\n            Query::MediaCover { peer, message_id, media_id, size, photo } => {\n                media_cover::read(self, id, &peer, message_id, &media_id, size, photo).await?\n            }`],
   ]);
-  modify('src/ipc/wire.rs', [['    "cleanup",', `    "cleanup",\n    "video_part",\n    "media_cover",`]]);
+  modify('src/ipc/wire.rs', [['    "cleanup",', `    "cleanup",\n    "video_part",\n    "media_cover",\n    "photo_meter_v1",`]]);
   writeFileSync(join(build,'src/ipc/mod.rs'),`\n#[test]
 fn preview_and_metadata_fit_alongside_four_downloads() {
     let mut activity = Activity { schedule: crate::cli::Schedule::Priority, workers: Some(4), ..Default::default() };
@@ -187,11 +395,22 @@ fn desktop_command_contract() {
     use grammers_client::media::PhotoSize;
     assert!(wire::CAPS.contains(&"byte_pacing_v1"));
     assert!(wire::CAPS.contains(&"byte_pacing_unlimited_v1"));
+    assert!(wire::CAPS.contains(&"disk_reserve_v1"));
+    assert!(wire::CAPS.contains(&"download_proof_v1"));
+    for proof_only in [true, false] {
+        let item = json!({"peer":"-1","message_id":1,"media_id":"photo:1","size":12,"path":"1.jpg"});
+        serde_json::from_value::<Command>(json!({"op":"download","args":{"item":item,"delivery_token":"a".repeat(64),"proof_only":proof_only}})).unwrap();
+    }
+    assert!(wire::CAPS.contains(&"disk_reserve_live_v1"));
+    assert!(wire::CAPS.contains(&"catalog_review"));
+    assert!(wire::CAPS.contains(&"catalog_counts"));
+    assert!(wire::CAPS.contains(&"photo_meter_v1"));
     for bad in [&[][..], &[1,0,1,0], &[2,8,8,1], &[1;8193]] {assert!(PhotoSize::desktop_avatar(bad).is_none());}
     let jpeg = PhotoSize::desktop_avatar(&[1,8,8,1]).unwrap();
     assert!(jpeg.starts_with(&[255,216]) && jpeg.ends_with(&[255,217]));
     for value in [json!({"op":"status"}), json!({"op":"cancel","args":{"target":1}}),
         json!({"op":"read","args":{"method":"dialogs","cursor":null,"limit":50}}),
+        json!({"op":"read","args":{"method":"catalog_counts","peer":"-1"}}),
         json!({"op":"read","args":{"method":"video_part","peer":"-1","message_id":1,"media_id":"document:7","size":12,"offset":0}}),
         json!({"op":"read","args":{"method":"media_cover","peer":"-1","message_id":1,"media_id":"photo:7","size":12}}),
         json!({"op":"download","args":{"peer":"-1","message_id":1,"media_id":"photo:1","size":12,"path":"1.jpg"}})] {
@@ -230,6 +449,15 @@ fn desktop_command_contract() {
     assert_eq!(serde_json::to_value(&off).unwrap()["variants"].as_array().unwrap().len(), 1);
     assert!(serde_json::from_value::<Command>(json!({"method":"status"})).is_err());
 }\n`,{flag:'a'});
+  injectMetadataMeter(modify,build);
+  const sender = 'third_party/grammers/grammers-mtsender/src';
+  copyFileSync(new URL('../engine/network_meter.rs',import.meta.url),join(build,sender,'network_meter.rs'));
+  modify(`${sender}/lib.rs`, [['mod sender_pool;', 'mod sender_pool;\npub mod network_meter;']]);
+  modify(`${sender}/sender.rs`, [
+    ['self.state.handle_net_read(n)?;', 'crate::network_meter::read(n);\n        self.state.handle_net_read(n)?;'],
+    ['if self.state.handle_net_write(n) {', 'crate::network_meter::written(n);\n        if self.state.handle_net_write(n) {'],
+  ]);
+  modify('src/main.rs', [['let mut startup_stage = None;', 'let _network = grammers_client::sender::network_meter::Reporter::start();\n    let mut startup_stage = None;']]);
   mkdirSync(dest,{recursive:true});
   process.env.CARGO_TARGET_DIR=dest;
   run(build,'cargo','test','--locked');
@@ -242,3 +470,4 @@ fn desktop_command_contract() {
   }
   console.log(binary);
 } finally {rmSync(work,{recursive:true,force:true});}
+import injectMetadataMeter from './engine-metadata-meter.mjs';

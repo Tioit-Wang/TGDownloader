@@ -65,8 +65,9 @@ pub async fn begin_login(
     let mut hello = Some(frame(api, hash, phone, &proxy)?);
     tauri::async_runtime::spawn_blocking(move || {
         let data = workspace::data_dir(&app)?;
-        let slot = Profile::acquire(&data, std::num::NonZeroU64::MIN)
-            .map_err(|_| "账号目录被占用或不可用")?;
+        let slot = crate::links::browse::standalone(|| {
+            Profile::acquire(&data, std::num::NonZeroU64::MIN).map_err(|_| "账号目录被占用或不可用")
+        })?;
         let db = Store::open(&data.join("tasks.db")).map_err(|_| "数据库不可用")?;
         logout::require_empty(&db)?;
         if !slot.login_available().map_err(|_| "无法检查已有授权")? {
@@ -165,18 +166,22 @@ pub async fn begin_login(
     })
     .await
     .map_err(|_| "登录线程异常")?
+    .inspect(|_| crate::journal::Event::Login.status(true))
+    .inspect_err(|_| crate::journal::Event::Login.status(false))
 }
 #[test]
 fn mandatory_proxy() {
-    for bad in ["", "direct", "0.0.0.0:7890", "127.0.0.1:0"] {
+    for bad in ["direct", "0.0.0.0:7890", "127.0.0.1:0"] {
         assert!(frame(1, "a".repeat(32), String::new(), bad).is_err());
     }
-    let m = frame(1, "a".repeat(32), String::new(), "127.0.0.1:7890").unwrap();
+    let m = frame(1, "a".repeat(32), String::new(), " \t").unwrap();
     assert_eq!(
         m["proxy"],
         json!({"scheme":"socks5","hostname":"127.0.0.1","port":7890})
     );
     assert_eq!(m["method"], "qr");
+    let custom = frame(1, "a".repeat(32), String::new(), "127.0.0.1:1080").unwrap();
+    assert_eq!(custom["proxy"]["port"], 1080);
 }
 
 #[test]

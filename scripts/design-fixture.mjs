@@ -83,6 +83,7 @@ export default async function designFixture(mode = 'workspace') {
 
   Object.assign(desktop, {
     available: () => mode !== 'web',
+    networkTotals: async () => window.__networkIdle ?? [Math.round(performance.now()*2097.152), Math.round(performance.now()*32.768)],
     startup: async () => ['0.1.0', mode === 'login' ? null : 'DEMO-ACCOUNT', mode === 'login' ? null : '127.0.0.1:10080', false],
     saveProxy: async (_account,proxy) => proxy,
     discardLogin: async () => false,
@@ -119,6 +120,12 @@ export default async function designFixture(mode = 'workspace') {
   document.body.replaceChildren();
   const host = document.body.appendChild(document.createElement('div'));
   const root = createRoot(host);
+  if (mode === 'network') {
+    const {default:Navigation} = await import('/src/Navigation.tsx');
+    root.render(React.createElement('div',{className:'desk'},React.createElement(Navigation,{active:'groups',onChange:()=>{}})));
+    await wait(()=>$('.desk-rail .rail-network'),'network rail');
+    return {mode};
+  }
   root.render(React.createElement(App));
 
   const isVisible = el => {

@@ -15,6 +15,12 @@ export function downloadQuality(){
  return value==='primary'?'original':String(value);
 }
 export const resolution=(v:Variant)=>Math.min(Number(v.width)||0,Number(v.height)||0);
+// Older IndexedDB snapshots may contain HLS manifests and auxiliary documents.
+export function videoVersions(row:Row):Row {
+ if(!row.variants||!(row.kind==='video'||/\.(mp4|webm|mkv)$/i.test(row.path??'')))return row;
+ const variants=row.variants.filter(v=>v.mime==null||['video/mp4','video/webm','video/x-matroska'].includes(v.mime));
+ return variants.length===row.variants.length?row:{...row,variants};
+}
 export function choose(list:Variant[],target:Target):Variant|undefined {
  if(!list.length)return undefined;
  if(list.length===1||target==='primary')return list[0];
@@ -38,12 +44,28 @@ let target:Target|'auto'='auto';let sourceId:string|undefined;
 export function selectPlayback(_row:Row,variant?:Variant){target=variant?resolution(variant)||'primary':'auto';sourceId=variant?.media_id}
 export const currentTarget=()=>target;
 export const manualPlayback=()=>!!sourceId;
+// Keep the estimate in memory only. Choose once on open, never restart a playing
+// stream just because another block arrived. Leave headroom for variable bitrates.
+let throughput=0,measuredAt=0;
+export function samplePlaybackRate(bps:number){
+ if(!Number.isFinite(bps)||bps<=0)return;
+ const now=performance.now();
+ throughput=throughput&&now-measuredAt<60000?throughput*.65+bps*.35:bps;
+ measuredAt=now;
+}
+function automatic(row:Row,list:Variant[]){
+ if(list.length<2||!row.duration||row.duration<=0||!Number.isFinite(row.duration))return list[0];
+ const budget=(throughput&&performance.now()-measuredAt<60000?throughput:180*1024)*.75*row.duration;
+ const viable=list.filter(v=>v.size>0&&v.size<=budget);
+ return viable.length?choose(viable,'best'):choose(list,'smallest');
+}
 export function playVariant(row:Row):Variant|undefined {
  const list=row.variants||[];
  if(sourceId){const found=list.find(v=>v.media_id===sourceId);if(found)return found}
  if(target!=='auto')return choose(list,target);
  const {play}=preferences();
- return list.find(v=>v.localId)||choose(list,play==='auto'?'primary':play);
+ const local=row.catalog?.local==='available'?(row.catalog.sources??[row.media_id]):[];
+ return list.find(v=>v.localId||local.includes(v.media_id))||(play==='auto'?automatic(row,list):choose(list,play));
 }
 export function downloadRow(row:Row,target:Target,requested?:string):Row {
  const list=row.variants||[];

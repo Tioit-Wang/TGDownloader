@@ -100,7 +100,7 @@ impl Store {
     ) -> Result<usize> {
         self.call(move |db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let added = Self::insert_rows(&tx, pending.account, &root, rows)?;
+            let added = Self::insert_from(&tx, pending.account, &root, rows, "bot", None)?;
             pending.finish(&tx)?;
             tx.commit()?;
             Ok(added)

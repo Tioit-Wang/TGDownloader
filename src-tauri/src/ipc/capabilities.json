@@ -1,4 +1,6 @@
 [
-  "binding", "identity", "history", "messages", "album", "download", "cancel",
+  "binding", "identity", "history", "messages", "album", "disk_reserve_v1", "download", "cancel",
+  "catalog_review", "catalog_counts", "disk_reserve_live_v1", "playback_cap_v1", "photo_meter_v1",
+  "discovery_hints_v1", "download_proof_v1",
   "status", "dialogs", "cleanup", "byte_pacing_v1", "byte_pacing_unlimited_v1", "video_part", "media_cover"
 ]

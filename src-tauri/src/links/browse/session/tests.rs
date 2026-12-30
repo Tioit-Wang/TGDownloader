@@ -15,12 +15,17 @@ fn player(worker: Worker, root: &Path, tuning: Tuning) -> Playing {
         row: json!({}),
         last: Instant::now(),
         block: Some((0, vec![42])),
+        meter: None,
     }
 }
 fn empty() -> Session {
     Session {
         player: None,
         queue: None,
+        idle: None,
+        readers: None,
+        hints: None,
+        acquired: None,
         exclusive: false,
     }
 }
@@ -147,3 +152,290 @@ fn retune_or_reconnect_preserves_stream_not_old_blocks() {
         status(s.player.as_mut().unwrap().worker.as_mut().unwrap())
     );
 }
+
+#[test]
+fn idle_profile_is_visible_to_foreground() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let acquire = || Profile::acquire(root, NonZeroU64::MIN);
+    let session = Mutex::new(empty());
+    assert!(
+        session
+            .lock()
+            .unwrap()
+            .existing(42, root, PROXY)
+            .unwrap()
+            .is_none()
+    );
+    let registration;
+    let mut history = {
+        let worker = with_profile(acquire().unwrap(), "shared");
+        registration = IdleGuard::register(&session, &worker, 42, root, PROXY).unwrap();
+        worker.fork()
+    };
+    assert!(acquire().is_err());
+    let (mut foreground, tuning) = session
+        .lock()
+        .unwrap()
+        .existing(42, root, PROXY)
+        .unwrap()
+        .expect("foreground cannot reconnect while history owns Profile");
+    assert_eq!(tuning, Tuning::default());
+    assert_eq!(status(&mut history), status(&mut foreground));
+    let pending = history.send(json!({"method":"status"}), WAIT).unwrap();
+    let pid = status(&mut foreground);
+    let reply = history.receive().unwrap();
+    assert_eq!((reply.id, reply.data), (pending, pid));
+    drop(history);
+    drop(registration);
+    assert!(
+        session
+            .lock()
+            .unwrap()
+            .existing(42, root, PROXY)
+            .unwrap()
+            .is_none()
+    );
+    assert!(acquire().is_err());
+    assert!(status(&mut foreground)["pid"].is_number());
+    drop(foreground);
+    assert!(acquire().is_ok());
+}
+
+#[test]
+fn idle_preserves_context_when_queue_or_player_ends() {
+    for queue in [false, true] {
+        for end_first in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let acquire = || Profile::acquire(root, NonZeroU64::MIN);
+            let tuning = Tuning::new(8, 0).unwrap();
+            let mut state = empty();
+            let worker = with_profile(acquire().unwrap(), "shared");
+            if queue {
+                drop(
+                    state
+                        .start(42, root, PROXY, tuning, || Ok((worker, root.into(), 42)))
+                        .unwrap(),
+                );
+            } else {
+                state.player = Some(player(worker, root, tuning));
+            }
+            let (mut history, _) = state.existing(42, root, PROXY).unwrap().unwrap();
+            let session = Mutex::new(state);
+            let end = || {
+                let mut s = session.lock().unwrap();
+                if queue {
+                    s.end();
+                } else {
+                    s.player = None;
+                }
+            };
+            if end_first {
+                end();
+            }
+            for (owner, path, proxy) in [
+                (43, root, PROXY),
+                (42, Path::new("another"), PROXY),
+                (42, root, "127.0.0.1:7890"),
+            ] {
+                assert_eq!(
+                    IdleGuard::register(&session, &history, owner, path, proxy).err(),
+                    Some(CHANGED)
+                );
+            }
+            let guard = IdleGuard::register(&session, &history, 42, root, PROXY).unwrap();
+            if !end_first {
+                end();
+            }
+            let (mut q, _, _) = session
+                .lock()
+                .unwrap()
+                .start(42, root, PROXY, tuning, || panic!("must reuse idle fork"))
+                .unwrap();
+            assert_eq!(status(&mut history), status(&mut q));
+            drop(history);
+            drop(guard);
+            drop(q);
+            assert!(acquire().is_err(), "queue must still own Profile");
+            let mut state = session.lock().unwrap();
+            assert_eq!(state.existing(42, root, PROXY).unwrap().unwrap().1, tuning);
+            state.end();
+            assert!(acquire().is_ok());
+        }
+    }
+}
+
+#[test]
+fn idle_conflicts_leave_player_intact_until_retry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let launch = || with_profile(Profile::acquire(root, NonZeroU64::MIN).unwrap(), "shared");
+    let session = Mutex::new(empty());
+    let mut worker = launch();
+    let pid = status(&mut worker);
+    assert_eq!(
+        IdleGuard::register(&session, &worker, 42, root, PROXY).err(),
+        Some(CHANGED)
+    );
+    assert!(
+        session
+            .lock()
+            .unwrap()
+            .existing(42, root, PROXY)
+            .unwrap()
+            .is_none()
+    );
+    let guard = IdleGuard::register(&session, &worker, 42, root, PROXY).unwrap();
+    assert_eq!(
+        IdleGuard::register(&session, &worker, 42, root, PROXY).err(),
+        Some(IDLE_BUSY)
+    );
+    drop(worker);
+    let new = Tuning::new(7, 0).unwrap();
+    {
+        let mut state = session.lock().unwrap();
+        for (owner, path, proxy) in [
+            (43, root, PROXY),
+            (42, Path::new("another"), PROXY),
+            (42, root, ""),
+        ] {
+            assert_eq!(state.existing(owner, path, proxy).err(), Some(CHANGED));
+        }
+        let (w, t) = state.existing(42, root, PROXY).unwrap().unwrap();
+        state.player = Some(player(w, root, t));
+        assert_eq!(state.handoff(), Err(IDLE_BUSY));
+        assert_eq!(
+            state
+                .start(42, root, PROXY, new, || panic!("retune while busy"))
+                .err(),
+            Some(IDLE_BUSY)
+        );
+        assert!(!state.exclusive && state.queue.is_none());
+        let p = state.player.as_mut().unwrap();
+        assert_eq!(p.block, Some((0, vec![42])));
+        assert_eq!(pid, status(p.worker.as_mut().unwrap()));
+    }
+    drop(guard);
+    let mut state = session.lock().unwrap();
+    assert_eq!(
+        pid,
+        status(state.player.as_mut().unwrap().worker.as_mut().unwrap())
+    );
+    drop(
+        state
+            .start(42, root, PROXY, new, || Ok((launch(), root.into(), 42)))
+            .unwrap(),
+    );
+    assert!(state.player.as_ref().unwrap().block.is_none());
+    state.end();
+    state.handoff().unwrap();
+    assert!(state.existing(42, root, PROXY).is_err());
+    drop(state);
+    let other = launch();
+    assert_eq!(
+        IdleGuard::register(&session, &other, 42, root, PROXY).err(),
+        Some("账号正在交接，请稍后重试")
+    );
+    assert!(session.lock().unwrap().exclusive);
+}
+
+#[test]
+fn idle_disconnect_reports_network_and_keeps_profile_until_drop() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let acquire = || Profile::acquire(root, NonZeroU64::MIN);
+    let session = Mutex::new(empty());
+    let mut worker = with_profile(acquire().unwrap(), "shared");
+    assert!(
+        session
+            .lock()
+            .unwrap()
+            .existing(42, root, PROXY)
+            .unwrap()
+            .is_none()
+    );
+    let guard = IdleGuard::register(&session, &worker, 42, root, PROXY).unwrap();
+    let disconnected = worker.fork();
+    worker.send(json!({"method":"download"}), WAIT).unwrap();
+    drop(worker); // an abandoned exchange disconnects the mock transport
+    assert_eq!(
+        session.lock().unwrap().existing(42, root, PROXY).err(),
+        Some(NETWORK)
+    );
+    drop(guard);
+    assert_eq!(
+        IdleGuard::register(&session, &disconnected, 42, root, PROXY).err(),
+        Some(NETWORK)
+    );
+    assert!(acquire().is_err());
+    drop(disconnected);
+    assert!(acquire().is_ok());
+}
+
+#[test]
+fn overlapping_batches_pin_the_same_profile_until_both_inboxes_exit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let acquire = || Profile::acquire(root, NonZeroU64::MIN);
+    let session = Mutex::new(empty());
+    assert!(
+        session
+            .lock()
+            .unwrap()
+            .existing(42, root, PROXY)
+            .unwrap()
+            .is_none()
+    );
+    let mut first = with_profile(acquire().unwrap(), "coverWave");
+    let pid = status(&mut first);
+    let a = ReadGuard::register(&session, &first, 42, root, PROXY).unwrap();
+    let (mut second, _) = session
+        .lock()
+        .unwrap()
+        .existing(42, root, PROXY)
+        .unwrap()
+        .unwrap();
+    let b = ReadGuard::register(&session, &second, 42, root, PROXY).unwrap();
+    assert_eq!(session.lock().unwrap().readers.as_ref().unwrap().1, 2);
+    assert!(session.lock().unwrap().existing(43, root, PROXY).is_err());
+    assert_eq!(session.lock().unwrap().handoff(), Err(IDLE_BUSY));
+    let mut forks = [first.fork(), first.fork(), second.fork(), second.fork()];
+    let mut n = 0;
+    let ids=forks.each_mut().map(|w|{
+        n+=1;
+        w.send(json!({"method":"media_cover","message_id":n,"media_id":format!("document:{n}"),"peer":"-1","size":3}),WAIT).unwrap()
+    });
+    assert!(ids.windows(2).all(|p| p[1] > p[0]));
+    for i in (0..4).rev() {
+        let event = forks[i].receive().unwrap();
+        assert_eq!(event.id, ids[i]);
+        assert_eq!(event.data, json!({"n":i+1,"peak":4,"pid":pid["pid"]}));
+    }
+    drop(forks);
+    drop(first);
+    drop(a);
+    assert!(acquire().is_err());
+    assert_eq!(session.lock().unwrap().readers.as_ref().unwrap().1, 1);
+    assert_eq!(status(&mut second), pid);
+    let (mut idle, _) = session
+        .lock()
+        .unwrap()
+        .existing(42, root, PROXY)
+        .unwrap()
+        .unwrap();
+    let idle_guard = IdleGuard::register(&session, &idle, 42, root, PROXY).unwrap();
+    drop(second);
+    drop(b);
+    assert!(session.lock().unwrap().readers.is_none());
+    assert_eq!(status(&mut idle), pid);
+    drop(idle);
+    drop(idle_guard);
+    assert!(acquire().is_ok());
+    println!(
+        "FIXTURE T3 A4 real Profile one process two batches, four submitted inboxes drained 4/3/2/1; pins 2→1→0; idle still works, final lock released"
+    );
+}
+
+#[path = "hints/tests.rs"]
+mod hint_cases;

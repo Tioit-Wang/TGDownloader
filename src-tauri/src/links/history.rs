@@ -342,6 +342,34 @@ struct ScanRequest {
     pending: Option<Pending>,
     events: Option<Channel<Value>>,
 }
+fn scan_targets(
+    db: &crate::storage::Store,
+    user: i64,
+    mut peers: Vec<String>,
+) -> Result<Vec<String>> {
+    peers.retain(|peer| super::access::scan_guard(db, user, peer).is_ok());
+    if peers.is_empty() {
+        return Err("没有可访问的扫描目标");
+    }
+    Ok(peers)
+}
+
+fn scan_page(
+    w: &mut Worker,
+    db: &crate::storage::Store,
+    user: i64,
+    peer: &str,
+    request: Value,
+) -> Result<Value> {
+    super::access::scan_guard(db, user, peer)?;
+    if request["method"] == "messages" && request["peer"] == peer {
+        // A missing replay message is not group-level permission evidence.
+        query(w, request)
+    } else {
+        super::access::history(w, db, user, peer, request)
+    }
+}
+
 fn execute(
     app: tauri::AppHandle,
     db: std::sync::Arc<crate::storage::Store>,
@@ -385,19 +413,24 @@ fn execute(
         if db.cooling(user).map_err(|_| "冷却状态异常")? {
             return Err("平台等待尚未结束");
         }
-        let (mut w, path, owner) = if events.is_none() {
-            crate::workspace::connect_root(
-                crate::workspace::data_dir(&app)?,
-                proxy,
-                root.clone().into(),
-            )?
-        } else {
-            crate::workspace::connect(app, proxy)?
-        };
+        let requested = peers.len();
+        let peers = scan_targets(&db, user, peers)?;
+        let (mut w, path, owner) = super::browse::standalone(|| {
+            if events.is_none() {
+                crate::workspace::connect_root(
+                    crate::workspace::data_dir(&app)?,
+                    proxy,
+                    root.clone().into(),
+                )
+            } else {
+                crate::workspace::connect(app, proxy)
+            }
+        })?;
         if owner != user as u64 || path.to_str() != Some(&root) {
             return Err("账号或目录已变更");
         }
-        let groups = crate::workspace::checked_groups(&mut w, &db, user)?;
+        let peers = super::access::scan_groups(&mut w, &db, user, &peers)?;
+        let blocked = requested - peers.len();
         let scope = match subscription {
             None if replay => json!([
                 "replay-v1",
@@ -429,7 +462,6 @@ fn execute(
                 } else {
                     base.anchored(&options, &db, &stream, now)?
                 };
-                let group = groups.iter().find(|g| g["id"] == peer);
                 let mut p = db
                     .scan_progress(stream.clone())
                     .map_err(|_| "读取扫描位置失败")?;
@@ -457,11 +489,7 @@ fn execute(
                     } else {
                         range.request(&peer, p)
                     };
-                    let response = match group {
-                        None => Err("无权限或会话不可访问"),
-                        Some(g) if g["protected"] != false => Err("会话禁止保存"),
-                        _ => query(&mut w, request),
-                    };
+                    let response = scan_page(&mut w, &db, user, &peer, request);
                     let mut stop = false;
                     let page = match response {
                         Ok(data) if replay => base.replay(&peer, data, &filter)?,
@@ -495,6 +523,7 @@ fn execute(
                     {
                         return Err("会话受保护或不可访问，未推进订阅进度");
                     }
+                    super::access::scan_guard(&db, user, &peer)?;
                     let skipped = page.skipped.len();
                     let reason = page.skipped.first().map(|(_, reason)| reason.clone());
                     let (saved, added) = db
@@ -517,7 +546,7 @@ fn execute(
                 limited += 1;
             }
         }
-        Ok(json!({"added":total,"limited":limited}))
+        Ok(json!({"added":total,"limited":limited,"blocked":blocked}))
     })();
     if let Some(key) = run {
         let label = match &result {

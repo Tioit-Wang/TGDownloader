@@ -6,11 +6,20 @@ fn integer(r: &mut impl Read, n: usize) -> Option<u64> {
     r.read_exact(data.get_mut(8usize.checked_sub(n)?..)?).ok()?;
     Some(u64::from_be_bytes(data))
 }
-// Seek past mdat, including extended-size boxes. Only descend into moov.
+// Skip media data; only descend into moov and its movie extends box (mvex).
 fn mp4(r: &mut (impl Read + Seek), mut end: u64) -> Option<f64> {
     let mut inside = false;
+    let mut movie_end = None;
+    let mut timescale = None;
+    let mut fragment_ticks = None;
     for _ in 0..2048 {
         let start = r.stream_position().ok()?;
+        if start == end {
+            end = movie_end.take()?;
+        }
+        if end.checked_sub(start)? < 8 {
+            return None;
+        }
         let size = integer(r, 4)?;
         let tag = integer(r, 4)?;
         let next = match size {
@@ -27,7 +36,15 @@ fn mp4(r: &mut (impl Read + Seek), mut end: u64) -> Option<f64> {
             end = next;
             continue;
         }
-        if inside && tag == 0x6d766864 {
+        if inside && movie_end.is_none() && tag == 0x6d766578 {
+            // mvex
+            movie_end = Some(end);
+            end = next;
+            continue;
+        }
+        let mvhd = inside && movie_end.is_none() && tag == 0x6d766864;
+        let mehd = movie_end.is_some() && tag == 0x6d656864;
+        if mvhd || mehd {
             let mut hdr = r.take(next - body);
             let width = match integer(&mut hdr, 1)? {
                 0 => 4,
@@ -35,17 +52,28 @@ fn mp4(r: &mut (impl Read + Seek), mut end: u64) -> Option<f64> {
                 _ => return None,
             };
             integer(&mut hdr, 3)?;
-            integer(&mut hdr, width)?;
-            integer(&mut hdr, width)?;
-            let scale = integer(&mut hdr, 4)?;
-            let ticks = integer(&mut hdr, width)?;
-            if scale == 0 || ticks == u64::MAX || (width == 4 && ticks == u32::MAX as u64) {
-                return None;
+            if mvhd {
+                integer(&mut hdr, width)?;
+                integer(&mut hdr, width)?;
+                let scale = integer(&mut hdr, 4)?;
+                if scale == 0 {
+                    return None;
+                }
+                timescale = Some(scale);
             }
-            return Some(ticks as f64 * 1000. / scale as f64);
-        }
-        if next == end {
-            return None;
+            let ticks = integer(&mut hdr, width)?;
+            let valid =
+                ticks != 0 && ticks != u64::MAX && !(width == 4 && ticks == u32::MAX as u64);
+            if valid && mehd {
+                fragment_ticks = Some(ticks);
+            }
+            // Fragmented MP4 often sets mvhd.duration to zero. mehd uses the
+            // same timescale and may precede mvhd in the movie box.
+            if let Some(scale) = timescale {
+                if let Some(duration) = (mvhd && valid).then_some(ticks).or(fragment_ticks) {
+                    return Some(duration as f64 * 1000. / scale as f64);
+                }
+            }
         }
         r.seek(SeekFrom::Start(next)).ok()?;
     }
@@ -118,15 +146,80 @@ fn probe(path: &Path) -> Option<i64> {
         .contains(&ms)
         .then_some(ms as i64)
 }
+// Ordinary reads only probe videos on the requested page. A duration filter
+// must also consider videos not yet indexed, before SQL excludes them.
+pub(super) fn library_page(
+    store: &Store,
+    db: &Connection,
+    user: i64,
+    root: &str,
+    f: &Value,
+) -> Result<Value> {
+    let result = page(db, user, root, f)?; // validates workspace scope and filters first
+    if f.get("coverId").is_some() {
+        return Ok(result);
+    }
+    let filtered = ["minMs", "maxMs"]
+        .iter()
+        .any(|&key| f[key].as_i64().unwrap_or(0) > 0);
+    let ids = if filtered {
+        if f["before"] != 0 {
+            return Ok(result);
+        }
+        None
+    } else {
+        let ids: Vec<_> = result["rows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|r| {
+                r["durationMs"].as_i64().unwrap_or(0) <= 0
+                    && matches!(r["format"].as_str(), Some("mp4" | "webm" | "mkv"))
+            })
+            .filter_map(|r| r["id"].as_i64())
+            .collect();
+        if ids.is_empty() {
+            return Ok(result);
+        }
+        Some(json!(ids).to_string())
+    };
+    let changes = index_rows(store, db, user, root, ids.as_deref())?;
+    if changes["added"] == 0 {
+        Ok(result)
+    } else {
+        page(db, user, root, f)
+    }
+}
+
 fn index(store: &Store, db: &Connection, user: i64, root: &str) -> Result<Value> {
+    index_rows(store, db, user, root, None)
+}
+
+fn index_rows(
+    store: &Store,
+    db: &Connection,
+    user: i64,
+    root: &str,
+    ids: Option<&str>,
+) -> Result<Value> {
     let mut cursor = 0i64;
     let mut added = 0usize;
     let mut unknown = 0usize;
     loop {
-        let batch=(||->rusqlite::Result<Vec<_>>{
- let mut q=db.prepare("SELECT t.rowid,t.bytes,r.path,r.digest FROM tasks t JOIN receipts r ON r.rowid=(SELECT rowid FROM receipts WHERE account=t.account AND peer=CAST(t.peer AS TEXT) AND message=t.message AND media=t.media AND (t.receipt_path IS NULL OR path=t.receipt_path) ORDER BY finished DESC,rowid DESC LIMIT 1) WHERE t.account=? AND t.root=? AND t.state='completed' AND t.rowid>? AND t.duration_ms IS NULL AND t.bytes=r.bytes AND (lower(substr(r.path,-4)) IN ('.mp4','.mkv') OR lower(substr(r.path,-5))='.webm') ORDER BY t.rowid LIMIT 64")?;
- q.query_map(params![user,root,cursor],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))?.collect()
- })().map_err(|_|"读取视频索引失败")?;
+        let batch = (|| -> rusqlite::Result<Vec<_>> {
+            // Keep the bounded lookup indexable by rowid, even on a large library.
+            let subset = if ids.is_some() { "AND t.rowid IN (SELECT value FROM json_each(?4))" } else { "" };
+            let mut q = db.prepare(&format!("SELECT t.rowid,t.bytes,r.path,r.digest FROM tasks t
+                JOIN receipts r ON r.rowid=(SELECT rowid FROM receipts WHERE account=t.account
+                    AND peer=CAST(t.peer AS TEXT) AND message=t.message AND media=t.media
+                    AND (t.receipt_path IS NULL OR path=t.receipt_path) ORDER BY finished DESC,rowid DESC LIMIT 1)
+                WHERE t.account=?1 AND t.root=?2 AND t.state='completed' AND t.rowid>?3 {subset}
+                AND coalesce(t.duration_ms,0)<=0 AND t.bytes=r.bytes
+                AND (lower(substr(r.path,-4)) IN ('.mp4','.mkv') OR lower(substr(r.path,-5))='.webm')
+                ORDER BY t.rowid LIMIT 64"))?;
+            let args = params![user, root, cursor, ids];
+            q.query_map(&args[..q.parameter_count()], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))?.collect()
+        })().map_err(|_| "读取视频索引失败")?;
         if batch.is_empty() {
             break;
         }
@@ -137,7 +230,7 @@ fn index(store: &Store, db: &Connection, user: i64, root: &str) -> Result<Value>
                 .ok()
                 .and_then(|p| probe(&p))
             {
-                updates.push((id, path, digest, ms))
+                updates.push((id, size, path, digest, ms))
             } else {
                 unknown += 1
             }
@@ -146,14 +239,20 @@ fn index(store: &Store, db: &Connection, user: i64, root: &str) -> Result<Value>
             continue;
         }
         let dir = root.to_owned();
-        added+=store.call(move|c|{
- let tx=c.transaction()?;
- let mut count=0;
- for (id,path,digest,ms) in updates {
- count+=tx.execute("UPDATE tasks AS t SET duration_ms=? WHERE rowid=? AND account=? AND root=? AND state='completed' AND duration_ms IS NULL AND EXISTS(SELECT 1 FROM receipts WHERE account=t.account AND peer=CAST(t.peer AS TEXT) AND message=t.message AND media=t.media AND bytes=t.bytes AND path=? AND digest=? AND (t.receipt_path IS NULL OR path=t.receipt_path))",params![ms,id,user,dir,path,digest])?;
- }
- tx.commit()?;Ok(count)
- }).map_err(|_|"保存视频时长失败")?;
+        added += store.call(move |c| {
+            let tx = c.transaction()?;
+            let mut count = 0;
+            for (id, size, path, digest, ms) in updates {
+                count += tx.execute("UPDATE tasks AS t SET duration_ms=? WHERE rowid=? AND account=?
+                    AND root=? AND state='completed' AND coalesce(duration_ms,0)<=0 AND bytes=?
+                    AND (SELECT path=? AND digest=? AND bytes=t.bytes FROM receipts WHERE account=t.account
+                        AND peer=CAST(t.peer AS TEXT) AND message=t.message AND media=t.media
+                        AND (t.receipt_path IS NULL OR path=t.receipt_path) ORDER BY finished DESC,rowid DESC LIMIT 1)",
+                    params![ms,id,user,dir,size,path,digest])?;
+            }
+            tx.commit()?;
+            Ok(count)
+        }).map_err(|_| "保存视频时长失败")?;
     }
     Ok(json!({"added":added,"unknown":unknown}))
 }

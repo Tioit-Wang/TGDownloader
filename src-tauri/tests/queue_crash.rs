@@ -135,3 +135,93 @@ fn forced_exit_reopen_retry() {
         "PASS resume/retry, stale attempts rejected, 3 synthetic files and 3 receipt hashes matched; 9 confirmed + 6 retained bytes"
     );
 }
+
+#[test]
+fn published_before_queue_commit_at_full_quota() {
+    if let Ok(dir) = std::env::var("TGD_PUBLISHED_FIXTURE") {
+        assert!(fs::read_dir(&dir).unwrap().next().is_none());
+        let db = Store::open(&Path::new(&dir).join("tasks.db")).unwrap();
+        db.register(1, "a".repeat(64)).unwrap();
+        db.quota(1, Some([6, 6, 0, 0])).unwrap();
+        db.enqueue(1, dir.clone(), rows()).unwrap();
+        for n in 1..=2 {
+            let job = db.claim_next(1, dir.clone()).unwrap().unwrap();
+            let key = db.reserve(&job).unwrap().unwrap();
+            let mut r = receipt(&dir, n);
+            r["at"] = json!(job.id);
+            r["owns_file"] = json!(true);
+            if n == 1 {
+                let mut wrong = r.clone();
+                wrong["at"] = json!(job.id + 1);
+                assert!(db.settle_verified(&job, key, &wrong).is_err());
+                db.settle_verified(&job, key, &r).unwrap();
+            } else {
+                // Synthetic publisher's durable completion record, not IPC progress.
+                fs::write(Path::new(&dir).join("published.json"), r.to_string()).unwrap();
+            }
+        }
+        println!("PUBLISHED_READY");
+        std::io::stdout().flush().unwrap();
+        std::thread::park_timeout(Duration::from_secs(20));
+        panic!("parent did not stop publisher");
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().to_str().unwrap().to_owned();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "published_before_queue_commit_at_full_quota",
+            "--nocapture",
+        ])
+        .env("TGD_PUBLISHED_FIXTURE", &dir)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert!(
+        BufReader::new(child.stdout.take().unwrap())
+            .lines()
+            .any(|line| line.unwrap().ends_with("PUBLISHED_READY"))
+    );
+    child.kill().unwrap();
+    assert!(!child.wait().unwrap().success());
+    let path = temp.path().join("tasks.db");
+    let db = Store::open(&path).unwrap();
+    assert_eq!(db.recover_queue(1).unwrap(), 2);
+    assert_eq!(db.quota(1, None).unwrap()["today"], 6);
+    for n in 1..=2 {
+        assert!(db.control(1, n, Control::Resume).unwrap());
+        let job = db.claim_next(1, dir.clone()).unwrap().unwrap();
+        assert_eq!((job.id, job.attempt), (n, 2));
+        assert!(db.reserve(&job).unwrap().is_err());
+        let existing = db.verified_delivery(&job).unwrap();
+        assert_eq!(existing.is_some(), n == 1);
+        let r: Value = existing.unwrap_or_else(|| {
+            serde_json::from_slice(&fs::read(temp.path().join("published.json")).unwrap()).unwrap()
+        });
+        let file = temp.path().join(format!("{n}.jpg")).canonicalize().unwrap();
+        assert_eq!(r["file"], json!(file));
+        let bytes = fs::read(file).unwrap();
+        assert_eq!(r["bytes"], bytes.len());
+        let digest = Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        assert_eq!(r["sha256"], digest);
+        let mut stale = job.clone();
+        stale.attempt = 1;
+        assert!(!db.recover_delivery(&stale, &r).unwrap());
+        assert!(!db.complete_job(stale, r.clone()).unwrap());
+        assert_eq!(db.recover_delivery(&job, &r).unwrap(), n == 2);
+        assert!(!db.recover_delivery(&job, &r).unwrap());
+        assert!(db.complete_job(job, r).unwrap());
+    }
+    let next = db.claim_next(1, dir).unwrap().unwrap();
+    assert!(db.reserve(&next).unwrap().is_err());
+    assert_eq!(db.quota(1, None).unwrap()["confirmed"], 6);
+    drop(db);
+    let audit =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let counts: (i64,i64,i64) = audit.query_row("SELECT (SELECT count(*) FROM receipts), (SELECT count(*) FROM traffic), (SELECT count(*) FROM pending_delivery)",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+    assert_eq!(counts, (2, 2, 0));
+}

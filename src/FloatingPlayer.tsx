@@ -5,6 +5,9 @@
 import {useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode} from 'react';
 import {useLayoutEffect} from 'react';
 import {nativePlayer, type PlayerEvent} from './nativePlayer';
+import {attemptId,monitor,trace} from './mediaTrace';
+import {streamMeter} from './streamMeter';
+import {bufferedAhead, startSignal, type PlaybackSignal} from './playbackSignal';
 import {WatchClock} from './watchClock';
 import {createPortal} from 'react-dom';
 import {desktop, type Row} from './desktop';
@@ -12,6 +15,7 @@ import {serialized} from './browseCache';
 import {formatBytes} from './queue';
 import {useMedia} from './mediaContext';
 import {playVariant, selectPlayback, manualPlayback} from './quality';
+import {localSource,openLocal,releasePlayback,remoteBlocked} from './catalogPlayback';
 import Cover from './Cover';
 import {
   clamp,
@@ -30,7 +34,7 @@ import {
 } from './FloatingPlayerLayout';
 import './FloatingPlayer.css';
 
-export type FloatingPlayerProps = {rows: Row[]; initial: Row; proxy: string; close: () => void};
+export type FloatingPlayerProps = {opening?: PlaybackSignal; rows: Row[]; initial: Row; proxy: string; close: () => void};
 
 type VariantInfo = {media_id: string; size: number; width: number; height: number; codec?: string; localId?: number | null};
 type PlayerRow = Row & {
@@ -449,7 +453,23 @@ export default function FloatingPlayer(props: FloatingPlayerProps) {
   return valid ? <Playback {...props}/> : null;
 }
 
-function Playback({rows, initial, proxy, close}: FloatingPlayerProps) {
+function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
+  const signal = useRef<PlaybackSignal | undefined>(undefined);
+  const pendingSignal = useRef(opening);
+  const [sourceRev, setSourceRev] = useState(0);
+  function prepareSignal() {
+    const next = startSignal();
+    pendingSignal.current?.end();
+    pendingSignal.current = next;
+  }
+  function connectSignal() {
+    if (!signal.current || signal.current.ended) {
+      const pending = pendingSignal.current;
+      signal.current = pending && !pending.ended ? pending : startSignal();
+      pendingSignal.current = undefined;
+    }
+    return signal.current;
+  }
   const watch = useRef(new WatchClock());
   const bridge = useRef<ReturnType<typeof nativePlayer> | null>(null);
   const [outside, setOutside] = useState(false);
@@ -479,16 +499,13 @@ function Playback({rows, initial, proxy, close}: FloatingPlayerProps) {
   if (index >= 0) lastIndexRef.current = index;
   const keyFound = index >= 0 && keyOf(row) === currentKey;
 
-  let variant: VariantInfo | undefined;
-  try {
-    const picked = playVariant(row as Row) as unknown as VariantInfo | undefined;
-    if (picked && typeof picked.media_id === 'string') variant = picked;
-  } catch {
-    variant = undefined;
-  }
+  const [qualityRev,setQualityRev]=useState(0);
+  // Network measurements inform the next open, not a mid-play source change.
+  const variant=useMemo<VariantInfo|undefined>(()=>playVariant(row as Row),[row,qualityRev]);
   // 本地优待：当前版本（或行本身）有本地文件时直接走 tgdvideo 协议，不占用远程流槽位。
   const sameDocument = !variant || (variant.media_id === row.media_id && variant.size === row.size);
-  const localId = variant?.localId ?? (sameDocument ? row.localId : undefined) ?? null;
+  const catalogSource = localSource(row,variant?.media_id);
+  const localId = row.catalog ? (catalogSource ? 0 : null) : variant?.localId ?? (sameDocument ? row.localId : undefined) ?? null;
   const info = classify(row, localId !== null);
   const kind = info.kind;
   const isTimeMedia = kind === 'video' || kind === 'audio';
@@ -532,7 +549,6 @@ function Playback({rows, initial, proxy, close}: FloatingPlayerProps) {
   const [scrub, setScrub] = useState<number | null>(null);
   const [error, setError] = useState<{title: string; text: string} | null>(null);
   const [attempt, setAttempt] = useState(0);
-  const [, setQualityRev] = useState(0);
 
   const [, setFavRev] = useState(0); // toggle 后触发重渲染以重新读取 favorite getter
   const [favHint, setFavHint] = useState<{key: string; value: boolean} | null>(null);
@@ -570,6 +586,10 @@ function Playback({rows, initial, proxy, close}: FloatingPlayerProps) {
 
   const genRef = useRef(0);
   const streamIdRef = useRef<number | null>(null);
+  const [networkRate,setNetworkRate]=useState('');
+  const [resolved,setResolved]=useState(false);
+  const [connecting,setConnecting]=useState(false);
+  const networkNote=[buffering?'缓冲中':phase==='opening'?(resolved?'加载视频':connecting?'正在连接视频':'准备播放'):'',networkRate].filter(Boolean).join(' · ');
   const detachedRef = useRef(true);
   const pendingRef = useRef<{at: number | null; play: boolean} | null>(null);
   const pendingSeekRef = useRef(0);
@@ -797,10 +817,10 @@ function Playback({rows, initial, proxy, close}: FloatingPlayerProps) {
   }
 
   /* ---------- 媒体源生命周期 ---------- */
-  function detachVideoElement() {
+  function detachVideoElement(el = videoRef.current) {
+    signal.current?.end();
     watch.current.break();
     bridge.current?.send({reset:true});
-    const el = videoRef.current;
     if (!el) return;
     try {
       el.pause();
@@ -817,7 +837,7 @@ function Playback({rows, initial, proxy, close}: FloatingPlayerProps) {
   function releaseStream(id: number | null) {
     if (id === null || id === undefined) return;
     try {
-      void serialized(() => desktop.stream('', undefined, id)).catch(() => {});
+      releasePlayback(id);
     } catch {
       /* 忽略 */
     }
@@ -833,6 +853,7 @@ function Playback({rows, initial, proxy, close}: FloatingPlayerProps) {
   }
   /* 拆源：暂停、断开读取并释放流占用（暂停断读 / 切换 / 关闭）。 */
   function teardownSource(recordIt: boolean) {
+    pendingSignal.current?.end();
     const el = videoRef.current;
     const target = rowRef.current;
     const k = kindRef.current;
@@ -875,12 +896,16 @@ function Playback({rows, initial, proxy, close}: FloatingPlayerProps) {
     setError({title: titleText, text});
   }
   function safePlay(el: HTMLVideoElement) {
+    const gen = genRef.current;
+    const current = connectSignal();
     try {
       const result = el.play();
       if (result && typeof result.catch === 'function') {
         result.catch((reason: unknown) => {
           const name = (reason as {name?: string} | null)?.name || '';
-          if (name === 'AbortError' || el !== videoRef.current) return;
+          if (gen !== genRef.current || current !== signal.current || el !== videoRef.current) return;
+          if (name === 'AbortError' && !el.paused) return;
+          current.end();
           if (name === 'NotAllowedError') {
             setPaused(true);
             setBuffering(false);
@@ -893,19 +918,17 @@ function Playback({rows, initial, proxy, close}: FloatingPlayerProps) {
         });
       }
     } catch {
-      /* 忽略同步异常 */
+      current.end();
+      setPaused(true);
     }
   }
   function updateBuffered(el: HTMLVideoElement) {
-    try {
-      const ranges = el.buffered;
-      if (ranges && ranges.length > 0) setBuffered(ranges.end(ranges.length - 1));
-    } catch {
-      /* 忽略 */
-    }
+    setBuffered(el.currentTime + bufferedAhead(el));
   }
 
   function pausePlayback(record = true) {
+    pendingSignal.current?.end();
+    signal.current?.end();
     watch.current.break();
     wantPlayRef.current = false;
     pendingRef.current = null;
@@ -970,6 +993,7 @@ function Playback({rows, initial, proxy, close}: FloatingPlayerProps) {
       safePlay(el);
       return;
     }
+    prepareSignal();
     pendingRef.current = {at: timeRef.current > 0.05 ? timeRef.current : null, play: true};
     detachedRef.current = false;
     setError(null);
@@ -978,6 +1002,7 @@ function Playback({rows, initial, proxy, close}: FloatingPlayerProps) {
   }
 
   function retryLoad() {
+    prepareSignal();
     pendingRef.current = {at: timeRef.current > 0.05 ? timeRef.current : null, play: true};
     detachedRef.current = false;
     setError(null);
@@ -1006,6 +1031,7 @@ function Playback({rows, initial, proxy, close}: FloatingPlayerProps) {
       safePlay(el);
       return;
     }
+    prepareSignal();
     pendingRef.current = {at: 0, play: true};
     detachedRef.current = false;
     setAttempt(n => n + 1);
@@ -1026,6 +1052,7 @@ function Playback({rows, initial, proxy, close}: FloatingPlayerProps) {
     const next = items[target];
     const nextInfo = classify(next);
     const play = opts.play && nextInfo.kind !== 'other';
+    if (play && (nextInfo.kind === 'video' || nextInfo.kind === 'audio')) prepareSignal();
     if (!opts.auto && indexRef.current >= 0 && indexRef.current !== target) {
       historyRef.current.push(indexRef.current);
       if (historyRef.current.length > 40) historyRef.current.shift();
@@ -1081,6 +1108,7 @@ function Playback({rows, initial, proxy, close}: FloatingPlayerProps) {
   }
 
   function handleEnded() {
+    signal.current?.end();
     const el = videoRef.current;
     const target = rowRef.current;
     const dur = durationRef.current > 0 ? durationRef.current : el && Number.isFinite(el.duration) ? el.duration : 0;
@@ -1188,7 +1216,11 @@ function Playback({rows, initial, proxy, close}: FloatingPlayerProps) {
       // A failed source also sets paused, but explicitly picking a different
       // source is a retry. A deliberate pause must still defer all reads.
       if (phaseRef.current === 'error') retryLoad();
-      else pendingRef.current = {at: timeRef.current, play: !pausedRef.current};
+      else {
+        if (!pausedRef.current) prepareSignal();
+        pendingRef.current = {at: timeRef.current, play: !pausedRef.current};
+      }
+      if (!detachedRef.current) setSourceRev(n => n + 1);
     }
     if (next) flash(`已手选 ${qualityLabel(next)}${nextId !== prevId ? '，保留当前位置' : ''}`);
     else flash(`已切换为自动选源${resolved ? `（${qualityLabel(resolved)}）` : ''}`);
@@ -1467,11 +1499,14 @@ function Playback({rows, initial, proxy, close}: FloatingPlayerProps) {
     if (el && el.getAttribute('src')) updateBuffered(el);
   }
   function onWaiting() {
+    signal.current?.waiting();
     watch.current.break();
     if (phaseRef.current === 'ready' && !pausedRef.current) setBuffering(true);
   }
   function onPlaying() {
-    if (!independent.current && (!videoRef.current?.getAttribute('src') || videoRef.current.paused)) return;
+    if (!independent.current && (!videoRef.current?.getAttribute('src') || videoRef.current.paused || videoRef.current.seeking)) return;
+    if (detachedRef.current || pausedRef.current) return;
+    if (!independent.current) connectSignal().playing(videoRef.current!);
     if (timerRef.current !== undefined) {
       window.clearTimeout(timerRef.current);
       timerRef.current = undefined;
@@ -1483,7 +1518,8 @@ function Playback({rows, initial, proxy, close}: FloatingPlayerProps) {
     lastRecordRef.current = Date.now();
   }
   function onPlay() {
-    if (!videoRef.current?.getAttribute('src') || videoRef.current.paused) return;
+    if (!videoRef.current?.getAttribute('src') || videoRef.current.paused || detachedRef.current) return;
+    connectSignal();
     setPaused(false);
   }
   function onVideoError() {
@@ -1529,6 +1565,7 @@ function Playback({rows, initial, proxy, close}: FloatingPlayerProps) {
     let value = Math.max(0, target);
     if (dur > 0) value = Math.min(value, Math.max(0, dur - 0.05));
     setTime(value);
+    signal.current?.waiting();
     watch.current.break();
     if (independent.current) {
       pendingSeekRef.current = value;
@@ -1735,9 +1772,16 @@ function Playback({rows, initial, proxy, close}: FloatingPlayerProps) {
     if (e.gen !== genRef.current || !independent.current) return;
     if (Number.isFinite(e.duration) && e.duration > 0) setDuration(e.duration);
     switch (e.type) {
-      case 'playing': return onPlaying();
+      case 'playing':
+        if (detachedRef.current || pausedRef.current) return;
+        connectSignal().playing(e.buffered);
+        return onPlaying();
+      case 'buffer':
+        if (!detachedRef.current && !pausedRef.current) signal.current?.playing(e.buffered);
+        return;
       case 'waiting': return onWaiting();
-      case 'seeking': case 'pause': return watch.current.break();
+      case 'seeking': signal.current?.waiting(); return watch.current.break();
+      case 'pause': signal.current?.end(); setPaused(true); return watch.current.break();
       case 'error': return failLoad(e.gen, '独立窗口无法播放', '请重试或返回主窗口');
       case 'ended': return handleEnded();
       case 'timeupdate':
@@ -1751,9 +1795,9 @@ function Playback({rows, initial, proxy, close}: FloatingPlayerProps) {
   useEffect(() => {
     if (!outside) return;
     const image = kind === 'image' ? row.imageUrl || stageRef.current?.querySelector('img')?.src : undefined;
-    const note = error?.title || info.note || (phase === 'opening' ? '加载中…' : kind === 'image' && !image ? '暂无图片' : '');
+    const note = error?.title || info.note || (kind==='image'&&!image?'暂无图片':localId!==null?(phase==='opening'?'打开本地文件…':''):networkNote);
     bridge.current?.send({title, paused, time, duration, volume, muted, speed, image, note});
-  }, [outside, activeKey, title, paused, time, duration, volume, muted, speed, kind, phase, row.imageUrl, error, info.note, imgState]);
+  }, [outside, activeKey, title, paused, time, duration, volume, muted, speed, kind, phase, row.imageUrl, error, info.note, imgState, networkNote, localId]);
   useLayoutEffect(() => {
     const dispose = () => {
       bridge.current?.dispose();
@@ -1862,16 +1906,20 @@ function Playback({rows, initial, proxy, close}: FloatingPlayerProps) {
   }, [index, list, list.length]);
 
   // 当前项 / 版本 / 重试 / 代理变化：加载视频或音频源。
-  useEffect(() => {
+  useLayoutEffect(() => {
     const target = rowRef.current;
     const k = kindRef.current;
-    if (!target || (k !== 'video' && k !== 'audio')) return;
-    if (k === 'audio' && localIdRef.current === null) return;
+    if (!target || (k !== 'video' && k !== 'audio') || (k === 'audio' && localIdRef.current === null)) {
+      pendingSignal.current?.end();
+      return;
+    }
     // 暂停且已拆源时不提前联网；恢复播放（attempt 变化）或换源时再加载。
     if (pausedRef.current && detachedRef.current) {
+      pendingSignal.current?.end();
       pendingRef.current = null;
       return;
     }
+    connectSignal();
     const gen = ++genRef.current;
     const job = pendingRef.current;
     pendingRef.current = null;
@@ -1900,6 +1948,10 @@ function Playback({rows, initial, proxy, close}: FloatingPlayerProps) {
       failLoad(gen, '读取超时', '长时间没有收到媒体数据。请检查网络或代理后重试，也可以先下载再观看。');
     }, OPEN_TIMEOUT_MS);
     const el = videoRef.current;
+    const attemptToken=attemptId();trace('player-open',attemptToken);
+    const unwatch=el?monitor(el,attemptToken):undefined;
+    setNetworkRate('');setResolved(false);setConnecting(false);
+    const meter=streamMeter(attemptToken,value=>{if(gen===genRef.current)setNetworkRate(value)});
     const attach = (url: string) => {
       if (gen !== genRef.current || !el) return;
       if (independent.current) {
@@ -1914,7 +1966,15 @@ function Playback({rows, initial, proxy, close}: FloatingPlayerProps) {
         failLoad(gen, '无法播放媒体', '播放器无法加载当前媒体源，请重试。');
       }
     };
-    if (el && localIdRef.current !== null) {
+    if (el && catalogSource) {
+      void openLocal(media.scope,target,catalogSource).then(id=>{
+        if(gen!==genRef.current){releasePlayback(id);return;}
+        streamIdRef.current=id;
+        attach(desktop.videoUrl(id));
+      }).catch(reason=>failLoad(gen,'无法播放本地媒体',errorText(reason)));
+    } else if (remoteBlocked(target)) {
+      failLoad(gen, '当前来源不可用', '请检查本地文件或重新核验群组访问权限。');
+    } else if (el && localIdRef.current !== null) {
       try {
         attach(desktop.videoUrl(localIdRef.current));
       } catch {
@@ -1928,7 +1988,8 @@ function Playback({rows, initial, proxy, close}: FloatingPlayerProps) {
       try {
         serialized(() => {
           if (gen !== genRef.current) throw new Error('播放请求已取消');
-          return desktop.stream(proxy, streamRow);
+          setConnecting(true);trace('resolve',attemptToken);
+          return desktop.stream(proxy, streamRow,undefined,meter.part);
         }).then(
           key => {
             if (gen !== genRef.current) {
@@ -1936,6 +1997,7 @@ function Playback({rows, initial, proxy, close}: FloatingPlayerProps) {
               return;
             }
             streamIdRef.current = key;
+            setResolved(true);trace('resolved',attemptToken);
             attach(desktop.videoUrl(key));
           },
           reason => {
@@ -1952,7 +2014,8 @@ function Playback({rows, initial, proxy, close}: FloatingPlayerProps) {
         window.clearTimeout(timerRef.current);
         timerRef.current = undefined;
       }
-      const node = videoRef.current;
+      unwatch?.();meter.close();trace('player-close',attemptToken);
+      const node = el;
       if (node && node.getAttribute('src')) {
         try {
           const t = node.currentTime;
@@ -1961,7 +2024,7 @@ function Playback({rows, initial, proxy, close}: FloatingPlayerProps) {
           /* 忽略 */
         }
       }
-      detachVideoElement();
+      detachVideoElement(el);
       const id = streamIdRef.current;
       streamIdRef.current = null;
       releaseStream(id);
@@ -2265,10 +2328,18 @@ function Playback({rows, initial, proxy, close}: FloatingPlayerProps) {
           <div className="fp-backdrop" aria-hidden="true" />
 
           <video
+            key={JSON.stringify([activeKey, proxy, sourceRev])}
             ref={videoRef}
             crossOrigin="anonymous"
-            onSeeking={() => watch.current.break()}
-            onPause={() => watch.current.break()}
+            onSeeking={onWaiting}
+            onPause={event => {
+              watch.current.break();
+              const el = event.currentTarget;
+              if (el === videoRef.current && el.paused && el.hasAttribute('src') && !detachedRef.current) {
+                signal.current?.end();
+                setPaused(true);
+              }
+            }}
             className="fp-video"
             data-visible={kind === 'video' ? 'true' : 'false'}
             playsInline
@@ -2282,7 +2353,9 @@ function Playback({rows, initial, proxy, close}: FloatingPlayerProps) {
             onWaiting={onWaiting}
             onPlaying={onPlaying}
             onPlay={onPlay}
-            onEnded={handleEnded}
+            onEnded={event => {
+              if (event.currentTarget === videoRef.current && event.currentTarget.ended && !detachedRef.current) handleEnded();
+            }}
             onError={onVideoError}
           />
 
@@ -2403,17 +2476,18 @@ function Playback({rows, initial, proxy, close}: FloatingPlayerProps) {
             </div>
           ) : null}
 
+          {isTimeMedia && phase==='ready' && !paused && !buffering && networkRate && <span className="media-preview-state">↓ {networkRate}</span>}
           {isTimeMedia && !error && phase === 'opening' ? (
             <div className="fp-loading" role="status" aria-live="polite">
               <span className="fp-spinner" aria-hidden="true" />
-              <span>{localId !== null ? '正在打开本地文件…' : '正在连接视频…'}</span>
+              <span>{localId !== null ? '正在打开本地文件…' : networkNote}</span>
             </div>
           ) : null}
 
           {isTimeMedia && !error && phase === 'ready' && buffering && !paused ? (
             <div className="fp-buffering" role="status" aria-live="polite">
               <span className="fp-spinner fp-spinner-sm" aria-hidden="true" />
-              缓冲中…
+              {networkNote}
             </div>
           ) : null}
 

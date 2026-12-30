@@ -1,6 +1,11 @@
+import ReviewPanel from './ReviewPanel';
+import {listen} from '@tauri-apps/api/event';
+import {trace} from './mediaTrace';
+import {invoke} from '@tauri-apps/api/core';
 import type {Category} from './Groups';
 import type {View} from './Navigation';
 import GroupFeed from './GroupFeed';
+import ResourceSearch,{type SearchRow} from './ResourceSearch';
 import {afterReads,serialized} from './browseCache';
 import {byteLimit,loadTransfer,transferKey,validLimit} from './transfer';
 import CandidateGrid from './CandidateGrid';
@@ -8,23 +13,34 @@ import Overview from './Overview';
 import {useEffect, useMemo, useRef, useState} from 'react';
 import {desktop, type Job, type Preview, type MutateAction, type Update} from './desktop';
 import './Queue.css';
-import History from './History';
 import Quota from './Quota';
 import QueueCards from './QueueCards';
 import MediaHost from './MediaHost';
 import QualitySettings from './QualitySettings';
+import SaveCopyOption from './SaveCopyOption';
 import {downloadQuality,forDownload} from './quality';
 import type {Row,EnqueueResult} from './desktop';
-import {ACTION_DONE, ACTION_STATES, RUNNING_ACTIONS, formatBytes, stateSummary} from './queue';
+import {ACTION_DONE, allowsQueueAction, RUNNING_ACTIONS, formatBytes, stateSummary} from './queue';
 
 const formatsAll = ['jpg','png','webp','mp4','webm','mkv'];
 
-type Props = {peers:string[]; enabled: boolean; proxy: string; busy: boolean; setBusy: (value: boolean) => void; onRunning?:(value:boolean)=>void};
+/** 真实 Tauri 运行时才有 metadata.currentWindow/currentWebview；宿主夹具只替换 invoke。 */
+function nativeDesktopRuntime() {
+  if (typeof window === 'undefined' || !desktop.available()) return false;
+  const internals = (window as unknown as {__TAURI_INTERNALS__?: {invoke?: unknown; metadata?: {currentWindow?: unknown; currentWebview?: unknown}}}).__TAURI_INTERNALS__;
+  return typeof internals?.invoke === 'function' && Boolean(internals.metadata?.currentWindow || internals.metadata?.currentWebview);
+}
+
+type Props = {peers:string[]; visit?:string; verificationScope?:string; leaveGroup?:()=>void; localOnly?:boolean; enabled: boolean; proxy: string; busy: boolean; setBusy: (value: boolean) => void; onRunning?:(value:boolean)=>void};
 
 
-type WorkspaceProps=Props & {user:string;directory:string;view:View;category:Category;settings:(c:Category)=>void;navigate:(v:View)=>void;onTracked:(ids:string[])=>void};
-export default function LinkPreview({user,directory,peers,enabled,proxy,busy,setBusy,onRunning,view,category,settings,navigate,onTracked,children}:React.PropsWithChildren<WorkspaceProps>) {
+type WorkspaceProps=Props & {generation?:number;queueJump?:{review:boolean};user:string;directory:string;view:View;category:Category;settings:(c:Category)=>void;navigate:(v:View)=>void;searchText?:string;locate?:(row:SearchRow)=>void;target?:SearchRow};
+export default function LinkPreview({user,directory,generation,queueJump,peers,visit,verificationScope,leaveGroup,localOnly,enabled,proxy,busy,setBusy,onRunning,view,category,settings,navigate,children,searchText='',locate,target}:React.PropsWithChildren<WorkspaceProps>) {
   const [tab,setTab]=useState('群组媒体');
+  const [review,setReview]=useState(false);
+  useEffect(()=>{setReview(false)},[directory,user,generation,view]);
+  useEffect(()=>{if(queueJump)setReview(queueJump.review)},[queueJump]);
+  useEffect(()=>{if(target||visit)setTab('群组媒体')},[target,visit]);
   const [reading,setReading]=useState(false);
   const peerKey=peers.join(',');
   const workspace=JSON.stringify([user,directory]);
@@ -47,6 +63,7 @@ export default function LinkPreview({user,directory,peers,enabled,proxy,busy,set
   const [result, setResult] = useState<Preview>();
   const [error, setError] = useState('');
   const [progress, setProgress] = useState<Map<number, Update>>(() => new Map<number, Update>());
+  const lastSample=useRef(new Map<number,number>());
   const [receipts, setReceipts] = useState<Update[]>([]);
   const [jobs, setJobs] = useState<Job[]>();
   const [listLoading, setListLoading] = useState(false);
@@ -61,6 +78,11 @@ export default function LinkPreview({user,directory,peers,enabled,proxy,busy,set
   const [rate,setRate]=useState(transfer.rate);
   const bps=byteLimit(unlimited,rate);
   const validRate=Number.isSafeInteger(bps);
+  // 只有真实桌面运行时才同步本机传输策略；适配器/浏览器夹具不发送任何额外 IPC。
+  useEffect(()=>{
+    if(!validRate || !nativeDesktopRuntime()) return;
+    void invoke('transfer_policy',{files,connections,bps}).catch(()=>{});
+  },[files,connections,bps,validRate]);
   function saveTransfer(change:Partial<typeof transfer>) {
     const next={...transfer,...change};
     setTransfer(next);
@@ -68,6 +90,9 @@ export default function LinkPreview({user,directory,peers,enabled,proxy,busy,set
   }
   const [runSummary, setRunSummary] = useState('');
   const [updatedAt, setUpdatedAt] = useState(0);
+  // T5d 手动「另存一份」：单次选项，默认关，成功或工作区切换/重开后复位。
+  const [saveCopy, setSaveCopy] = useState(false);
+  const [saveCopyNotice, setSaveCopyNotice] = useState('');
 
   const mounted = useRef(true);
   const enabledRef = useRef(enabled);
@@ -92,6 +117,23 @@ export default function LinkPreview({user,directory,peers,enabled,proxy,busy,set
   const parentLocked = busy && !running;
 
   const summary = useMemo(() => stateSummary(jobs ?? []), [jobs]);
+  // Match the read-only Web meter: a silent or finished transfer has no live rate.
+  useEffect(()=>{
+    if(!running){lastSample.current.clear();return}
+    const timer=window.setInterval(()=>{
+      const cutoff=performance.now()-4000;
+      setProgress(previous=>{
+        let next=previous;
+        for(const [id,p] of previous){
+          if(!p.bps||(lastSample.current.get(id)??0)>cutoff)continue;
+          if(next===previous)next=new Map(previous);
+          next.set(id,{...p,bps:undefined,eta:undefined});
+        }
+        return next;
+      });
+    },500);
+    return ()=>window.clearInterval(timer);
+  },[running]);
   const progressList = useMemo(() => {
     const live=new Set(jobs?.filter(j=>['waiting','downloading','cooldown'].includes(j.state)).map(j=>j.id));
     return [...progress.values()].filter(p=>live.has(p.at));
@@ -128,9 +170,18 @@ export default function LinkPreview({user,directory,peers,enabled,proxy,busy,set
     setQueueError('');
     setQueueNotice('');
     setRunSummary('');
+    setSaveCopy(false);
+    setSaveCopyNotice('');
     if(enabled)void loadQueue();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [enabled,directory]);
+  useEffect(() => {
+    setSaveCopy(false);
+    setSaveCopyNotice('');
+  }, [workspace]);
+  useEffect(() => {
+    if (view !== 'groups') setSaveCopyNotice('');
+  }, [view]);
   useEffect(()=>{
     if(!enabled||view!=='queue')return;
     const refresh=()=>{if(!document.hidden&&!mutatingRef.current&&!listBusyRef.current)void loadQueue()};
@@ -191,9 +242,8 @@ export default function LinkPreview({user,directory,peers,enabled,proxy,busy,set
     if (!enabled || mutatingRef.current) return;
     if (busy && !runningRef.current) return;
     if (runningRef.current && !RUNNING_ACTIONS.has(action)) return;
-    const states = ACTION_STATES[action];
     const targets=explicit?new Set(explicit):selected;
-    const ids = jobList.filter(job => targets.has(job.id) && states.has(job.state)).map(job => job.id);
+    const ids = jobList.filter(job => targets.has(job.id) && allowsQueueAction(action, job)).map(job => job.id);
     if (ids.length === 0) return;
     mutatingRef.current = true;
     setActing(action);
@@ -248,8 +298,25 @@ export default function LinkPreview({user,directory,peers,enabled,proxy,busy,set
     });
   }
 
+  useEffect(()=>{
+    if(!enabled||view!=='queue'||!desktop.available())return;
+    let live=true;
+    const subscription=listen<Update & {account:string;root:string;generation:number;done:boolean}>('automatic-progress',({payload:p})=>{
+      if(!live||!generation||p.account!==user||p.root!==directory||p.generation!==generation||workspace!==workspaceRef.current)return;
+      if(!p.done){handleUpdate(p);return;}
+      pendingProgress.current.delete(p.at);
+      setProgress(old=>{const next=new Map(old);next.delete(p.at);return next});
+      void loadQueue();
+    }).catch(()=>undefined);
+    return ()=>{live=false;void subscription.then(stop=>stop?.())};
+  },[user,directory,generation,enabled,view]);
   function handleUpdate(p: Update) {
+    trace(p.sha256?'receipt':'progress',0,p.bytes??0,p.bps??0);
     if (!mounted.current||finishedRef.current.has(p.at)) return;
+    if(p.disk){
+      setQueueNotice(p.disk==='warning'?'目标卷可用空间已接近安全预留。':'目标卷空间不足，已暂停受影响的写入并保留断点。');
+      return;
+    }
     if (p.sha256) {
       finishedRef.current.add(p.at);
       pendingProgress.current.delete(p.at);
@@ -270,7 +337,8 @@ export default function LinkPreview({user,directory,peers,enabled,proxy,busy,set
       });
       return;
     }
-    pendingProgress.current.set(p.at, p);
+    lastSample.current.set(p.at,performance.now());
+    pendingProgress.current.set(p.at,p.bytes===p.total||p.seconds?{...p,bps:undefined,eta:undefined}:p);
     if (progressFrame.current === null) {
       if (typeof requestAnimationFrame === 'function') progressFrame.current = requestAnimationFrame(flushProgress);
       else flushProgress();
@@ -295,6 +363,7 @@ export default function LinkPreview({user,directory,peers,enabled,proxy,busy,set
     setProgress(new Map<number, Update>());
     setReceipts([]);
     try {
+      trace('queue-run',0,files,connections);
       const completed = await afterReads(()=>desktop.run(proxy.trim(),files,connections,bps,handleUpdate));
       if (mounted.current) setRunSummary(`本次执行结束：完成 ${completed} 项。`);
     } catch (e) {
@@ -358,7 +427,7 @@ export default function LinkPreview({user,directory,peers,enabled,proxy,busy,set
     }
   }
 
-  async function enqueue(submit:()=>Promise<number>, origin=workspace):Promise<EnqueueResult> {
+  async function enqueue(submit:()=>Promise<number>, origin=workspace, copy=false):Promise<EnqueueResult> {
     if (busy || acting || mutatingRef.current || runningRef.current) {
       return {status:'busy',count:0,message:'队列正忙，未提交，请稍后重试'};
     }
@@ -373,7 +442,16 @@ export default function LinkPreview({user,directory,peers,enabled,proxy,busy,set
         return submit();
       });
       if (mounted.current && origin === workspaceRef.current) {
-        setQueueNotice(count > 0 ? `已加入本机队列 ${count} 项。只有点击“执行队列”才会开始下载。` : '未新增任务：已在队列中的等待任务不会重复入队。点击“执行队列”继续已有任务。');
+        if (copy) {
+          // 只复位真正提交成功（无异常）的单次选项；失败保留勾选以便重试。
+          setSaveCopy(false);
+          setSaveCopyNotice(count > 0
+            ? `已提交另存一份请求（${count} 项）；“另存一份”已复位。`
+            : '提交已处理（未新增任务）；“另存一份”已复位。');
+        }
+        setQueueNotice(count > 0
+          ? `已加入本机队列 ${count} 项${copy?'（已请求另存一份独立副本）':''}。只有点击“执行队列”才会开始下载。`
+          : `未新增任务：已在队列中的等待任务不会重复入队。${copy?'已提交另存一份请求但未新增队列任务。':''}点击“执行队列”继续已有任务。`);
         void loadQueue();
         navigate('queue');
       }
@@ -395,12 +473,14 @@ export default function LinkPreview({user,directory,peers,enabled,proxy,busy,set
     }
     const gen = previewGen.current;
     const origin = workspace;
+    const copy = saveCopy;
     await enqueue(async () => {
       if (!mounted.current || gen !== previewGen.current || origin !== workspaceRef.current) {
         throw Error('预览已失效，请重新预览。');
       }
-      return desktop.enqueue(ticket, proxy.trim(), indices);
-    }, origin);
+      // 仅勾选单次「另存一份」时提交 saveCopy=true；默认保持 saveCopy=false/缺省。
+      return desktop.enqueue(ticket, proxy.trim(), indices, copy);
+    }, origin, copy);
   }
 
   async function removeCompleted(id: number, file: boolean) {
@@ -431,45 +511,64 @@ export default function LinkPreview({user,directory,peers,enabled,proxy,busy,set
   const args={group:peers[0],root:directory,formats,minBytes:Math.ceil(Number(minimum||0)*1048576),maxBytes:Math.floor(Number(maximum||8192)*1048576),layout};
   const scope=JSON.stringify(['browse-v2',user,directory,args.group]);
   function addMedia(rows:Row[],version?:string){
+    const copy = saveCopy;
     return enqueue(async()=>{
       const groups=new Map<string,Row[]>();
       for(const row of rows){
         if(row.downloadBlocked)throw Error(row.downloadBlocked);
+        if(row.catalog&&['unknown','deleted','denied'].includes(row.catalog.remote))throw Error('请先重新核验远端，再提交下载');
         if(!row.peer)throw Error('来源已失效，请刷新');
         const list=groups.get(row.peer)??[];
         list.push(forDownload(row,version));groups.set(row.peer,list);
       }
       let added=0;
-      for(const [group,batch] of groups)added+=await desktop.enqueueGroup({...args,group,proxy:proxy.trim()},batch);
+      for(const [group,batch] of groups){
+        if(copy) added+=await invoke<number>('enqueue_group',{
+          ...args,
+          group,
+          proxy:proxy.trim(),
+          choices:batch.map(({message_id,media_id,size})=>({message_id,media_id,size})),
+          saveCopy:true,
+        });
+        else added+=await desktop.enqueueGroup({...args,group,proxy:proxy.trim()},batch);
+      }
       return added;
-    });
+    }, workspace, copy);
   }
-  const pager=groupTab&&enabled&&view==='groups'&&peers.length===1&&peers[0]?{
+  const searching=enabled && !!searchText.trim() && !!locate;
+  const pager=!searching&&!localOnly&&groupTab&&enabled&&view==='groups'&&peers.length===1&&peers[0]?{
     group:peers[0],root:directory,
-    fetch:(before:number)=>serialized(()=>desktop.preview({...args,proxy:proxy.trim(),text:'',before})),
+    fetch:(before:number)=>serialized(()=>desktop.preview({...args,proxy:proxy.trim(),text:'',before},visit)),
   }:undefined;
-  const historyTab=tab==='历史与跟踪';
   const speed=progressList.reduce((sum,p)=>sum+(p.seconds?0:p.bps??0),0);
+  useEffect(()=>{if(running)trace('queue-ui',0,speed,progressList.length)},[running,speed,progressList]);
   return <MediaHost key={workspace} jobs={jobList} scope={workspace} view={view} proxy={proxy.trim()} download={addMedia} pager={pager}>
    {children}
    {error&&view!=='groups'&&<p role="alert">{error}</p>}
    <section hidden={view!=='groups'} className="work-content links">
-    <div className="work-tools"><div className="desk-seg">{['群组媒体','消息链接','历史与跟踪'].map(name=><button key={name} disabled={reading} aria-pressed={tab===name} onClick={()=>setTab(name)}>{name}</button>)}</div><button className="soft" onClick={()=>settings('下载规则')}>筛选规则 · {formats.length} 种</button></div>
-    <div hidden={historyTab}>
+    {searching ? <ResourceSearch account={user} root={directory} currentPeer={peers[0]} text={searchText.trim()}
+      query={q=>desktop.search(user,directory,q)} preferences={(peer,s)=>desktop.preferences(user,directory,peer,s)}
+      onLocate={row=>{setTab('群组媒体');locate?.(row)}}/> : <>
+    <div className="work-tools"><div className="desk-seg">{['群组媒体','消息链接'].map(name=><button key={name} disabled={reading} aria-pressed={tab===name} onClick={()=>{setSaveCopyNotice('');if(name!=='群组媒体')leaveGroup?.();setTab(name)}}>{name}</button>)}</div><button className="soft" onClick={()=>settings('下载规则')}>筛选规则 · {formats.length} 种</button></div>
+    {enabled&&<SaveCopyOption
+      checked={saveCopy}
+      onChange={value=>{setSaveCopy(value);setSaveCopyNotice('')}}
+      disabled={busy||acting!==null||running}
+      disabledHint={running?'队列执行中，结束后可提交':acting!==null?'正在修改队列，请稍候':busy?'正在处理当前请求，请稍候':''}
+      notice={saveCopyNotice}/>}
+    <div>
      {!groupTab&&<label>消息链接 · 每行一条，最多 100 条<textarea rows={3} disabled={busy} placeholder="https://t.me/频道名/消息编号" value={text} onChange={e=>{setText(e.target.value);invalidate()}}/></label>}
-     {groupTab&&peers.length!==1?<div className="work-empty"><h2>{peers.length?'已选择多个群组':'选择一个群组'}</h2><p>{peers.length?'使用历史扫描可将多个群组的匹配内容批量加入队列。':'单击左侧群组查看媒体，或勾选多个群组批量扫描。'}</p><button className="soft" onClick={()=>setTab(peers.length?'历史与跟踪':'消息链接')}>{peers.length?'打开历史扫描':'使用消息链接'}</button></div>:
-     groupTab?enabled&&<GroupFeed key={scope+proxy} scope={scope} args={{...args,proxy:proxy.trim()}} active={view==='groups'} busy={parentLocked||acting!==null} queueRunning={running} enqueue={addMedia}/>:
+     {groupTab&&peers.length!==1?<div className="work-empty"><h2>选择一个群组</h2><p>从左侧打开已跟踪的群组。下载历史内容时，请在资源页勾选。</p><button className="soft" onClick={()=>setTab('消息链接')}>使用消息链接</button></div>:
+     groupTab?enabled&&<GroupFeed key={JSON.stringify([scope,proxy,localOnly,visit,verificationScope])} visit={visit} verificationScope={verificationScope} localOnly={localOnly} target={target} account={user} scope={scope} args={{...args,proxy:proxy.trim()}} active={view==='groups'} busy={parentLocked||acting!==null} queueRunning={running} enqueue={addMedia}/>:
      <div className="preview-tools"><button disabled={!enabled||busy||!text.trim()} onClick={()=>void preview()}>{reading?'正在读取…':'预览链接'}</button><small>确认后才会加入队列</small></div>}
      {error&&<p role="alert">{error}</p>}
      {!groupTab&&result&&<CandidateGrid key={result.ticket} result={result} proxy={proxy.trim()} busy={busy||acting!==null} enqueue={indices=>enqueuePreview(result.ticket,indices)}/>}
     </div>
-    <div className="history-slot" hidden={!historyTab}>
-     {enabled&&<History workspace={workspace} onTracked={onTracked} layout={layout} key={workspace+peerKey} peers={peers} proxy={proxy} busy={busy} setBusy={setBusy} refresh={()=>void loadQueue()} formats={formats} minimum={minimum} maximum={maximum}/>}
-    </div>
+    </>}
    </section>
    <div className="links settings-stack" hidden={view!=='settings'||category!=='下载规则'}>
     <QualitySettings onDownloadChange={downloadPreferenceChanged}/>
-    <section><h2>媒体格式与保存模板</h2><p>以下规则用于下载、链接预览、历史扫描和新建订阅，不限制群组浏览。</p>
+    <section><h2>媒体格式与保存模板</h2><p>以下规则用于下载和链接预览，不限制群组浏览。</p>
       <fieldset className="media-filter" disabled={busy} onChange={invalidate}>
         <legend>媒体筛选 · 含以文档发送的图片和视频</legend>
         <div>{formatsAll.map(f => <label key={f}><input type="checkbox" checked={formats.includes(f)} onChange={e => setFormats(e.target.checked ? [...formats,f] : formats.filter(x=>x!==f))}/>{f.toUpperCase()}</label>)}</div>
@@ -507,9 +606,15 @@ export default function LinkPreview({user,directory,peers,enabled,proxy,busy,set
     <div className="work-header"><div><h1 id="queue-title">下载队列</h1><p>{jobs?`共 ${jobs.length} 项 · ${summary||'暂无任务'}`:'本机持久队列'}</p></div><button className="soft" onClick={()=>settings('传输与额度')}>传输与额度</button></div>
     <div className="desk-stats">{[['实时速度',`${formatBytes(speed)}/s`],['等待中',jobList.filter(j=>j.state==='waiting').length],['已完成',jobList.filter(j=>j.state==='completed').length],['失败',jobList.filter(j=>j.state==='failed').length]].map(([label,value])=><div key={label}><small>{label}</small><b>{value}</b></div>)}</div>
     {enabled&&<Overview speed={speed}/>}
+    {enabled&&<div className="qc-tabs" role="group" aria-label="下载与查重">
+      <button className="qc-tab" aria-pressed={!review} aria-selected={!review} onClick={()=>setReview(false)}>下载任务</button>
+      <button className="qc-tab" aria-pressed={review} aria-selected={review} onClick={()=>setReview(true)}>待确认</button>
+    </div>}
+    {enabled&&review&&view==='queue'&&<ReviewPanel key={workspace} account={user} root={directory} proxy={proxy.trim()}/>}
+    <div hidden={review&&enabled}>
     <section className="queue" aria-labelledby="queue-title">
       {!enabled?<p className="queue-empty">选择媒体目录后读取本机队列。</p>:<>
-        <div className="queue-head"><p className="queue-hint">点击“执行队列”才会开始下载。</p>{updatedAt>0&&<span className="queue-updated">更新于 {new Date(updatedAt).toLocaleTimeString()}</span>}</div>
+        <div className="queue-head"><p className="queue-hint">手动任务点击“执行队列”开始；已授权的订阅任务自动下载。</p>{updatedAt>0&&<span className="queue-updated">更新于 {new Date(updatedAt).toLocaleTimeString()}</span>}</div>
         <p className="queue-hint">并发文件 {files} · 引擎连接上限 {connections} · 总下载限速 {unlimited?'不限制':validRate?`${rate} MB/s`:'输入无效'}</p>
         {!validRate&&<p role="alert">请在传输与额度中修正限速。</p>}
         {listError && <p role="alert" className="queue-error">{listError}{jobs ? ' 当前显示上次读取结果。' : ''}</p>}
@@ -536,6 +641,7 @@ export default function LinkPreview({user,directory,peers,enabled,proxy,busy,set
         </div>}
       </>}
     </section>
+    </div>
    </div>
   </MediaHost>;
 }

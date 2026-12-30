@@ -49,7 +49,7 @@ impl Store {
                 let message=row["message_id"].as_i64().and_then(|v|i32::try_from(v).ok()).ok_or(Error::StalePage)?;
                 if message<=0 || row["peer"]!=peer || !ids.insert(message){return Err(Error::StalePage)}
             }
-            let added=Self::insert_rows(&tx,s.account,&root,page.rows)?;
+            let added=Self::insert_from(&tx,s.account,&root,page.rows,"history",None)?;
             for (id,reason) in page.skipped {
                 if reason.is_empty() || !ids.insert(id){return Err(Error::StalePage)}
                 tx.execute("INSERT INTO scan_skips VALUES(?,?,?,?,?,?) ON CONFLICT(account,peer,scope,lane,message) DO UPDATE SET reason=excluded.reason",params![s.account,s.peer,s.scope,s.lane(),id,reason])?;

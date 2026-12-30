@@ -88,7 +88,7 @@ fn restart_never_discards_unverified_or_normal_session() {
     for _ in 0..2 {
         assert_eq!(
             state(data).unwrap(),
-            json!({"user":null,"proxy":null,"pending":true})
+            json!({"user":null,"proxy":"127.0.0.1:7890","pending":true})
         );
         assert_eq!(fs::read(&staged).unwrap(), b"unverified");
     }
@@ -251,20 +251,25 @@ fn vault_key_is_bound_to_verified_attempt_and_never_overwrites_live_key() {
 fn legacy_owner_and_proxy_update_are_account_scoped() {
     let tmp = tempfile::tempdir().unwrap();
     let data = tmp.path();
+    assert_eq!(state(data).unwrap()["proxy"], "127.0.0.1:7890");
     let db = Store::open(&data.join("tasks.db")).unwrap();
     db.register(42, "c".repeat(64)).unwrap();
     assert_eq!(
         state(data).unwrap(),
-        json!({"user":"42","proxy":null,"pending":false})
+        json!({"user":"42","proxy":"127.0.0.1:7890","pending":false})
     );
     assert!(update_proxy(&db, "7".into(), PROXY).is_err());
+    assert_eq!(
+        update_proxy(&db, "42".into(), " ").unwrap(),
+        "127.0.0.1:7890"
+    );
     assert_eq!(update_proxy(&db, "42".into(), PROXY).unwrap(), PROXY);
     for invalid in [
         "127.0.0.1:0",
         "127.0.0.2:9",
         "user:pass@127.0.0.1:1234",
         "127.0.0.1:65536",
-        "",
+        "direct",
     ] {
         assert!(update_proxy(&db, "42".into(), invalid).is_err());
     }
@@ -272,7 +277,7 @@ fn legacy_owner_and_proxy_update_are_account_scoped() {
     deactivate(&db, 42).unwrap();
     recover(data).unwrap();
     db.register(7, "d".repeat(64)).unwrap();
-    assert!(state(data).unwrap()["proxy"].is_null());
+    assert_eq!(state(data).unwrap()["proxy"], "127.0.0.1:7890");
     assert!(update_proxy(&db, "42".into(), PROXY).is_err());
     update_proxy(&db, "7".into(), "127.0.0.1:5000").unwrap();
     assert_eq!(state(data).unwrap()["proxy"], "127.0.0.1:5000");

@@ -1,14 +1,20 @@
 use super::*;
+use crate::diagnostics::mark;
+use crate::storage::dispatch::{self, Work};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::sync::Mutex;
 use std::time::Instant;
+mod cover;
 
 // A cached row is a hint, never a path or a download grant.
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Choice {
     message_id: i32,
     media_id: String,
     size: u64,
+    photo: Option<cover::Photo>,
+    identity: Option<cover::Identity>,
 }
 fn check(peer: &str, choices: &[Choice], messages: &Value, filter: &Filter) -> Result<Vec<Value>> {
     let items = messages.as_array().ok_or("消息列表无效")?;
@@ -34,9 +40,13 @@ fn open(
     proxy: String,
     peer: &str,
     preferred: crate::profile::Tuning,
+    check: impl Fn() -> Result<()>,
+    idle: bool,
 ) -> Result<(Worker, PathBuf, u64, crate::profile::Tuning)> {
     group_id(peer)?;
+    check()?;
     let (db, user, root) = download::context(app)?;
+    super::access::guard(&db,user,peer)?;
     if db.cooling(user).map_err(|_| "冷却状态异常")? {
         return Err("平台等待尚未结束");
     }
@@ -45,6 +55,7 @@ fn open(
         std::path::Path::new(&root),
         &proxy,
     )?;
+    mark("worker", current.is_some() as u64, 0);
     let (mut worker, path, owner, tuning) = match current {
         Some((worker, tuning)) => (worker, PathBuf::from(&root), user as u64, tuning),
         None => {
@@ -60,14 +71,13 @@ fn open(
     if owner != user as u64 || path.to_str() != Some(&root) {
         return Err("账号或目录已改变");
     }
-    let groups = crate::workspace::checked_groups(&mut worker, &db, user)?;
-    let chat = groups
-        .iter()
-        .find(|g| g["id"] == peer)
-        .ok_or("无权限或会话不可访问")?;
-    if chat["protected"] != false {
-        return Err("会话禁止保存");
-    }
+    mark("groups-check", 0, 0);
+    let generation = if idle {Some(db.tracking(user).map_err(|_|"跟踪状态不可用")?.generation)} else {None};
+    super::access::checked_group(&mut worker, &db, user, peer, check, |receipt| {
+        if let Some(generation)=generation && let Ok(mut d) = dispatch::SHARED.lock() {
+            d.idle_metadata(user,generation,receipt, Instant::now());
+        }
+    })?;
     Ok((worker, path, owner, tuning))
 }
 
@@ -75,6 +85,12 @@ pub(super) fn read(app: &tauri::AppHandle, worker: &mut Worker, request: Value) 
     let (db, user, _) = download::context(app)?;
     if db.cooling(user).map_err(|_| "冷却状态异常")? {
         return Err("平台等待尚未结束");
+    }
+    if let Some(peer) = request["peer"].as_str().map(str::to_owned) {
+        if request["method"] == "history" {
+            return super::access::history(worker, &db, user, &peer, request);
+        }
+        super::access::guard(&db,user,&peer)?;
     }
     let result = query(worker, request);
     enforce_wait(&db, user, worker, result)
@@ -95,6 +111,7 @@ pub async fn enqueue_group(
     min_bytes: u64,
     max_bytes: u64,
     layout: String,
+    save_copy: Option<bool>,
 ) -> Result<usize> {
     let filter = Filter::new(formats, min_bytes, max_bytes)?.with_layout(layout)?;
     let mut ids = HashSet::new();
@@ -107,6 +124,7 @@ pub async fn enqueue_group(
         return Err("请选择 1 至 1000 个不同的媒体");
     }
     tauri::async_runtime::spawn_blocking(move || {
+        let _permit = dispatch::direct(0, Work::Interact)?;
         with_worker(&app, proxy, &group, |worker, path, owner| {
             if path.to_str() != Some(&root) {
                 return Err("目录已改变");
@@ -125,7 +143,7 @@ pub async fn enqueue_group(
             if user as u64 != owner || root != current {
                 return Err("账号或目录已改变");
             }
-            db.enqueue(user, root, rows).map_err(|_| "入队失败")
+            db.enqueue_manual(user, root, rows, save_copy.unwrap_or(false)).map_err(|_| "入队失败")
         })
     })
     .await
@@ -139,6 +157,8 @@ fn cached_selection_requires_matching_live_media() {
         message_id: 7,
         media_id: "document:8".into(),
         size: 900,
+        photo: None,
+        identity: None,
     }];
     let mut messages = json!([{"chat":{"id":"-10","protected":false},"id":7,"protected":false,"media":{"id":"document:8","size":900,"kind":"video","mime":"video/mp4"}}]);
     let f = Filter::all();
@@ -155,6 +175,10 @@ fn cached_selection_requires_matching_live_media() {
 }
 
 const PART: u64 = 128 * 1024;
+struct StreamMeter {
+    channel: tauri::ipc::Channel<[u64; 2]>,
+    traffic: Option<std::sync::Arc<crate::storage::speed::Video>>,
+}
 struct Playing {
     id: i64,
     worker: Option<Worker>,
@@ -165,10 +189,13 @@ struct Playing {
     row: Value,
     last: Instant,
     block: Option<(u64, Vec<u8>)>,
+    meter: Option<StreamMeter>,
 }
 mod session;
 use session::{METADATA, SESSION};
-pub(crate) use session::{QueueLease, begin_handoff};
+pub(crate) use session::{
+    QueueLease, begin_handoff, pin_hints, register_idle, release_hints, standalone,
+};
 #[test]
 fn handoff_blocks_reentry_until_guard_is_dropped() {
     let tmp = tempfile::tempdir().unwrap();
@@ -184,6 +211,7 @@ fn handoff_blocks_reentry_until_guard_is_dropped() {
         row: json!({}),
         last: Instant::now(),
         block: None,
+        meter: None,
     });
     assert!(
         acquire().is_err(),
@@ -202,6 +230,10 @@ fn handoff_blocks_reentry_until_guard_is_dropped() {
 }
 
 #[tauri::command]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Flat Tauri preview IPC with per-stream progress channel"
+)]
 pub async fn preview_video(
     app: tauri::AppHandle,
     proxy: String,
@@ -210,9 +242,16 @@ pub async fn preview_video(
     media: Option<String>,
     close: Option<i64>,
     tuning: Option<[u32; 2]>,
+    meter: tauri::ipc::Channel<[u64; 2]>,
 ) -> Result<i64> {
     tauri::async_runtime::spawn_blocking(move || {
+        mark("preview", close.is_some() as u64, 0);
         // Serialize new metadata/stream acquisition, never delay a close behind a scan.
+        let _permit = if close.is_none() {
+            Some(dispatch::direct(0, Work::Interact)?)
+        } else {
+            None
+        };
         let _meta = if close.is_none() {
             Some(METADATA.lock().map_err(|_| "媒体读取异常")?)
         } else {
@@ -223,6 +262,7 @@ pub async fn preview_video(
         if let Some(id) = close {
             if slot.as_ref().is_some_and(|p| p.id == id) {
                 *slot = None;
+                mark("released", 0, 0);
             }
             return Ok(0);
         }
@@ -237,12 +277,17 @@ pub async fn preview_video(
         // METADATA protects acquisition and the dialog cursor, while an
         // already running queue may finish independently during the lookup.
         drop(state);
-        let (mut worker, root, owner, tuning) = open(&app, proxy.clone(), &peer, preferred)?;
+        let (db, account, directory) = download::context(&app)?;
+        let scope = db.traffic_scope(account, &directory);
+        let (mut worker, root, owner, tuning) =
+            open(&app, proxy.clone(), &peer, preferred, || Ok(()), false)?;
+        mark("message-check", 0, 0);
         let data = read(
             &app,
             &mut worker,
             json!({"method":"messages","peer":peer,"ids":[message]}),
         )?;
+        mark("version-check", 0, 0);
         let selected = resolve_version(&data[0], media.as_deref().ok_or("缺少视频版本")?)?;
         let row = super::media(&selected)?;
         if row["peer"] != peer
@@ -254,8 +299,8 @@ pub async fn preview_video(
         }
         let id = (getrandom::u64().map_err(|_| "播放器初始化失败")? % ((1 << 52) - 1) + (1 << 52))
             as i64;
-        let (_, active, directory) = download::context(&app)?;
-        if active as u64 != owner || root.to_str() != Some(&directory) {
+        let (_, active, current) = download::context(&app)?;
+        if active != account || current != directory || active as u64 != owner || root.to_str() != Some(&directory) {
             return Err("账号或目录已改变");
         }
         SESSION.lock().map_err(|_| "播放器不可用")?.player = Some(Playing {
@@ -268,6 +313,10 @@ pub async fn preview_video(
             row,
             last: Instant::now(),
             block: None,
+            meter: Some(StreamMeter {
+                channel: meter,
+                traffic: scope.map(|scope| db.speed.video(scope)),
+            }),
         });
         std::thread::spawn(move || {
             loop {
@@ -283,6 +332,7 @@ pub async fn preview_video(
                 }
             }
         });
+        mark("opened", 0, 0);
         Ok(id)
     })
     .await
@@ -296,6 +346,32 @@ fn mime(row: &Value) -> Option<&'static str> {
         _ => None,
     }
 }
+// SESSION serializes requests for one Playing. Only the cache-miss leader
+// consumes a transport receipt; every range can use the block afterwards.
+pub(crate) fn video_block(
+    block: &mut Option<(u64, Vec<u8>)>,
+    offset: u64,
+    size: u64,
+    traffic: Option<&crate::storage::speed::Video>,
+    fetch: impl FnOnce() -> Option<Value>,
+) -> Option<Option<u64>> {
+    if block.as_ref().is_some_and(|(at, _)| *at == offset) {
+        return Some(None);
+    }
+    let data = fetch()?;
+    let bytes = STANDARD.decode(data["data"].as_str()?).ok()?;
+    if bytes.len() as u64 != size.checked_sub(offset)?.min(PART) {
+        return None;
+    }
+    // Don't infer network bytes from IPC lengths, even with older engines.
+    let fetched = data["fetchedBytes"].as_u64().filter(|n| *n <= bytes.len() as u64).unwrap_or(0);
+    if let Some(traffic) = traffic {
+        traffic.received(fetched, Instant::now());
+    }
+    *block = Some((offset, bytes));
+    Some(Some(fetched))
+}
+
 pub(crate) fn stream(
     app: &tauri::AppHandle,
     id: i64,
@@ -303,6 +379,15 @@ pub(crate) fn stream(
     req: &tauri::http::Request<Vec<u8>>,
 ) -> Option<tauri::http::Response<Vec<u8>>> {
     use tauri::http::{Method, Response};
+    // A close must never wait behind a stream that is itself waiting for
+    // a physical slot with SESSION held. Revalidate id after admission.
+    SESSION
+        .lock()
+        .ok()?
+        .player
+        .as_ref()
+        .filter(|p| p.id == id)?;
+    let mut permit = dispatch::direct(0, Work::Interact).ok()?;
     let mut state = SESSION.lock().ok()?;
     let p = state.player.as_mut().filter(|p| p.id == id)?;
     let (db, user, root) = download::context(app).ok()?;
@@ -339,7 +424,9 @@ pub(crate) fn stream(
     };
     let offset = start / PART * PART;
     let end = end.min(offset + PART - 1);
-    if p.block.as_ref().is_none_or(|(at, _)| *at != offset) {
+    let traffic = p.meter.as_ref().and_then(|m| m.traffic.as_deref());
+    let started = Instant::now();
+    if let Some(fetched) = video_block(&mut p.block, offset, size, traffic, || {
         let request = json!({"method":"video_part","peer":p.row["peer"],"message_id":p.row["message_id"],"media_id":p.row["media_id"],"size":size,"offset":offset});
         if p.worker.is_none() {
             if db.cooling(user).ok()? {
@@ -357,12 +444,18 @@ pub(crate) fn stream(
             }
             p.worker = Some(worker);
         }
-        let data = read(app, p.worker.as_mut()?, request).ok()?;
-        let bytes = STANDARD.decode(data["data"].as_str()?).ok()?;
-        if bytes.len() as u64 != (size - offset).min(PART) {
-            return None;
+        mark("part-start", (offset == 0) as u64, 0);
+        read(app, p.worker.as_mut()?, request)
+            .inspect_err(|_| mark("part-failed", 0, 0))
+            .ok()
+    })? {
+        let ms = started.elapsed().as_millis() as u64;
+        mark("part", fetched, ms);
+        if let Some(meter) = &p.meter {
+            let _ = meter.channel.send([fetched, ms]);
         }
-        p.block = Some((offset, bytes));
+        permit.success(fetched);
+        crate::storage::preview_cache::observe_playback(&db,user,&p.row,offset);
     }
     let body = p
         .block
@@ -384,9 +477,25 @@ pub(super) fn with_worker<T>(
     peer: &str,
     action: impl FnOnce(&mut Worker, &std::path::Path, u64) -> Result<T>,
 ) -> Result<T> {
+    with_guarded_worker(app, proxy, peer, || Ok(()), false, action)
+}
+
+pub(super) fn with_guarded_worker<T>(
+    app: &tauri::AppHandle,
+    proxy: String,
+    peer: &str,
+    check: impl Fn() -> Result<()>,
+    idle: bool,
+    action: impl FnOnce(&mut Worker, &std::path::Path, u64) -> Result<T>,
+) -> Result<T> {
     group_id(peer)?;
-    let _meta = METADATA.lock().map_err(|_| "媒体读取异常")?;
-    let (mut worker, path, owner, _) = open(app, proxy, peer, Default::default())?;
+    let _pin;
+    let meta = METADATA.lock().map_err(|_| "媒体读取异常")?;
+    let (mut worker, path, owner, _) =
+        open(app, proxy.clone(), peer, Default::default(), check, idle)?;
+    _pin = session::ReadGuard::register(&SESSION, &worker, owner, &path, &proxy)?;
+    // Dialog cursors are serialized, independent message reads are not.
+    drop(meta);
     action(&mut worker, &path, owner)
 }
 
@@ -395,7 +504,17 @@ pub(crate) fn with_desktop_worker<T>(
     proxy: String,
     action: impl FnOnce(&mut Worker, u64) -> Result<T>,
 ) -> Result<T> {
+    with_checked_desktop_worker(app, proxy, || Ok(()), action)
+}
+
+pub(crate) fn with_checked_desktop_worker<T>(
+    app: &tauri::AppHandle,
+    proxy: String,
+    check: impl Fn() -> Result<()>,
+    action: impl FnOnce(&mut Worker, u64) -> Result<T>,
+) -> Result<T> {
     let _meta = METADATA.lock().map_err(|_| "媒体读取异常")?;
+    check()?;
     let (_, user, root) = download::context(app)?;
     let current = SESSION.lock().map_err(|_| "播放器不可用")?.existing(
         user as u64,
@@ -405,6 +524,7 @@ pub(crate) fn with_desktop_worker<T>(
     let mut worker = if let Some((client, _)) = current {
         client
     } else {
+        check()?;
         let (client, path, owner) = crate::workspace::connect(app.clone(), proxy)?;
         if owner != user as u64 || path.to_str() != Some(&root) {
             return Err("账号或目录已改变");
@@ -420,18 +540,125 @@ pub async fn media_covers(
     proxy: String,
     peer: String,
     choices: Vec<Choice>,
-) -> Result<Vec<Option<String>>> {
+    idle: Option<bool>,
+    visit: Option<String>,
+) -> Result<Vec<Value>> {
     if choices.is_empty() || choices.len() > 6 {
         return Err("预览图批次无效");
     }
-    tauri::async_runtime::spawn_blocking(move||with_worker(&app,proxy,&peer,|worker,_,_|{
-        choices.iter().map(|c|{
-            let request=json!({"method":"media_cover","peer":peer,"message_id":c.message_id,"media_id":c.media_id,"size":c.size});
-            match read(&app,worker,request){
-                Ok(v)=>Ok(v["data"].as_str().filter(|s|s.len()<=983040&&s.starts_with("/9j/")).map(str::to_owned)),
-                Err("读取失败，请稍后重试")=>Ok(None),
-                Err(e)=>Err(e),
+    tauri::async_runtime::spawn_blocking(move || {
+        group_id(&peer)?;
+        let choices = choices
+            .iter()
+            .map(|c| c.cover_request(&peer))
+            .collect::<Result<Vec<_>>>()?;
+        let id = peer.parse::<i64>().map_err(|_| "群组编号无效")?;
+        let (db, account, root) = download::context(&app)?;
+        let background = idle == Some(true);
+        let scope = db.browse_scope(account, id, visit.as_deref(), background)?;
+        let ctx = cover::Context {
+            db: &db,
+            base: crate::workspace::data_dir(&app)?,
+            account,
+            root: &root,
+            peer: &peer,
+            visit: visit.as_deref(),
+        };
+        let check = || {
+            if background && (!super::cadence::cover_allowed() || db.sync_paused(account,id).map_err(|_|"同步状态不可用")?) {return Err("后台封面已暂停")}
+            let (_, owner, selected) = download::context(&app)?;
+            if owner != account
+                || root != selected
+                || db.browse_scope(account, id, visit.as_deref(), background)? != scope
+            {
+                return Err("跟踪状态已变更");
             }
-        }).collect()
-    })).await.map_err(|_|"预览图读取失败")?
+            Ok(())
+        };
+        let mut result = Vec::with_capacity(choices.len());
+        let mut todo = choices.as_slice();
+        while !todo.is_empty() {
+            let first = if background {
+                dispatch::warm(&db, account, id, Work::IdleCover(0))?
+            } else {
+                dispatch::direct(id, Work::Cover(0))?
+            };
+            check()?;
+            let mut permits = vec![first];
+            if !background {
+                for i in 1..todo.len() {
+                    let Some(extra) = dispatch::try_direct(id, Work::Cover(i as u64))? else {
+                        break;
+                    };
+                    permits.push(extra);
+                }
+            }
+            let (wave, rest) = todo.split_at(permits.len());
+            let cancelled = permits[0].cancellation();
+            let guard = || {
+                if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err("预热请求已失效");
+                }
+                check()
+            };
+            let batch = with_guarded_worker(
+                &app,
+                proxy.clone(),
+                &peer,
+                guard,
+                background,
+                |worker, path, owner| {
+                    if owner != account as u64 || path.to_str() != Some(&root) {
+                        return Err("账号或目录已改变");
+                    }
+                    check()?;
+                    std::thread::scope(|s| {
+                        let mut requests = Vec::new();
+                        for (c, mut permit) in wave.iter().zip(permits) {
+                            let mut client = worker.fork();
+                            let app = &app;
+                            let ctx = &ctx;
+                            requests.push(s.spawn(move || {
+                                let cancelled = permit.cancellation();
+                                let mut measured = None;
+                                let image = ctx.render(
+                                    c.clone(),
+                                    || !cancelled.load(std::sync::atomic::Ordering::Acquire)
+                                        && (!background || super::cadence::cover_allowed()),
+                                    |req| {
+                                        permit.before_send(check)?;
+                                        let reply = read(app, &mut client, req)?;
+                                        Ok(reply)
+                                    },
+                                    |bytes| measured = Some(bytes),
+                                );
+                                if let Some(bytes) = measured {
+                                    permit.success(bytes)
+                                } else if image.is_err() {
+                                    permit.failed()
+                                }
+                                permit.current(check)?;
+                                match image {
+                                    Err("读取失败，请稍后重试" | "预览数据无效") => {
+                                        Ok(Value::Null)
+                                    }
+                                    other => other,
+                                }
+                            }));
+                        }
+                        requests
+                            .into_iter()
+                            .map(|h| h.join().map_err(|_| "预览读取异常")?)
+                            .collect::<Result<Vec<_>>>()
+                    })
+                },
+            )?;
+            check()?;
+            result.extend(batch);
+            todo = rest;
+        }
+        Ok(result)
+    })
+    .await
+    .map_err(|_| "预览图读取失败")?
 }

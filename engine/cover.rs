@@ -1,11 +1,10 @@
 //! Resolve one bounded JPEG cover for a message version. Video covers (large
-//! JPEG photos attached to a video), document thumbnails and photos are ranked
+//! JPEG photos attached to a video) and document thumbnails are ranked
 //! by declared byte size inside the 720 KiB raw budget (base64 stays below the
 //! 1 MiB IPC frame limit). Every call re-reads the message and re-validates
 //! protection and the exact requested media version before any file read.
 use super::{
-    Reference, Source,
-    metadata_rpc,
+    Reference, Source, metadata_rpc, photo,
     selection::{self, Selected},
 };
 use crate::{Result, connections::FilePool};
@@ -51,6 +50,9 @@ fn add_photo(photo: &t::Photo, priority: u8, out: &mut Vec<Candidate>) {
         let Some((kind, bytes)) = remote_size(size) else {
             continue;
         };
+        if kind.is_empty() {
+            continue;
+        }
         out.push(Candidate {
             bytes: bytes as usize,
             priority,
@@ -76,6 +78,9 @@ fn add_document(doc: &t::Document, priority: u8, out: &mut Vec<Candidate>) {
         let Some((kind, bytes)) = remote_size(size) else {
             continue;
         };
+        if kind.is_empty() {
+            continue;
+        }
         out.push(Candidate {
             bytes: bytes as usize,
             priority,
@@ -95,7 +100,7 @@ fn add_document(doc: &t::Document, priority: u8, out: &mut Vec<Candidate>) {
 fn choose(media: &e::MessageMedia, selected: &Selected) -> Result<Candidate> {
     let mut all = Vec::new();
     match selected {
-        Selected::Photo(photo) => add_photo(photo, 0, &mut all),
+        Selected::Photo(_) => return Err("invalid_media"),
         Selected::Document(doc) => {
             // The message-level video cover is a large JPEG attached by the
             // server; prefer it on equal declared size.
@@ -141,7 +146,8 @@ pub async fn source<'a>(
     message_id: i32,
     media_id: &str,
     size: u64,
-) -> Result<Source<'a>> {
+    request: photo::Request,
+) -> Result<(Source<'a>, Option<photo::Plan>)> {
     selection::check_request(media_id, size)?;
     if message_id <= 0 {
         return Err("invalid_media");
@@ -174,21 +180,40 @@ pub async fn source<'a>(
         return Err("no_cover");
     }
     let selected = selection::select(media, media_id, size)?;
-    let candidate = choose(media, &selected)?;
-    Ok(Source::build(
-        client,
-        pool,
-        peer,
-        message_id,
-        (
-            format!("{media_id}#cover"),
-            candidate.bytes as u64,
-            Reference {
-                location: candidate.location,
-                dc: candidate.dc,
-                revision: 0,
-            },
+    let (candidate, plan) = if let Selected::Photo(p) = &selected {
+        let plan = photo::select(&p.sizes, size as usize, request)?;
+        let candidate = Candidate {
+            bytes: plan.declared,
+            priority: 0,
+            dc: p.dc_id,
+            location: e::InputFileLocation::InputPhotoFileLocation(t::InputPhotoFileLocation {
+                id: p.id,
+                access_hash: p.access_hash,
+                file_reference: p.file_reference.clone(),
+                thumb_size: plan.thumb.clone(),
+            }),
+        };
+        (candidate, Some(plan))
+    } else {
+        (choose(media, &selected)?, None)
+    };
+    Ok((
+        Source::build(
+            client,
+            pool,
+            peer,
+            message_id,
+            (
+                format!("{media_id}#cover"),
+                candidate.bytes as u64,
+                Reference {
+                    location: candidate.location,
+                    dc: candidate.dc,
+                    revision: 0,
+                },
+            ),
         ),
+        plan,
     ))
 }
 
@@ -289,22 +314,23 @@ mod tests {
         let main = selection::resolve(&media, None).unwrap();
         assert_eq!(main.size as usize, LIMIT + 1);
         let selected = selection::select(&media, "photo:44", main.size).unwrap();
-        let chosen = choose(&media, &selected).unwrap();
-        assert_eq!(chosen.bytes, 400_000);
-        match &chosen.location {
-            e::InputFileLocation::InputPhotoFileLocation(x) => {
-                assert_eq!(x.thumb_size, "y");
-                assert_eq!(x.id, 44);
-            }
-            _ => panic!("expected photo location"),
-        }
+        let Selected::Photo(photo) = selected else {
+            panic!()
+        };
+        let chosen =
+            photo::select(&photo.sizes, main.size as usize, photo::Request::default()).unwrap();
+        assert_eq!(chosen.declared, 400_000);
+        assert_eq!(chosen.thumb, "y");
     }
 
     #[test]
     fn video_cover_wins_ties_and_document_thumbs_are_used_otherwise() {
         let doc = document(
             70,
-            vec![size("m", 320, 240, 100_000), progressive("x", 800, 600, vec![300_000])],
+            vec![
+                size("m", 320, 240, 100_000),
+                progressive("x", 800, 600, vec![300_000]),
+            ],
         );
         let cover = photo(
             71,
@@ -352,9 +378,29 @@ mod tests {
     }
 
     #[test]
+    fn image_document_never_uses_empty_body_location() {
+        for kind in ["", "m"] {
+            let mut doc = document(70, vec![size(kind, 320, 240, 900)]);
+            doc.mime_type = "image/jpeg".into();
+            let media = document_media(doc, None);
+            let selected = selection::select(&media, "document:70", 999).unwrap();
+            let result = choose(&media, &selected);
+            if kind.is_empty() {
+                assert_eq!(result.unwrap_err(), "no_cover");
+            } else {
+                assert!(
+                    matches!(result.unwrap().location,e::InputFileLocation::InputDocumentFileLocation(x) if x.thumb_size=="m")
+                );
+            }
+        }
+    }
+
+    #[test]
     fn only_bounded_jpegs_are_returned() {
         assert!(valid(&[0xff, 0xd8, 0x00, 0xff, 0xd9]));
-        assert!(valid(&[vec![0xff, 0xd8], vec![0u8; LIMIT - 4], vec![0xff, 0xd9]].concat()));
+        assert!(valid(
+            &[vec![0xff, 0xd8], vec![0u8; LIMIT - 4], vec![0xff, 0xd9]].concat()
+        ));
         for bad in [
             &[][..],
             &[0xff, 0xd8][..],

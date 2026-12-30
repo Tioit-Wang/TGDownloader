@@ -4,6 +4,7 @@ import {MediaContext} from './mediaContext';
 import {collectionStoreFor} from './CollectionStore';
 import {cache} from './Cover';
 import {playerRowOf as localRow} from './libraryMedia';
+import DuplicatePanel from './DuplicatePanel';
 import {releaseVideoElement, startLocalVideoCover, type ThumbEntry, type CoverJob} from './localVideoCover';
 import {formatBytes} from './queue';
 import './MediaLibrary.css';
@@ -829,8 +830,18 @@ function VideoPlayerDialog({row, cover, videos, onNavigate, onClose}: PlayerDial
 type FirstMode = 'reset' | 'quiet' | 'manual';
 type GroupMode = 'initial' | 'quiet' | 'manual';
 
+function copyWorkspace(scope: string | undefined, path: string) {
+  if (!scope || !path) return;
+  try {
+    const parts: unknown = JSON.parse(scope);
+    if (Array.isArray(parts) && parts.length === 2 && typeof parts[0] === 'string' && /^[1-9]\d*$/.test(parts[0]) && parts[1] === path) {
+      return {account: parts[0], root: path};
+    }
+  } catch { /* A non-workspace scope cannot authorize a local copy. */ }
+}
+
 /** 媒体库：面板显隐由父级视图控制，始终可挂载但不影响同页的下载与队列组件。按目录重置，只通过 desktop 适配器读取索引和操作媒体。 */
-export default function MediaLibrary({path, groups, autoOpen=true}: {path: string; groups?: Group[]; autoOpen?: boolean}) {
+export default function MediaLibrary({path, groups, autoOpen=true, onLatest}: {path: string; groups?: Group[]; autoOpen?: boolean; onLatest?:(row:MediaRow)=>void}) {
   const [scope, setScope] = useState<'all' | 'group'>('all');
   const [groupPeer, setGroupPeer] = useState('');
   const [mediaGroups, setMediaGroups] = useState<MediaGroup[]>([]);
@@ -842,6 +853,7 @@ export default function MediaLibrary({path, groups, autoOpen=true}: {path: strin
   const [filterField, setFilterField] = useState<DraftField | undefined>(undefined);
   const [rows, setRows] = useState<MediaRow[]>([]);
   const [playId, setPlayId] = useState<number | null>(null);
+  const [duplicate, setDuplicate] = useState<{row?: MediaRow; workspace: string; path: string} | null>(null);
   const [more, setMore] = useState(false);
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -850,6 +862,8 @@ export default function MediaLibrary({path, groups, autoOpen=true}: {path: strin
   const [error, setError] = useState('');
   const media = useContext(MediaContext);
   const collection = media?.scope ? collectionStoreFor(media.scope) : undefined;
+  const [copy, setCopy] = useState<{row: MediaRow; state: 'saving' | 'failed' | 'saved'}>();
+  const copyLock = useRef<symbol | null>(null);
   const readPage = useCallback(async (filter: MediaFilter) => {
     if (!collection) return desktop.mediaPage(filter);
     await collection.load();
@@ -1142,15 +1156,23 @@ export default function MediaLibrary({path, groups, autoOpen=true}: {path: strin
       updateMore(Boolean(resultMore) && first.length > 0);
       return;
     }
+    const measured = new Map(fresh.filter(row => (row.durationMs ?? 0) > 0).map(row => [row.id, row]));
+    let durationChanged = false;
+    const updated = current.map(row => {
+      const match = measured.get(row.id);
+      if (!match || (row.durationMs ?? 0) > 0 || row.media_id !== match.media_id || row.finished !== match.finished || row.bytes !== match.bytes) return row;
+      durationChanged = true;
+      return {...row, durationMs: match.durationMs};
+    });
     const seen = new Set(current.map(item => item.id));
     let next: MediaRow[];
     if (sort === 'default') {
       const added = fresh.filter(item => !seen.has(item.id));
-      if (added.length === 0) return;
-      next = [...added, ...current];
+      if (added.length === 0 && !durationChanged) return;
+      next = [...added, ...updated];
     } else {
-      next = [...current];
-      let changed = false;
+      next = updated;
+      let changed = durationChanged;
       for (const row of fresh) {
         if (seen.has(row.id)) continue;
         seen.add(row.id);
@@ -1741,6 +1763,7 @@ export default function MediaLibrary({path, groups, autoOpen=true}: {path: strin
     appliedRef.current = DEFAULT_QUERY;
     scrollTopRef.current = 0;
     setPlayId(null);
+    setDuplicate(null);
     setMediaGroups([]);
     setGroupsLoading(false);
     setGroupsError('');
@@ -1763,9 +1786,14 @@ export default function MediaLibrary({path, groups, autoOpen=true}: {path: strin
     setSelectedIds(new Set());
     setMenu(null);
     setThumbs(new Map());
+    copyLock.current = null;
+    setCopy(undefined);
     setRows([]);
     scrollToTop();
   }, [path, cancelCovers, collection]);
+  useLayoutEffect(() => {
+    if (!autoOpen) setDuplicate(null);
+  }, [autoOpen]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -1953,6 +1981,25 @@ export default function MediaLibrary({path, groups, autoOpen=true}: {path: strin
       selectRange(row);
     }
   }
+  const workspace = canPlayVideo && autoOpen ? copyWorkspace(collection?.scope, path) : undefined;
+  async function saveCopy(row: MediaRow) {
+    if (!workspace || copyLock.current || !rows.includes(row)) return;
+    const token = copyLock.current = Symbol();
+    setCopy({row, state: 'saving'});
+    try {
+      await desktop.saveCopy(workspace.account, workspace.root, row.id);
+      if (!mountedRef.current || copyLock.current !== token) return;
+      setCopy({row, state: 'saved'});
+      quietRefreshRef.current();
+    } catch {
+      if (mountedRef.current && copyLock.current === token) setCopy({row, state: 'failed'});
+    } finally {
+      if (copyLock.current === token) copyLock.current = null;
+    }
+  }
+  const retryCopy = copy?.state === 'failed' && rows.find(row => row.id === copy.row.id && row.peer === copy.row.peer &&
+    row.message === copy.row.message && row.media_id === copy.row.media_id && row.finished === copy.row.finished && row.bytes === copy.row.bytes);
+
   function buildMediaMenu(targets: MediaRow[]): MediaMenuEntry[] {
     if (!targets.length) return [];
     const single = targets.length === 1;
@@ -1968,7 +2015,18 @@ export default function MediaLibrary({path, groups, autoOpen=true}: {path: strin
       }
       entries.push({kind: 'item', id: 'open', icon: <OpenIcon />, label: '用系统默认程序打开', disabled: busy, onSelect: () => onAction(first, 'open')});
       if (canLocateRow(first)) entries.push({kind: 'item', id: 'locate', icon: <MessageIcon />, label: '定位 Telegram 原消息', disabled: busy, onSelect: () => onLocate(first)});
+      if (onLatest && first.media_id) entries.push({kind:'item',id:'latest',icon:<MessageIcon/>,label:'在群组中查看最新版本',disabled:busy,onSelect:()=>onLatest(first)});
       entries.push({kind: 'item', id: 'folder', icon: <FolderIcon />, label: '打开所在文件夹', disabled: busy, onSelect: () => onAction(first, 'folder')});
+      if (workspace && Number.isSafeInteger(first.id) && first.id > 0) {
+        entries.push({kind: 'item', id: 'save-copy', label: '另存一份', disabled: busy || copy?.state === 'saving',
+          icon: <svg {...icon}><rect x="8" y="8" width="13" height="13" rx="3"/><path d="M5 16a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2"/></svg>,
+          onSelect: () => void saveCopy(first)});
+      }
+      if (canGlobalPreview && collection && kindOf(first.format) === 'video') {
+        entries.push({kind: 'item', id: 'duplicates', label: '查找本地重复', disabled: busy,
+          icon: <svg {...icon}><rect x="3" y="3" width="13" height="13" rx="3"/><circle cx="15" cy="15" r="5"/><path d="m19 19 3 3"/></svg>,
+          onSelect: () => setDuplicate({row: first, workspace: collection.scope, path})});
+      }
     } else if (canGlobalPreview) {
       const playable = targets.filter(isPreviewableRow);
       if (playable.length) entries.push({kind: 'item', id: 'preview', icon: <PlayIcon />, label: `在全局播放器中打开所选（${playable.length} 项）`, disabled: busy, onSelect: () => openSelectedPreview(playable)});
@@ -2044,6 +2102,7 @@ export default function MediaLibrary({path, groups, autoOpen=true}: {path: strin
         </div> : <>
           <div className="media-toolbar">
             <button type="button" className="soft" disabled={loading || refreshing || groupsLoading || loadingMore} onClick={() => void handleRefresh()}>{refreshing ? '正在刷新…' : '刷新媒体库'}</button>
+            {media && collection && canPlayVideo && <button type="button" className="soft media-duplicates" onClick={() => setDuplicate({workspace: collection.scope, path})}>重复资源</button>}
             <button type="button" className="soft media-select-all" disabled={rows.length === 0 || loading} title="选择已加载的全部媒体（Ctrl+A）" onClick={selectAllRows}>{allLoadedSelected ? '取消全选' : rows.length > MAX_SELECTION ? `全选前 ${MAX_SELECTION} 项` : `全选（${rows.length}）`}</button>
             <div className="media-seg media-kinds" role="group" aria-label="媒体分类">
               {CATEGORY_OPTIONS.map(option => <button key={option.value} type="button" className="media-kind-tab" aria-pressed={applied.category === option.value} disabled={loading} onClick={() => chooseCategory(option.value)}>{option.label}</button>)}
@@ -2112,12 +2171,17 @@ export default function MediaLibrary({path, groups, autoOpen=true}: {path: strin
                 <button type="submit" className="media-primary" disabled={!enabled || loading}>{loading ? '查询中…' : '应用筛选'}</button>
                 <button type="button" onClick={resetFilters} disabled={!enabled || loading}>重置筛选</button>
                 <button type="button" disabled={!enabled||loading||indexing} onClick={()=>void indexTimes()}>{indexing?'正在读取时长…':'补录视频时长'}</button>
-                <span className="media-filter-tip" role="status">{indexNote} 新视频请先补录，时长筛选不含未知项。</span>
+                <span className="media-filter-tip" role="status">{indexNote} 浏览时自动读取视频时长，时长筛选不含未知项。</span>
                 <span className="media-filter-tip">大小按 MiB 换算（1 MiB = 1,048,576 字节），留空或 0 为不限；日期按本机时区整天计算，包含起止日。</span>
               </div>
             </form>
           </details>
           {filterError && <p id="media-filter-error" className="media-banner media-banner-error" role="alert">{filterError}</p>}
+          {workspace && copy && <div className={`media-banner${copy.state === 'failed' ? ' media-banner-error' : ''}`} role={copy.state === 'failed' ? 'alert' : 'status'}>
+            <span><bdi>{copy.row.name}</bdi> · {copy.state === 'saving' ? '正在保存独立副本…' : copy.state === 'saved' ? '已保存独立副本，原文件和去重策略不变。' : '另存失败，请检查原文件和目录权限。'}</span>
+            {retryCopy && <button type="button" disabled={pending.has(retryCopy.id)} onClick={() => void saveCopy(retryCopy)}>重试另存</button>}
+            {copy.state !== 'saving' && <button type="button" className="soft" onClick={() => setCopy(undefined)}>关闭</button>}
+          </div>}
           {actionError && <div className="media-banner media-banner-error" role="alert">
             <span>{actionError}</span>
             <button type="button" className="media-dismiss" aria-label="关闭错误提示" onClick={() => setActionError('')}>×</button>
@@ -2178,6 +2242,13 @@ export default function MediaLibrary({path, groups, autoOpen=true}: {path: strin
       </div>
       {menu && menuRow && <MediaContextMenu x={menu.x} y={menu.y} label={`${menuRow.name || '未命名文件'} 的操作菜单`} entries={menuEntries} onClose={() => setMenu(null)} />}
     </div>
+    {duplicate && media && duplicate.workspace === collection?.scope && duplicate.path === path && autoOpen && canPlayVideo &&
+      <DuplicatePanel key={duplicate.row?.id ?? 'batch'} row={duplicate.row} scope={duplicate.workspace} onClose={() => setDuplicate(null)}
+        groupName={groupName} onChanged={() => {startQuery(appliedRef.current); void fetchGroups('manual');}}
+        onPlay={(target, playlist) => {
+          const items = playlist.map((item, index) => localRow(item, index));
+          media.open(items.find(item => item.localId === target.id)!, items);
+        }} />}
     {playRow && <VideoPlayerDialog row={playRow} cover={thumbs.get(playRow.id)} videos={videoRows} onNavigate={id => setPlayId(id)} onClose={() => setPlayId(null)} />}
   </>;
 }

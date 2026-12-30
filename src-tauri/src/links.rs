@@ -1,7 +1,14 @@
+pub mod access;
+pub mod cadence;
+pub mod nearby;
 pub mod browse;
+pub mod discovery;
 pub mod download;
 pub mod history;
+pub mod idle;
+pub(crate) mod intake;
 pub(crate) mod remote;
+pub mod sync_all;
 #[derive(Default)]
 pub struct Plans(std::sync::Mutex<Option<download::Plan>>);
 use crate::ipc::{Kind, Worker};
@@ -132,7 +139,24 @@ pub(crate) fn query(w: &mut Worker, req: Value) -> Result<Value> {
         return Err("响应不匹配");
     }
     if event.kind != Kind::Result {
-        return Err(RequestFailure::from_wire(event.data.as_str().unwrap_or_default()).signal());
+        let code = event.data.as_str().unwrap_or_default();
+        let failure = RequestFailure::from_wire(code);
+        crate::diagnostics::mark(
+            "engine-failure",
+            failure as u64,
+            match code {
+                "invalid_media" => 1,
+                "invalid_offset" => 2,
+                "invalid_size" => 3,
+                "size_mismatch" => 4,
+                "media_changed" => 5,
+                "content_protected" => 6,
+                "invalid_request" => 7,
+                "wrong_peer" => 8,
+                _ => 0,
+            },
+        );
+        return Err(failure.signal());
     }
     Ok(event.data)
 }
@@ -348,15 +372,107 @@ fn group_preview(
     peer: &str,
     candidate: history::Candidate,
     filter: &Filter,
+    idle: bool,
+    visit: Option<&str>,
 ) -> Result<(Value, PathBuf, u64)> {
-    let (data, path, owner) =
-        browse::with_worker(app, proxy.to_owned(), peer, |worker, path, owner| {
-            Ok((
-                browse::read(app, worker, candidate.request(peer))?,
-                path.to_owned(),
-                owner,
-            ))
-        })?;
+    let (db, user, root) = download::context(app)?;
+    let id = peer.parse::<i64>().map_err(|_| "群组编号无效")?;
+    let scope @ (generation, revision, epoch) = db.browse_scope(user, id, visit, idle)?;
+    let check = || {
+        if idle && (!cadence::index_allowed() || db.sync_paused(user,id).map_err(|_|"同步状态不可用")?) {return Err("后台索引已暂停")}
+        if db.browse_scope(user, id, visit, idle)? != scope {
+            return Err("跟踪状态已变更");
+        }
+        Ok(())
+    };
+    let before = candidate.request(peer)["page"]["cursor"]
+        .as_i64()
+        .filter(|n| *n > 0)
+        .map(|n| n as i32);
+    use crate::storage::dispatch::{self, Work};
+    let mut permit = if idle {
+        if before.is_some() {
+            return Err("预热不允许翻页");
+        }
+        dispatch::warm(&db, user, id, Work::First)?
+    } else {
+        dispatch::direct(
+            id,
+            if before.is_some() {
+                Work::Water
+            } else {
+                Work::Screen
+            },
+        )?
+    };
+    let cancelled = permit.cancellation();
+    let guard = || {
+        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("预热请求已失效");
+        }
+        check()
+    };
+    let (data, path, owner) = browse::with_guarded_worker(
+        app,
+        proxy.to_owned(),
+        peer,
+        guard,
+        idle,
+        |worker, path, owner| {
+            if owner != user as u64 || path.to_str() != Some(root.as_str()) {
+                return Err("账号或目录已改变");
+            }
+            let ticket = db.catalog_ticket(user, id).map_err(|_| "本地索引不可用")?;
+            check()?;
+            if ticket.epoch != epoch
+                || (visit.is_none() && db.check_tracked_page(ticket, generation, revision).is_err())
+            {
+                return Err("跟踪状态已变更");
+            }
+            let progress = db.catalog_progress(ticket).map_err(|_| "索引已变更")?;
+            permit.before_send(check)?;
+            let mut measured = 0;
+            let data = access::history_receipt(worker,&db,user,peer,candidate.request(peer),|receipt| {
+                measured=receipt.measured();
+                if idle && let Ok(mut d)=crate::storage::dispatch::SHARED.lock() {
+                    d.idle_metadata(user,generation,receipt,std::time::Instant::now());
+                }
+            }).inspect_err(|_| permit.failed())?;
+            permit.success(measured);
+            permit.current(check)?;
+            let mut committed = ticket;
+            if before.is_some() && before != progress.next.and_then(|v| v.checked_add(1)) {
+                crate::journal::Event::CursorChanged.skipped();
+            } else if let Some((page, rows)) = intake::scanned_page(ticket, data.clone(), before)? {
+                // A lower refreshed head can mean a deleted newest message. Do not
+                // regress coverage; let explicit history probes resolve it instead.
+                if before.is_some()
+                    || progress
+                        .covered
+                        .first()
+                        .is_none_or(|s| page.scanned.hi >= s.hi)
+                {
+                    committed = permit.current(|| {
+                        db.catalog_commit_preview(ticket, page, rows)
+                            .inspect_err(|_| crate::journal::Event::CommitFailed.status(false))
+                            .map_err(|_| "收录失败或页面已过期")
+                    })?;
+                }
+            } else if before.is_some() {
+                crate::journal::Event::MissingBoundary.skipped();
+            }
+            if !idle && visit.is_none() && before.is_none() && progress.rows > 0 {
+                committed = intake::review_history(&db, committed, generation, revision, |req| {
+                    browse::read(app, worker, req)
+                })?;
+            }
+            if !idle && visit.is_none() && before.is_none() {
+                intake::count_hint(&db, committed, generation, revision, worker)?;
+            }
+            Ok((data, path.to_owned(), owner))
+        },
+    )?;
+    permit.current(check)?;
     let newest = data["items"][0]["id"].clone();
     let page = candidate.page(peer, data, filter)?;
     let mut result = group_result(page.rows, page.skipped.len(), page.next)?;
@@ -399,6 +515,8 @@ pub async fn preview_links(
     group: Option<String>,
     before: Option<i32>,
     download_quality: Option<String>,
+    idle: Option<bool>,
+    visit: Option<String>,
 ) -> Result<Value> {
     let filter = if group.is_some() {
         Filter::browsing()
@@ -411,7 +529,15 @@ pub async fn preview_links(
     tauri::async_runtime::spawn_blocking(move || {
         if let Some(peer) = group {
             let candidate = candidate.ok_or("群组编号无效")?;
-            let (mut result, root, _) = group_preview(&app, &proxy, &peer, candidate, &filter)?;
+            let (mut result, root, _) = group_preview(
+                &app,
+                &proxy,
+                &peer,
+                candidate,
+                &filter,
+                idle == Some(true),
+                visit.as_deref(),
+            )?;
             result["root"] = json!(root);
             return Ok(result);
         }
@@ -422,8 +548,9 @@ pub async fn preview_links(
         let mut cooldown = None;
         let mut connection = std::cell::OnceCell::new();
         let result = filtered_preview(&text, &filter, |link| {
-            let connected =
-                connection.get_or_init(|| crate::workspace::connect(app.clone(), proxy.clone()));
+            let connected = connection.get_or_init(|| {
+                browse::standalone(|| crate::workspace::connect(app.clone(), proxy.clone()))
+            });
             if let Err(e) = connected {
                 return Err(*e);
             }

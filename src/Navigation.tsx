@@ -1,3 +1,4 @@
+import NetworkSpeed from './NetworkSpeed';
 import {useRef, type KeyboardEvent} from 'react';
 
 const items = [
@@ -21,6 +22,7 @@ export default function Navigation({active,onChange}:{active:View;onChange:(view
   }
   return <nav className="desk-rail" aria-label="主导航" ref={ref}>
     <span className="tg-logo" title="TG Downloader">TG</span>
+    <NetworkSpeed/>
     {items.map(([id,label,path],index)=><button type="button" className="nav-item" key={id} title={label} aria-label={label} aria-current={active===id?'page':undefined} onKeyDown={e=>move(e,index)} onClick={()=>onChange(id)}>
       <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={path}/></svg>
       <span>{label}</span>

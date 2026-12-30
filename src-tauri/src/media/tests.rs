@@ -1,6 +1,7 @@
 use super::*;
 use std::time::Instant;
 mod parallel;
+mod removed_search;
 #[test]
 fn index_100k_cursor_search_and_wal_writer() {
     let tmp = tempfile::tempdir().unwrap();
@@ -137,12 +138,21 @@ fn queue_receipt_binding_survives_reopen_and_conflicting_history() {
         .collect();
     let db = Store::open(&path).unwrap();
     db.register(1, "a".repeat(64)).unwrap();
+    db.catalog_select_root(1,tmp.path()).unwrap();
     for peer in [-7, -8] {
         let row = json!({"peer":peer.to_string(),"message_id":1,"media_id":"photo:1","size":bytes.len(),"path":"sample.png"});
-        assert_eq!(db.enqueue(1, root.clone(), vec![row]).unwrap(), 1);
+        assert_eq!(db.enqueue_legacy_fixture(1, root.clone(), vec![row]).unwrap(), 1);
         let job = db.claim_next(1, root.clone()).unwrap().unwrap();
         let id = job.id;
-        assert!(db.complete_job(job,json!({"file":file,"bytes":bytes.len(),"sha256":digest,"reused":if peer==-7 {0}else{bytes.len()},"ms":1})).unwrap());
+        let mut receipt=json!({"file":file,"bytes":bytes.len(),"sha256":digest,"reused":0,"ms":1});
+        if peer==-8 {
+            let claim=job.clone();
+            let hit=db.call(move|c|Ok(crate::storage::sharing::candidates(c,&claim)?.pop().unwrap())).unwrap();
+            assert_eq!(hit.digest,digest);
+            receipt["sharing_generation"]=json!(hit.generation);
+            receipt["reused"]=json!(bytes.len());
+        }
+        assert!(db.complete_job(job,receipt).unwrap());
         favorite(&db, 1, root.clone(), id, true).unwrap();
     }
     db.call(|c|{c.execute_batch("INSERT INTO receipts SELECT account,peer,message,media,'wrong.png',bytes,digest,reused,elapsed_ms,4000000000 FROM receipts;")?; Ok(())}).unwrap();

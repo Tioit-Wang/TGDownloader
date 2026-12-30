@@ -101,6 +101,23 @@ fn submit(
     }
     Ok(reply)
 }
+// A parsed legacy command is not an authorization to replay old plans.
+fn authorize(command: &Command) -> Result<()> {
+    match command {
+        Command::Links(_) => Ok(()),
+        Command::Sync(_) => Err("旧计划已停用，请在桌面设置新增订阅"),
+        Command::Range(..) => Err("历史资源请在桌面资源页勾选下载"),
+    }
+}
+
+#[test]
+fn v11_bot_rejects_legacy_plans_and_history_before_execution() {
+    for text in ["/sync 1", "/range -7 1 8"] {
+        assert!(authorize(&parse_command(text).unwrap()).is_err());
+    }
+    assert!(authorize(&parse_command("/add t.me/news/1").unwrap()).is_ok());
+}
+
 pub(crate) fn run(
     app: tauri::AppHandle,
     db: Arc<Store>,
@@ -114,15 +131,18 @@ pub(crate) fn run(
     if current != user || path != root {
         return Err("账号或目录已改变，请重启 Bot".into());
     }
+    authorize(&command)?;
     if let Command::Links(text) = command {
         if db.cooling(user).map_err(Failure::Retry)? {
             return Err("平台等待尚未结束".into());
         }
-        let (mut worker, path, owner) = crate::workspace::connect_root(
-            crate::workspace::data_dir(&app)?,
-            proxy.clone(),
-            root.clone().into(),
-        )?;
+        let (mut worker, path, owner) = super::browse::standalone(|| {
+            crate::workspace::connect_root(
+                crate::workspace::data_dir(&app)?,
+                proxy.clone(),
+                root.clone().into(),
+            )
+        })?;
         if owner != user as u64 || path.to_str() != Some(&root) {
             return Err("账号或目录已改变".into());
         }

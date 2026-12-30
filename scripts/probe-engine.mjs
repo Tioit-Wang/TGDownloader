@@ -17,11 +17,13 @@ try {
     ? {USERPROFILE: work, SystemRoot: process.env.SystemRoot, PATH: join(process.env.SystemRoot, 'System32'), TEMP: work, TMP: work}
     : {HOME: work, TMPDIR: work, PATH: '/usr/bin:/bin', TMD_KEY_FILE: join(profile, 'probe.key')};
   env.TMD_PROFILE_DIR = profile;
+  env.TGD_NET_PIPE = '1';
   for (const [v, expected] of [[2, 'created'], [2, 'reused'], [1, 'protocol_version']]) {
     const epoch = randomBytes(16).toString('hex');
     const input = JSON.stringify({v, epoch, root, max_bytes: 1048576, require: capabilities}) + '\n';
     const probe = spawnSync(binary, ['--check-runtime'], {cwd: work, env, input, encoding: 'utf8', timeout: 30000});
     if (probe.error) throw probe.error;
+    assert.match(probe.stderr, /^TGD_NET1 0 0\r?\n$/, 'offline meter must report zero network traffic');
     const result = JSON.parse(probe.stdout);
     assert.equal(result.storage ?? result.error, expected);
     assert.equal(probe.status, v === 2 ? 0 : 1);

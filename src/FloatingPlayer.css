@@ -1007,3 +1007,20 @@
   .fp-root input[type="range"].fp-seek:hover::-webkit-slider-thumb,
   .fp-root input[type="range"].fp-seek:active::-webkit-slider-thumb { transform: none; }
 }
+
+.media-preview-state {
+  position:absolute; z-index:5; inset:10px 10px auto auto; pointer-events:none;
+  max-width:calc(100% - 20px); padding:5px 9px; border-radius:9px;
+  background:rgb(12 18 26 / 80%); color:#fff; font:500 12px/1.4 system-ui;
+  font-variant-numeric:tabular-nums; text-align:center; overflow-wrap:anywhere;
+}
+.cg-face .media-preview-state {inset:auto 5px 6px; margin:auto; width:fit-content; padding:3px 6px; font-size:11px;}
+.cg-face:has(video) .cg-badge {visibility:hidden;}
+.fp-stage > .media-preview-state {top:64px;right:12px;}
+.fp-root[data-mode="mini"] .media-preview-state {inset:auto 6px 8px auto;font-size:10px;padding:2px 5px;}
+.fp-root[data-mode="mini"] .fp-loading,
+.fp-root[data-mode="mini"] .fp-buffering {
+  display:flex;inset:auto auto 8px 50%;transform:translateX(-50%);width:max-content;max-width:95%;
+  padding:3px 8px;border-radius:8px;font-size:11px;flex-direction:row;gap:5px;background:#08121bd9;
+}
+.fp-root[data-mode="mini"] .fp-loading .fp-spinner {width:12px;height:12px;}

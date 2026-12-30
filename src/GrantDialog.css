@@ -1,0 +1,12 @@
+.grant-dialog{max-height:90dvh;overflow:auto;padding:clamp(16px,4vw,24px)}
+.grant-dialog dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:6px 14px;margin:16px 0 8px;padding:12px 14px;background:var(--surface-muted);border-radius:12px;font-size:13px}
+.grant-dialog dt{color:var(--ink-muted)}
+.grant-dialog dd{margin:0;overflow-wrap:anywhere;white-space:pre-wrap;user-select:text}
+.grant-dialog dd:first-of-type{font-weight:600}
+.grant-mode{grid-template-columns:minmax(0,1fr);margin:12px 0 16px}
+.grant-mode select{width:100%;font-weight:400}
+.grant-replacement{display:flex;gap:8px;align-items:center;cursor:pointer}
+.grant-dialog #grant-version{padding-left:23px;font-size:12px}
+.grant-dialog footer{flex-wrap:wrap;margin-top:14px;padding-top:16px;border-top:1px solid var(--line)}
+.grant-dialog .ds-details{margin-bottom:16px}
+.grant-dialog .ds-details[open]{border-bottom:1px solid var(--line);padding-bottom:12px}

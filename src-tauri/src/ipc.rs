@@ -302,14 +302,18 @@ impl Worker {
             request["method"].as_str(),
             Some(
                 "status"
+                    | "discovery_hints"
                     | "identity"
                     | "dialogs"
                     | "video_part"
                     | "media_cover"
                     | "messages"
+                    | "catalog_review"
+                    | "catalog_counts"
                     | "album"
                     | "history"
                     | "download"
+                    | "playback_cap"
                     | "cleanup"
                     | "permissions"
                     | "resolve_chat"
@@ -331,7 +335,8 @@ impl Worker {
         let mut args = request;
         let command = match args["method"].as_str() {
             Some("status") => json!({"op":"status"}),
-            Some("download" | "cancel" | "cleanup") => {
+            Some("discovery_hints") => json!({"op":"discovery_hints"}),
+            Some("download" | "cancel" | "cleanup" | "playback_cap") => {
                 let op = args["method"].take();
                 args.as_object_mut().unwrap().remove("method");
                 json!({"op":op,"args":args})

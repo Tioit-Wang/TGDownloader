@@ -381,20 +381,26 @@ async function previewRaceFixture() {
   const {default:App}=await import('/src/App.tsx');
   const endpoints=[];
   desktop.groups=async proxy=>{endpoints.push(proxy);return {groups:[],me:{title:'test',username:null,avatar:null}}};
-  desktop.startup=async()=>['0.1.0','7',null,false];
   const boot=()=>{
     host=document.body.appendChild(document.createElement('div'));
     root=createRoot(host);root.render(React.createElement(App));
   };
-  boot();await wait(()=>document.body.innerText.includes('为账号 7 设置代理'),'missing proxy gate');
-  if(endpoints.length||$('.desk'))throw Error('connected without an account proxy');
-  cleanup();desktop.startup=async()=>['0.1.0',null,null,true];
+  desktop.startup=async()=>['0.1.0',null,null,false];
+  boot();await wait(()=>$('.login-card input')?.value==='127.0.0.1:7890','default login proxy');
+  cleanup();
+  for(const legacy of [null,'','  ']){
+    desktop.startup=async()=>['0.1.0','7',legacy,false];
+    boot();await wait(()=>endpoints.length>0,'legacy proxy fallback');
+    if(endpoints.some(value=>value!=='127.0.0.1:7890'))throw Error('wrong default proxy');
+    cleanup();endpoints.length=0;
+  }
+  desktop.startup=async()=>['0.1.0',null,null,true];
   boot();await wait(()=>document.body.innerText.includes('上次登录未完成登记'),'pending registration');
   if(endpoints.length||$('.desk'))throw Error('connected during unfinished login');
   cleanup();desktop.startup=async()=>['0.1.0','7','127.0.0.1:11080',false];
   boot();await wait(()=>endpoints.length>0,'first refresh after restart');
   if(endpoints.some(value=>value!=='127.0.0.1:11080'))throw Error('wrong proxy after restart');
-  cleanup();results.push('pending-login','proxy-gate-and-restore');
+  cleanup();results.push('pending-login','proxy-default-and-restore');
   return `PASS preview race: ${results.join(', ')}`;
 }
 

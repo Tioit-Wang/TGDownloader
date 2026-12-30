@@ -1,6 +1,8 @@
 import {useState} from 'react';
 import {desktop} from './desktop';
 
+export const DEFAULT_PROXY='127.0.0.1:7890';
+
 export default function ProxyField({value,onChange,disabled=false,onTested}:{value:string;onChange:(s:string)=>void;disabled?:boolean;onTested?:(address?:string)=>void}) {
   const [testing,setTesting]=useState(false);
   const [result,setResult]=useState('');
@@ -17,7 +19,7 @@ export default function ProxyField({value,onChange,disabled=false,onTested}:{val
   }
   return <div>
     <label>本机免认证 SOCKS5 代理（IP:端口）
-      <input required autoComplete="off" placeholder="127.0.0.1:端口" disabled={disabled||testing} value={value} onChange={e=>{setResult('');onTested?.();onChange(e.target.value)}}/>
+      <input required autoComplete="off" placeholder={DEFAULT_PROXY} disabled={disabled||testing} value={value} onBlur={()=>{if(!value.trim())onChange(DEFAULT_PROXY)}} onChange={e=>{setResult('');onTested?.();onChange(e.target.value)}}/>
     </label>
     <button type="button" className="cancel" disabled={disabled||testing||!value.trim()||!desktop.available()} onClick={check}>{testing?'测试中…':'测试代理连接'}</button>
     {result&&<div role="status">{result}</div>}

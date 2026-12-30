@@ -11,9 +11,12 @@ pub(super) fn resolve_version(m: &Value, requested: &str) -> Result<Value> {
     {
         return Err("媒体已变更，请刷新");
     }
+    // Telegram also puts HLS manifests, storyboards and other sidecars in alt_documents.
+    // Never reinterpret those as video renditions, even for a stale cached selection.
     let variant = a["variants"]
         .as_array()
         .and_then(|list| list.iter().find(|v| v["media_id"] == requested))
+        .filter(|v| video_variant(v))
         .ok_or("媒体已变更，请刷新")?;
     let mut fresh = m.clone();
     let target = &mut fresh["media"];
@@ -37,11 +40,24 @@ pub(super) fn decorate(m: &Value, mut row: Value) -> Value {
         Some("audio" | "voice") => "audio",
         Some("video" | "video_note") => "video",
         Some("photo") => "photo",
-        Some("file") => "file",
         _ if mime == "image/gif" => "gif",
         _ if mime.starts_with("image/") => "photo",
         _ if mime.starts_with("video/") => "video",
         _ if mime.starts_with("audio/") => "audio",
+        _ if mime.is_empty() || mime == "application/octet-stream" => {
+            match a["name"]
+                .as_str()
+                .and_then(|n| n.rsplit_once('.'))
+                .map(|(_, ext)| ext.to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("mp4" | "mkv" | "webm" | "mov" | "avi") => "video",
+                Some("gif") => "gif",
+                Some("jpg" | "jpeg" | "webp" | "png") => "photo",
+                Some("mp3" | "flac" | "ogg" | "wav" | "m4a") => "audio",
+                _ => "file",
+            }
+        }
         _ => "file",
     };
     row["kind"] = json!(kind);
@@ -49,6 +65,11 @@ pub(super) fn decorate(m: &Value, mut row: Value) -> Value {
         if !a[name].is_null() {
             row[name] = a[name].clone();
         }
+    }
+    if kind == "video"
+        && let Some(variants) = row["variants"].as_array_mut()
+    {
+        variants.retain(video_variant);
     }
     if let Some(name) = a["name"].as_str() {
         row["name"] = json!(name.chars().take(255).collect::<String>());
@@ -117,4 +138,32 @@ fn browse_categories_do_not_grant_download_permission() {
         m["protected"] = json!(true);
         assert!(Filter::browsing().select(&m).is_err());
     }
+}
+
+fn video_variant(v: &Value) -> bool {
+    matches!(
+        v["mime"].as_str(),
+        None | Some("video/mp4" | "video/webm" | "video/x-matroska")
+    )
+}
+
+#[test]
+fn video_sidecars_are_not_quality_levels() {
+    let m = json!({"id":1,"chat":{"id":"-1","protected":false},"protected":false,
+        "media":{"id":"document:1","kind":"video","mime":"video/mp4","size":9000,"variants":[
+            {"media_id":"document:1","size":9000,"mime":"video/mp4"},
+            {"media_id":"document:2","size":120,"mime":"application/x-mpegurl"},
+            {"media_id":"document:3","size":100,"mime":"image/jpeg"},
+            {"media_id":"document:4","size":4000,"mime":"video/mp4"}]}});
+    assert_eq!(media(&m).unwrap()["variants"].as_array().unwrap().len(), 2);
+    assert!(resolve_version(&m, "document:2").is_err());
+    assert!(resolve_version(&m, "document:3").is_err());
+    assert_eq!(
+        Filter::all()
+            .with_quality(Some("smallest"))
+            .unwrap()
+            .select(&m)
+            .unwrap()["size"],
+        4000
+    );
 }

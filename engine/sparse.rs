@@ -107,18 +107,25 @@ impl Block {
     }
 
     fn write(&self, bytes: &[u8]) -> Option<()> {
+        self.write_with(bytes, tdl_rust::reserve::acquire)
+    }
+
+    fn write_with<P>(
+        &self,
+        bytes: &[u8],
+        acquire: impl FnOnce(&File, u64) -> Result<P>,
+    ) -> Option<()> {
         let plain = [&self.digest(bytes)[..], bytes].concat();
         let sealed = dpapi::protect(&plain).ok()?;
         if sealed.len() + self.id.len() > MAX_RECORD as usize {
             return None;
         }
-        // Never truncate an existing path (including hard links). A racing
-        // reader may see a partial record, which is treated as a miss.
+        // Stage beside the slot. A refusal, collision or failed write must not
+        // evict an existing record. Never truncate a pre-existing staging file.
         if let Ok(meta) = self.path.symlink_metadata() {
             if !meta.is_file() {
                 return None;
             }
-            fs::remove_file(&self.path).ok()?;
         }
         let mut opts = File::options();
         #[cfg(unix)]
@@ -126,9 +133,18 @@ impl Block {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut file = opts.write(true).create_new(true).open(&self.path).ok()?;
-        file.write_all(&self.id).ok()?;
-        file.write_all(&sealed).ok()
+        let tmp = self.path.with_extension("pending");
+        let mut file = opts.write(true).create_new(true).open(&tmp).ok()?;
+        let record = [&self.id[..], &sealed].concat();
+        let written = acquire(&file, record.len() as u64)
+            .ok()
+            .and_then(|_permit| file.write_all(&record).ok());
+        drop(file);
+        if written.is_some() && fs::rename(&tmp, &self.path).is_ok() {
+            return Some(());
+        }
+        let _ = fs::remove_file(tmp);
+        None
     }
 
     fn read(&self) -> Option<Vec<u8>> {
@@ -264,6 +280,23 @@ mod tests {
         );
         let file = media.block(&dir, PART).unwrap().path;
         let mut bytes = fs::read(&file).unwrap();
+        for reason in ["disk_space_low", "disk_space_unknown"] {
+            let block = media.block(&dir, PART).unwrap();
+            let mut checked = false;
+            assert!(
+                block
+                    .write_with(&[4, 5, 6], |_, size| {
+                        checked = true;
+                        assert_eq!(size, bytes.len() as u64);
+                        Err::<(), _>(reason)
+                    })
+                    .is_none()
+            );
+            assert!(checked);
+            assert_eq!(fs::read(&file).unwrap(), bytes);
+            assert_eq!(block.read().unwrap(), [1, 2, 3]);
+            assert!(!file.with_extension("pending").exists());
+        }
         *bytes.last_mut().unwrap() ^= 1;
         fs::write(&file, bytes).unwrap();
         let hits = media.lookup(&dir, PART, 3).await;

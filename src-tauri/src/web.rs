@@ -205,6 +205,7 @@ impl Server {
                 incoming=listener.accept(),if connections.len()<32=>{
                 let Ok((socket,peer))=incoming else{break};
                 if tls.is_some() && !matches!(peer.ip(),std::net::IpAddr::V4(v) if v.is_private() || v.is_loopback()){continue}
+                let socket=crate::network::Lan(socket,!peer.ip().is_loopback());
                 let router=router.clone();let tls=tls.clone();
                 connections.spawn(async move{
                     if let Some(tls)=tls {

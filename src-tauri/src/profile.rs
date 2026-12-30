@@ -122,6 +122,7 @@ fn is_cache(name: &str) -> bool {
 pub struct Profile {
     home: PathBuf,
     tuning: Tuning,
+    reserve: Option<std::sync::Arc<crate::storage::volume::live::Policy>>,
     _lease: File,
 }
 
@@ -184,6 +185,7 @@ impl Profile {
         let profile = Self {
             home,
             tuning: Tuning::default(),
+            reserve: None,
             _lease: lease,
         };
         profile.validate()?;
@@ -256,6 +258,7 @@ impl Profile {
         let stage = Self {
             home,
             tuning: self.tuning,
+            reserve: None,
             _lease: self._lease.try_clone()?,
         };
         stage.validate()?;
@@ -489,28 +492,42 @@ impl Profile {
                 .env("TMD_PROFILE_DIR", &account)
                 .env("TMD_KEY_FILE", account.join(KEY));
         }
+        command.env_remove("TGD_RESERVE_FILE");
+        if let Some(policy) = &self.reserve {
+            command.env("TGD_RESERVE_FILE", &policy.path);
+        }
         command
             .current_dir(&self.home)
             .env("USERPROFILE", &self.home)
             .env("HOME", &self.home)
+            .env(
+                "TGD_RESERVE_GIB",
+                self.reserve.as_ref().map_or(5, |p| p.initial).to_string(),
+            )
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .env("TGD_NET_PIPE", "1")
+            .stderr(Stdio::piped());
         #[cfg(windows)]
-        {
-            command.spawn()
-        }
+        let mut child = command.spawn()?;
         #[cfg(unix)]
-        {
-            crate::ipc::spawn_guarded(command)
-        }
+        let mut child = crate::ipc::spawn_guarded(command)?;
+        crate::network::attach(&mut child);
+        Ok(child)
     }
 
     pub fn login(&self, exe: &Path) -> io::Result<Child> {
         self.spawn(exe, &["--login"])
     }
 
+    pub(crate) fn with_reserve(mut self, db: &crate::storage::Store) -> Result<Self, &'static str> {
+        self.reserve = Some(crate::storage::volume::live::register(
+            db,
+            self.home.clone(),
+        )?);
+        Ok(self)
+    }
     pub(crate) fn tuned(mut self, tuning: Tuning) -> Self {
         self.tuning = tuning;
         self
@@ -582,4 +599,42 @@ fn tuning_bounds_and_defaults() {
     ] {
         assert!(Tuning::new(n, b).is_err())
     }
+}
+
+#[test]
+#[ignore = "requires a pinned engine main test binary and 5–8192 GiB free in test temp"]
+fn live_profile_engine() {
+    use std::io::{BufRead, BufReader, Write};
+    let exe = PathBuf::from(std::env::var_os("TGD_TEST_ENGINE_MAIN").unwrap());
+    let tmp = tempfile::tempdir().unwrap();
+    let db = crate::storage::Store::open(&tmp.path().join("tasks.db")).unwrap();
+    let profile = Profile::acquire(tmp.path(), NonZeroU64::MIN)
+        .unwrap()
+        .with_reserve(&db)
+        .unwrap();
+    let mut child = profile
+        .spawn(
+            &exe,
+            &[
+                "--exact",
+                "queue::reserve_process::live_reserve_across_blocks",
+                "--nocapture",
+                "live-profile-driver",
+            ],
+        )
+        .unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
+    for n in [5, 8192, 5] {
+        db.volume_reserve(Some(n)).unwrap();
+        writeln!(child.stdin.as_mut().unwrap(), "block").unwrap();
+        assert!(
+            out.by_ref()
+                .any(|line| line.unwrap().ends_with("live-block-ok"))
+        );
+    }
+    assert!(child.wait().unwrap().success());
+    assert_eq!(
+        fs::read(profile.home.join("live-test-output")).unwrap(),
+        b"xx"
+    );
 }

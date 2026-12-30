@@ -2,6 +2,8 @@
 use super::{Error, Result, Store, queue::Job};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
+mod ledger;
+pub(super) use ledger::LEDGER;
 pub(super) const SCHEMA:&str="CREATE TABLE quotas(account INTEGER PRIMARY KEY REFERENCES accounts(id),daily INTEGER NOT NULL,monthly INTEGER NOT NULL,start INTEGER NOT NULL,end INTEGER NOT NULL) STRICT;
 CREATE TABLE traffic(id INTEGER PRIMARY KEY AUTOINCREMENT,account INTEGER NOT NULL REFERENCES accounts(id),day TEXT NOT NULL,reserved INTEGER NOT NULL CHECK(reserved>0),effective INTEGER CHECK(effective BETWEEN 0 AND reserved)) STRICT;
 CREATE INDEX traffic_period ON traffic(account,day);";
@@ -95,7 +97,9 @@ impl Store {
  if size>s.policy.daily-s.today{return Ok(Err("日额度不足以预留下一文件"))}
  if size>s.policy.monthly-s.month{return Ok(Err("月额度不足以预留下一文件"))}
  tx.execute("INSERT INTO traffic(account,day,reserved) VALUES(?,?,?)",params![a,s.day,size])?;
- let key=tx.last_insert_rowid();tx.commit()?;Ok(Ok(key))
+ let key=tx.last_insert_rowid();
+ ledger::bind(&tx,a,id,attempt,key)?;
+ tx.commit()?;Ok(Ok(key))
  })
     }
     pub fn settle(&self, account: i64, key: i64, reused: i64) -> Result<()> {

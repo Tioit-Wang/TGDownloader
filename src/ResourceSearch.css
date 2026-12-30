@@ -1,0 +1,19 @@
+.resource-search { min-width: 0; padding: 12px 0; }
+.resource-search .rs-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; margin: 0 0 10px; font-size: 13px; }
+.resource-search .rs-tools label { display: inline-flex; gap: 6px; align-items: center; }
+.resource-search .rs-tools select, .resource-search .rs-tools input:not([type=checkbox]) { color: inherit; background: transparent; font: inherit; border: 1px solid #8886; border-radius: 9px; padding: 6px 8px; }
+.resource-search .rs-tools input[type=number] { width: 110px; }
+.resource-search .rs-tools input[type=checkbox] { width: 15px; height: 15px; accent-color: #de3657; }
+.resource-search details[open] { flex-basis: 100%; }
+.resource-search summary { cursor: pointer; font-weight: 600; padding: 6px 0; }
+.resource-search p[role=status] { font-size: 13px; opacity: .8; }
+.resource-search [role=alert] { color: #bd2549; }
+.feed-time { position: sticky; top: 8px; z-index: 7; height: 0; display: flex; justify-content: center; align-items: flex-start; pointer-events: none; }
+.feed-time button, .feed-date-panel { pointer-events: auto; border-radius: 14px; box-shadow: 0 3px 14px #16233b21; }
+.feed-time .feed-latest { background: #ab2349; color: white; padding: 8px 15px; font-size: 13px; }
+.feed-calendar { position: absolute; right: 6px; top: 42px; display: grid; justify-items: end; gap: 8px; font-size: 13px; }
+.feed-calendar > button.soft, .feed-date-panel { background: Canvas; color: CanvasText; border: 1px solid #8885; }
+.feed-date-panel { display: grid; padding: 14px; gap: 12px; }
+.feed-date-panel input { display: block; margin-top: 6px; padding: 6px; width: 100%; border: 1px solid #8885; border-radius: 8px; }
+.feed-date-panel div { display: flex; gap: 6px; }
+.feed-date-panel small { opacity: .75; }

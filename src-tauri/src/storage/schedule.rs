@@ -54,8 +54,7 @@ impl Store {
             tx.execute("DELETE FROM schedules WHERE subscription=?",[id])?;
             if let Some(plan)=plan {
                 let due=next(&plan.mode,plan.value,now)?;
-                let addr=plan.proxy.parse::<std::net::SocketAddr>().map_err(|_|Error::StalePage)?;
-                if addr.ip()!=std::net::Ipv4Addr::LOCALHOST || addr.port()==0{return Err(Error::StalePage)}
+                let addr=crate::proxy::endpoint(&plan.proxy).map_err(|_|Error::StalePage)?;
                 tx.execute("INSERT INTO schedules(subscription,mode,value,due,launch,proxy) VALUES(?,?,?,?,?,?)",params![id,plan.mode,plan.value,due,launch,addr.to_string()])?;
             }
             tx.commit()?;
@@ -76,6 +75,7 @@ impl Store {
                 AND NOT EXISTS(SELECT 1 FROM sync_runs WHERE subscription=s.id AND finished IS NULL)
                 ORDER BY p.due,s.id LIMIT 1",params![account,now,launch],|r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?,r.get::<_,i64>(7)?))).optional()?;
             let Some((id,peer,root,revision,raw,proxy,mode,value))=row else{return Ok(None)};
+            let proxy=crate::proxy::effective(&proxy).to_owned();
             let options=serde_json::from_str(&raw).map_err(|_|Error::StalePage)?;
             let due=next(&mode,value,now)?;
             tx.execute("INSERT INTO sync_runs(subscription,revision,started,result) VALUES(?,?,?,?)",params![id,revision,now,SCHEDULED_RUN])?;
@@ -113,10 +113,13 @@ mod tests {
         let (_dir, db, id) = setup();
         let claim = |boot: &str| db.claim_due(1, 100, boot.into()).unwrap();
         assert!(claim("a").is_none());
-        db.set_schedule(1, id, 1, plan("startup", 0), 100, "a".into())
+        let mut startup = plan("startup", 0).unwrap();
+        startup.proxy = " \t".into();
+        db.set_schedule(1, id, 1, Some(startup), 100, "a".into())
             .unwrap();
         assert!(claim("a").is_none());
         let job = claim("b").unwrap();
+        assert_eq!(job.proxy, "127.0.0.1:7890");
         assert_eq!(
             (job.id, job.peer.as_str(), job.root.as_str()),
             (id, "-12", "root")

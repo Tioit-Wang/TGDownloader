@@ -29,6 +29,7 @@ export default function QualitySettings({onDownloadChange}:{onDownloadChange?:()
    {qualityCaps.map(n=><option key={n} value={n}>{n}P</option>)}
    <option value="smallest">最小文件</option>
   </select></label>)}</div>
+ <p>自动播放优先使用本地版本；在线播放参考最近一分钟的传输速度和视频大小，在打开时选择画质。网络较慢时可手选更低画质。</p>
  <p>没有目标画质时逐级降低，只有更高版本时选择最低可用档。同档优先较大文件；最小文件同大小时优先较高画质。Bot 链接和 /range 跟随下载设置，订阅沿用各自规则。播放器手选只影响本次运行中的播放与播放器内下载。</p>
  {syncError&&<p role="alert">偏好已保存，Bot 同步失败，请重启 Bot 以应用新画质。</p>}
  <div className="preview-tools"><label><input type="checkbox" checked={p.enabled} onChange={e=>update({enabled:e.target.checked})}/>悬停静音预览</label>

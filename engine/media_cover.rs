@@ -5,10 +5,13 @@ use super::Service;
 use crate::Result;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
-use tdl_rust::{telegram::cover, user::canonical};
+use tdl_rust::{
+    telegram::{cover, photo},
+    user::canonical,
+};
 
 const MAX_SIZE: u64 = 8u64 << 30;
-const PART: usize = 128 * 1024;
+use desktop_download::PART;
 
 fn geometry(peer: &str, message_id: i32, media_id: &str, size: u64) -> Result<()> {
     if canonical(peer).is_err() {
@@ -34,8 +37,11 @@ pub(super) async fn read(
     message_id: i32,
     media_id: &str,
     size: u64,
+    request: Option<photo::Request>,
 ) -> Result<Value> {
     geometry(peer, message_id, media_id, size)?;
+    let request = request.unwrap_or_default();
+    request.validate()?;
     let peer_id = canonical(peer)?;
     let d = service.user.resolve(peer).await?;
     if d.chat.id != peer {
@@ -44,47 +50,93 @@ pub(super) async fn read(
     if d.chat.protected {
         return Err("content_protected");
     }
-    let source = tdl_rust::telegram::cover::source(
+    let (source, plan) = tdl_rust::telegram::cover::source(
         service.user.client,
         service.user.pool,
         d.reference,
         message_id,
         media_id,
         size,
+        request,
     )
     .await?;
     if source.dialog_id() != Some(peer_id)
         || source.identity != format!("{media_id}#cover")
         || source.size == 0
-        || source.size > cover::LIMIT as u64
+        || plan
+            .as_ref()
+            .map_or(source.size > cover::LIMIT as u64, |p| {
+                p.declared as u64 != source.size || p.target > cover::LIMIT
+            })
     {
         return Err("media_changed");
     }
     let total = source.size as usize;
+    if let Some(p) = &plan
+        && p.cached()
+    {
+        return plan.unwrap().finish();
+    }
     let input = service.backend.open(id, &source).await?;
-    let mut data = Vec::with_capacity(total);
-    let mut offset = 0usize;
-    while offset < total {
-        // desktop-download reads require 128 KiB aligned offsets and a final
-        // chunk ending exactly at the declared total.
-        let len = (total - offset).min(PART);
+    let fetch = async |offset: usize, len: usize| {
         service.backend.admit(len).await;
-        let chunk = input.read(offset as u64, len).await?;
+        input.read(offset as u64, len).await
+    };
+    if let Some(p) = plan {
+        return p.transfer(fetch).await;
+    }
+    thumbnail(total, fetch).await
+}
+
+// Count verified file payloads returned to this operation, not RPC framing or retries.
+async fn thumbnail(
+    total: usize,
+    mut fetch: impl AsyncFnMut(usize, usize) -> Result<Vec<u8>>,
+) -> Result<Value> {
+    let mut data = Vec::with_capacity(total);
+    while data.len() < total {
+        let len = (total - data.len()).min(PART);
+        let chunk = fetch(data.len(), len).await?;
         if chunk.len() != len {
             return Err("cover_incomplete");
         }
-        data.extend_from_slice(&chunk);
-        offset += len;
+        data.extend(chunk);
     }
     if data.len() != total || !cover::valid(&data) {
         return Err("invalid_cover");
     }
-    Ok(json!({"data": STANDARD.encode(&data)}))
+    Ok(json!({"data": STANDARD.encode(&data), "fetchedBytes": data.len() as u64}))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn thumbnail_counts_returned_chunks_and_rejects_short_reads() {
+        // Transport fixture only: this path validates JPEG markers, not pixels.
+        let mut data = vec![0; PART + 19];
+        data[..2].copy_from_slice(&[255, 216]);
+        data[PART + 17..].copy_from_slice(&[255, 217]);
+        let mut reads = vec![];
+        let reply = thumbnail(data.len(), async |offset, len| {
+            reads.push((offset, len));
+            Ok(data[offset..offset + len].to_vec())
+        })
+        .await
+        .unwrap();
+        assert_eq!(reads, [(0, PART), (PART, 19)]);
+        assert_eq!(reply["data"], STANDARD.encode(&data));
+        assert_eq!(reply["fetchedBytes"].as_u64(), Some(data.len() as u64));
+        println!(
+            "FIXTURE A3 thumbnail offsets+lengths={reads:?} fetched={}",
+            reply["fetchedBytes"]
+        );
+        assert_eq!(
+            thumbnail(4, async |_, _| Ok(vec![0; 3])).await,
+            Err("cover_incomplete")
+        );
+    }
 
     #[test]
     fn requests_are_bounded_and_canonical() {

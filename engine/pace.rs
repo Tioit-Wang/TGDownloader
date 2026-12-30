@@ -1,7 +1,7 @@
 //! Separate FIFO byte budgets for file downloads and interactive previews.
 use std::time::Duration;
 use tokio::{
-    sync::Mutex,
+    sync::{Mutex, watch},
     time::{Instant, sleep_until},
 };
 
@@ -9,6 +9,7 @@ pub(super) struct Pace {
     pub(super) bytes_per_second: usize,
     finish: Mutex<Instant>,
     preview_finish: Mutex<Instant>,
+    playback: watch::Sender<usize>,
 }
 
 impl Pace {
@@ -17,14 +18,42 @@ impl Pace {
             bytes_per_second,
             finish: Mutex::new(Instant::now()),
             preview_finish: Mutex::new(Instant::now()),
+            playback: watch::channel(0).0,
         }
     }
 
+    pub(super) fn set_playback_cap(&self, cap: usize) {
+        self.playback.send_if_modified(|current| {
+            let changed = *current != cap;
+            *current = cap;
+            changed
+        });
+    }
+
     pub(super) async fn admit(&self, len: usize) {
-        if self.bytes_per_second == 0 {
+        if self.bytes_per_second == 0 && *self.playback.borrow() == 0 {
             return;
         }
-        Self::wait(&self.finish, len, self.bytes_per_second).await;
+        // Keep the FIFO position while recomputing only the unserved part
+        // of this block. No task cancellation, socket changes or lost credits.
+        let _slot = self.finish.lock().await;
+        let mut cap = self.playback.subscribe();
+        let mut remaining = len as u128 * 1_000_000_000;
+        while remaining > 0 {
+            let rate = match (self.bytes_per_second, *cap.borrow_and_update()) {
+                (0, 0) => break,
+                (0, r) | (r, 0) => r,
+                (a, b) => a.min(b),
+            } as u128;
+            let start = Instant::now();
+            let due = start + Duration::from_nanos(remaining.div_ceil(rate) as u64);
+            tokio::select! {
+                _ = sleep_until(due) => break,
+                _ = cap.changed() => {
+                    remaining = remaining.saturating_sub(start.elapsed().as_nanos() * rate);
+                }
+            }
+        }
     }
 
     // Video and covers share this cap even when downloads are unlimited.
@@ -103,6 +132,31 @@ mod tests {
         let now = Instant::now();
         gate.admit(1000).await;
         assert_eq!(now.elapsed(), Duration::from_millis(10));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pace_playback_reprices_inflight_without_restarting() {
+        let gate = Pace::new(1_048_576);
+        let now = Instant::now();
+        let change = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            gate.set_playback_cap(131_072);
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            gate.set_playback_cap(0);
+        };
+        tokio::join!(gate.admit(1_048_576), change);
+        assert_eq!(now.elapsed(), Duration::from_millis(2750));
+        let gate = Pace::new(0);
+        gate.set_playback_cap(131_072);
+        let now = Instant::now();
+        tokio::join!(gate.admit(65_536), gate.admit(65_536));
+        assert_eq!(now.elapsed(), Duration::from_secs(1));
+        gate.set_playback_cap(0);
+        gate.admit(1_048_576).await;
+        assert_eq!(now.elapsed(), Duration::from_secs(1));
+        println!(
+            "FIXTURE T3c A1 one admission 1MiB 0/500/2500ms normal/protect/normal elapsed=2750ms; unlimited two workers protected aggregate=131072B/s"
+        );
     }
 
     #[test]

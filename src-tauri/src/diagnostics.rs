@@ -1,0 +1,30 @@
+//! Opt-in, bounded, process-local diagnostics. Never log requests, errors, paths or identifiers.
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicU32, Ordering},
+};
+use std::time::Instant;
+
+pub(crate) fn mark(stage: &'static str, value: u64, count: u64) {
+    match stage {
+        "opened" => crate::journal::Event::PreviewOpen.status(true),
+        "released" => crate::journal::Event::PreviewClose.status(true),
+        _ => (),
+    }
+    static START: OnceLock<Option<Instant>> = OnceLock::new();
+    static SENT: AtomicU32 = AtomicU32::new(0);
+    let Some(start) = START.get_or_init(|| {
+        (std::env::var_os("TGD_MEDIA_TRACE").as_deref() == Some(std::ffi::OsStr::new("1")))
+            .then(Instant::now)
+    }) else {
+        return;
+    };
+    if SENT.fetch_add(1, Ordering::Relaxed) < 4096 {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "media {} {stage} {value} {count}",
+            start.elapsed().as_millis()
+        );
+    }
+}

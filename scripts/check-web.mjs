@@ -32,7 +32,7 @@ try {
  const scrollEnd=()=>evaluate(`document.querySelector('tbody tr:last-child').scrollIntoView({block:'end'})`);
  await scrollEnd();
  await wait(`document.querySelectorAll('tbody tr').length===62`);
- assert(await evaluate(`document.documentElement.scrollWidth<=360 && !document.body.innerText.includes('other.png') && !window.__TAURI_INTERNALS__ && !localStorage.length && !sessionStorage.length`));
+ assert(await evaluate(`document.documentElement.scrollWidth<=360 && !document.body.innerText.includes('other.png') && !document.body.innerText.includes('other-') && !window.__TAURI_INTERNALS__ && !localStorage.length && !sessionStorage.length`));
  const click=label=>evaluate(`[...document.querySelectorAll('button')].find(b=>b.textContent.includes('${label}')).click()`);
  await click('分群组');
  await wait(`document.querySelectorAll('tbody tr').length===31`);

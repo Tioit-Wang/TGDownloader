@@ -5,8 +5,17 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, &'static str>;
+pub(crate) const DEFAULT_PROXY: &str = "127.0.0.1:7890";
+
+pub(crate) fn effective(value: &str) -> &str {
+    match value.trim() {
+        "" => DEFAULT_PROXY,
+        address => address,
+    }
+}
+
 pub(crate) fn endpoint(value: &str) -> Result<SocketAddr> {
-    value
+    effective(value)
         .parse::<SocketAddr>()
         .ok()
         .filter(|a| a.ip() == Ipv4Addr::LOCALHOST && a.port() != 0)
@@ -78,6 +87,8 @@ pub async fn test_proxy(proxy: String) -> Result<u64> {
     tauri::async_runtime::spawn_blocking(move || probe(&proxy))
         .await
         .map_err(|_| "连接测试线程异常")?
+        .inspect(|_| crate::journal::Event::ProxyTest.status(true))
+        .inspect_err(|_| crate::journal::Event::ProxyTest.status(false))
 }
 
 #[cfg(test)]
@@ -108,8 +119,18 @@ mod tests {
         })
     }
     #[test]
+    fn defaults_only_blank_addresses() {
+        for value in ["", " \t\n"] {
+            assert_eq!(endpoint(value).unwrap().to_string(), "127.0.0.1:7890");
+        }
+        assert_eq!(endpoint(" 127.0.0.1:1080 ").unwrap().port(), 1080);
+    }
+    #[test]
     fn only_local_nonzero() {
         for value in [
+            "direct",
+            "user:pass@127.0.0.1:7890",
+            "socks5://127.0.0.1:7890",
             "localhost:123",
             "127.0.0.2:1",
             "127.0.0.1:0",

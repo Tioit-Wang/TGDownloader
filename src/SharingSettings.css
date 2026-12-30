@@ -1,0 +1,7 @@
+.sharing-settings{min-width:0;overflow-wrap:anywhere}
+.sharing-settings label{display:grid;gap:4px;min-width:0;font-size:13px;font-weight:600}
+.sharing-settings label select{margin:0;width:100%;min-width:0;font-weight:400}
+.sharing-settings :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.sharing-group{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,192px),1fr));gap:12px;margin-top:16px;border-top:1px solid var(--line);padding-top:16px}
+.sharing-effective{grid-column:1/-1;padding:8px 12px;border-radius:12px;color:var(--accent-ink);background:var(--accent-soft);font-size:13px}
+.sharing-settings [role=alert]{color:var(--danger)}

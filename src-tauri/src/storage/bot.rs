@@ -76,13 +76,16 @@ impl Store {
             if bot<=0 || root.is_empty() || !tx.query_row("SELECT count(*)=1 AND min(id)=? FROM active_accounts",[account],|r|r.get::<_,bool>(0))? {return Err(Error::WrongAccount)}
             if tx.execute("INSERT INTO bot_seen SELECT ?1,?2,?3 WHERE NOT EXISTS(SELECT 1 FROM bot_pending WHERE account=?1 AND bot=?2 AND update_id=?3) ON CONFLICT DO NOTHING",params![account,bot,id])?==0 {return Ok(None)}
             let reply=match text.as_str(){
-                "/start"|"/help"=>"/queue 最近 20 项；/status 状态汇总；/stats 文件统计；/disk 磁盘空间；/pause /resume /cancel /retry 后跟任务编号，多个编号用空格分隔。继续和重试只改变队列状态。直接发送消息链接或 /add 后跟链接（空格或换行分隔，最多 100 条）；/range 群号 起始消息编号 结束消息编号（最多 1000 条）；/sync 订阅编号（不支持全量历史）。提交只入队，下载在桌面启动。".into(),
+                "/start"|"/help"=>"/queue 最近 20 项；/status 状态汇总；/stats 文件统计；/disk 磁盘空间；/pause /resume /cancel /retry 后跟任务编号，多个编号用空格分隔。继续和重试只改变队列状态。直接发送消息链接或 /add 后跟链接（空格或换行分隔，最多 100 条）。提交只入队，下载在桌面启动；历史资源请在桌面资源页勾选。".into(),
                 "/stats"=>tx.query_row("SELECT count(*),count(*) FILTER(WHERE state='completed'),coalesce(sum(bytes) FILTER(WHERE state='completed'),0) FROM tasks WHERE account=? AND root=? AND state NOT IN ('cancelled','removed')",params![account,root],|r|{
                     let (total,done,bytes)=(r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?);
                     Ok(format!("当前目录：共 {total} 项，完成 {done} 项，完成文件 {bytes} 字节（含复用，非代理计费量）"))
                 })?,
                 "/disk"=>match free{
-                    Some(free)=>format!("媒体盘可用 {:.2} GB，下载需额外保留 50 GB",free as f64/1e9),
+                    Some(free)=>{
+                        let reserve:i64=tx.query_row("SELECT reserve_gib FROM volume_policy WHERE id=1",[],|r|r.get(0))?;
+                        format!("媒体盘可用 {:.2} GiB，安全预留 {reserve} GiB",free as f64 / super::volume::GIB as f64)
+                    },
                     None=>"媒体目录不可用，请在桌面检查".into()
                 },
                 "/queue"|"/status"=>{
@@ -149,7 +152,10 @@ mod tests {
         };
         assert!(ask(1, "/stats").contains("共 1 项，完成 0 项"));
         let disk = ask(2, "/disk");
-        assert!(disk.contains("50 GB") && !disk.contains(&root));
+        assert!(disk.contains("安全预留 5 GiB") && !disk.contains(&root));
+        db.volume_reserve(Some(50)).unwrap();
+        let changed = ask(3, "/disk");
+        assert!(changed.contains("安全预留 50 GiB") && !changed.contains(&root));
     }
     #[test]
     fn bot_atomic_replay_root_and_desktop_controls() {

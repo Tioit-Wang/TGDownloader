@@ -1,0 +1,7 @@
+.volume-settings{margin-top:18px;padding-top:16px;border-top:1px solid var(--line);overflow-wrap:anywhere}
+.volume-settings form,.volume-settings label{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.volume-settings form input{width:7em;font-variant-numeric:tabular-nums}
+.volume-settings [role=status]{margin-top:10px;padding:10px 12px;background:var(--accent-soft);color:var(--accent-ink);border-radius:10px;font-variant-numeric:tabular-nums}
+.volume-settings [role=status] p{margin:5px 0 0}
+.volume-settings [data-state=warning],.volume-settings [data-state=blocked]{background:var(--danger-soft);color:var(--danger)}
+.volume-settings [role=alert]{color:var(--danger)}

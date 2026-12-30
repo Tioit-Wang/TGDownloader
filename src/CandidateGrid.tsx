@@ -3,6 +3,8 @@ import {type Preview, type Row, type Variant} from './desktop';
 import {formatBytes} from './queue';
 import {useMedia} from './mediaContext';
 import Cover from './Cover';
+import {CatalogStatus} from './CatalogStatus';
+import {VersionPanel} from './VersionPanel';
 import {Icon, kindIcon} from './CandidateIcons';
 import {ContextMenu, MoreFilters, type MenuEntry} from './CandidateMenu';
 import {
@@ -13,6 +15,9 @@ import {
 } from './candidateModel';
 import {forDownloadSize} from './quality';
 import './Candidate.css';
+import {useFeedWater,type Water} from './feedWater';
+import {useReadingPosition} from './useReadingPosition';
+import type {GridReading} from './readingBridge';
 
 const MIN_CARD = 96;
 const GRID_GAP = 12;
@@ -73,9 +78,9 @@ function downloadSizeOf(item: CandidateItem): number {
   }
 }
 
-type Props = {result: Preview; busy: boolean; enqueue: (indices: number[]) => Promise<void|import('./desktop').EnqueueResult>; proxy: string; group?: boolean; scope?: string; onQuery?: (query:string)=>void};
+type Props = {reading?:GridReading;onWater?:(value:Water)=>void; category?:string; result: Preview; busy: boolean; enqueue: (indices: number[]) => Promise<void|import('./desktop').EnqueueResult>; proxy: string; group?: boolean; scope?: string; onQuery?: (query:string,sorted:boolean)=>void; localOnly?:boolean; onLocate?:(row:Row)=>void; cacheOnly?:boolean};
 
-export default function CandidateGrid({result, busy, enqueue, group, scope: feedScope, onQuery}: Props) {
+export default function CandidateGrid({reading,onWater, category, result, busy, enqueue, group, scope: feedScope, onQuery, localOnly=false, onLocate, cacheOnly}: Props) {
   const media = useMedia();
   const scope = feedScope ?? JSON.stringify(['links', media.scope, result.rows.map(r=>[r.peer,r.message_id])]);
   const [view, setView] = useState<ViewState>(() => loadView(scope));
@@ -101,10 +106,14 @@ export default function CandidateGrid({result, busy, enqueue, group, scope: feed
   const anchorIndexRef = useRef<{key: string; index: number} | null>(null);
   const hoverRef = useRef<string | null>(null);
 
-  const filter = view.filter;
+  const filter = localOnly ? defaultFilter : reading && ['local','remote'].includes(view.filter.status)
+    ? {...view.filter,status:'any' as const} : view.filter;
+  useLayoutEffect(()=>{
+    if(reading?.jump.top)setView(v=>v.sort==='default'?v:{...v,sort:'default'});
+  },[reading?.jump]);
   const searching = view.sort !== 'default' || (Object.keys(defaultFilter) as (keyof CandidateFilter)[]).some(k => filter[k] !== defaultFilter[k]);
   const query = searching ? JSON.stringify([view.sort, filter]) : '';
-  useEffect(() => { onQuery?.(query); }, [onQuery, query]);
+  useEffect(() => { onQuery?.(query,view.sort!=='default'); }, [onQuery, query,view.sort]);
 
   /* Persist per-scope view state. This effect runs before the scope reset effect below. */
   useEffect(() => {
@@ -115,6 +124,10 @@ export default function CandidateGrid({result, busy, enqueue, group, scope: feed
   useEffect(() => {
     if (scopeRef.current === scope) return;
     scopeRef.current = scope;
+    if (hoverRef.current !== null) {
+      hoverRef.current = null;
+      try { mediaRef.current.hover(); } catch { /* ignore */ }
+    }
     const next = loadView(scope);
     setView(next);
     setFitCols(next.cols);
@@ -159,8 +172,13 @@ export default function CandidateGrid({result, busy, enqueue, group, scope: feed
   const counts: Record<'all' | CandidateItem['kind'], number> = {all: items.length, video: 0, image: 0, gif: 0, audio: 0, file: 0};
   for (const item of items) counts[item.kind] += 1;
 
-  const visible = sortItems(items.filter(item => matchesFilter(item, filter, now)), view.sort);
+  const visible = localOnly ? items : sortItems(items.filter(item => matchesFilter(item, filter, now)), view.sort);
   const sig = visible.map(item => item.key).join('\u0001');
+  useEffect(() => {
+    const key = hoverRef.current;
+    if (key === null || visible.some(item => item.key === key)) return;
+    stopHover();
+  }, [sig]); // eslint-disable-line react-hooks/exhaustive-deps
   const downloadSizes = new Map<string, number>();
   const downloadBytes = (item: CandidateItem): number => {
     let size = downloadSizes.get(item.key);
@@ -178,7 +196,7 @@ export default function CandidateGrid({result, busy, enqueue, group, scope: feed
   const allVisibleSelected = selectable.length > 0 && selectable.every(item => selected.has(item.key));
   const selectionFull = selected.size >= MAX_SELECTION;
   const allChosenFavorite = chosen.length > 0 && chosen.every(item => item.favorite);
-  const canDownload = group || !!result.ticket;
+  const canDownload = !localOnly && (group || !!result.ticket);
   const chips = [
     ...(filter.kind !== 'all' ? [{id: 'kind', label: `分类 ${kindLabels[filter.kind]}`, patch: {kind: 'all' as const}}] : []),
     ...filterChips(filter),
@@ -230,9 +248,11 @@ export default function CandidateGrid({result, busy, enqueue, group, scope: feed
     return () => observer.disconnect();
   }, [view.cols, view.layout]);
 
+  useReadingPosition(rootRef,reading,JSON.stringify([sig,effectiveCols,view.layout,view.pure,query]));
   /* Restore the per-scope anchor once, keep the visible row pinned when new pages/items
      arrive above, and jump back to the top of the grid when filters/sort change. */
   useLayoutEffect(() => {
+    if(reading)return;
     const root = rootRef.current;
     if (!root) return;
     if (!restoredRef.current) {
@@ -276,8 +296,10 @@ export default function CandidateGrid({result, busy, enqueue, group, scope: feed
     anchorRef.current = measureAnchor(root);
   }, [sig, resetTick, scope]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const water=useFeedWater(rootRef,view.layout==='grid'?effectiveCols:1,sig,JSON.stringify([category,query]),onWater);
   /* Track the first visible row and persist it per scope (debounced). */
   useEffect(() => {
+    if(reading)return;
     let raf = 0;
     let timer = 0;
     const onScroll = () => {
@@ -300,7 +322,7 @@ export default function CandidateGrid({result, busy, enqueue, group, scope: feed
       if (raf) cancelAnimationFrame(raf);
       window.clearTimeout(timer);
     };
-  }, [scope]);
+  }, [scope,!!reading]);
 
   function markReset() {
     setResetTick(tick => tick + 1);
@@ -404,9 +426,10 @@ export default function CandidateGrid({result, busy, enqueue, group, scope: feed
     try { media.hover(); } catch { /* a stopped hover never blocks the grid */ }
   }
   function onFaceEnter(el: HTMLElement, item: CandidateItem) {
+    if (localOnly) return;
     if (hoverRef.current === item.key) return;
     hoverRef.current = item.key;
-    try { media.hover(item.row, el); } catch (e) { setFailure(String(e)); }
+    try { media.hover(item.row, el, el.closest<HTMLElement>('.candidate') ?? undefined); } catch (e) { setFailure(String(e)); }
   }
   function onFaceLeave(item: CandidateItem) {
     if (hoverRef.current !== item.key) return;
@@ -414,6 +437,7 @@ export default function CandidateGrid({result, busy, enqueue, group, scope: feed
     try { media.hover(); } catch { /* ignore */ }
   }
   function openItem(item: CandidateItem) {
+    if (localOnly && !item.local) { setFailure('此资源尚未下载，请定位到原群查看'); return; }
     if (!item.previewable) {
       toggleItem(item);
       return;
@@ -501,14 +525,16 @@ export default function CandidateGrid({result, busy, enqueue, group, scope: feed
       kind: 'heading', id: 'head',
       label: single ? `#${item.row.message_id ?? '—'} · ${kindLabels[item.kind]} · ${formatBytes(downloadBytes(item))}` : `已选 ${targets.length} 项 · ${formatBytes(totalBytes)}`,
     });
-    if (single && item.previewable) {
+    if (single && item.previewable && (!localOnly || item.local)) {
       entries.push({kind: 'item', id: 'open', icon: item.kind === 'image' ? 'eye' : 'play', label: '预览', onSelect: () => openItem(item)});
     }
     if (single && item.local) {
       entries.push({kind: 'item', id: 'folder', icon: 'folder', label: '在文件夹中显示', onSelect: () => attempt(() => media.folder(item.row))});
     }
     entries.push({kind: 'sep', id: 's1'});
-    if (group) {
+    if (localOnly) {
+      if (onLocate) entries.push({kind:'item',id:'origin',label:'定位到原群',onSelect:()=>onLocate(item.row)});
+    } else if (group) {
       entries.push({
         kind: 'item', id: 'download', icon: 'download',
         label: single ? '下载此媒体' : `下载所选（${targets.length} 项）`,
@@ -583,9 +609,9 @@ export default function CandidateGrid({result, busy, enqueue, group, scope: feed
   ];
   const menuEntries = menu && menuItem ? buildMenu(menuItem, menu.bulk) : [];
 
-  return <div className="candidate-shell" ref={rootRef} data-pure={view.pure ? 'true' : undefined} onKeyDown={onRootKeyDown}>
+  return <div className="candidate-shell" ref={rootRef} data-screen={onWater?water.screen:undefined} data-first={onWater?water.first:undefined} data-fast={onWater?String(water.fast):undefined} data-pure={view.pure ? 'true' : undefined} onKeyDown={onRootKeyDown}>
     <div className="preview-tools cg-toolbar" role="toolbar" aria-label="媒体视图、排序与批量选择">
-      <div className="cg-kinds" role="group" aria-label="媒体分类">
+      {!localOnly && <div className="cg-kinds" role="group" aria-label="媒体分类">
         {kindTabs.map(tab => <button
           key={tab.value}
           type="button"
@@ -593,7 +619,7 @@ export default function CandidateGrid({result, busy, enqueue, group, scope: feed
           aria-pressed={filter.kind === tab.value}
           onClick={() => { if (filter.kind !== tab.value) patchFilter({kind: tab.value}); }}
         ><span>{tab.label}</span><em>{counts[tab.value]}</em></button>)}
-      </div>
+      </div>}
       <span className="cg-spacer"/>
       <div className="cg-seg" role="group" aria-label="布局">
         <button type="button" className="cg-seg-btn" aria-pressed={view.layout === 'grid'} aria-label="网格视图" title="网格视图（3–8 列）" onClick={() => setView(v => ({...v, layout: 'grid'}))}><Icon name="grid" size={15}/></button>
@@ -607,6 +633,7 @@ export default function CandidateGrid({result, busy, enqueue, group, scope: feed
         }}>{Array.from({length: MAX_COLS - MIN_COLS + 1}, (_, i) => MIN_COLS + i).map(n => <option key={n} value={n}>{n}</option>)}</select>
       </label>}
       <button type="button" className="cg-btn cg-toggle" aria-pressed={view.pure} title="纯净模式：隐藏角标与次要信息" onClick={() => setView(v => ({...v, pure: !v.pure}))}><Icon name="sparkle" size={15}/><span>纯净</span></button>
+      {!localOnly && <>
       <select className="cg-select cg-sort" aria-label="媒体排序" value={view.sort} onChange={e => changeSort(e.target.value as SortKey)}>
         {sortOptions.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
       </select>
@@ -617,8 +644,10 @@ export default function CandidateGrid({result, busy, enqueue, group, scope: feed
         title="选择当前结果中可下载的媒体（Ctrl+A）"
         onClick={selectVisible}
       >{allVisibleSelected ? '取消当前' : visible.length > MAX_SELECTION ? `选择前 ${MAX_SELECTION} 项` : '全选当前'}</button>
+      </>}
     </div>
 
+    {!localOnly && <>
     <div className="cg-filters" role="search" aria-label="筛选已加载媒体">
       <label className="cg-search">
         <Icon name="search" size={14}/>
@@ -644,7 +673,7 @@ export default function CandidateGrid({result, busy, enqueue, group, scope: feed
         {orientationOptions.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
       </select>
       <select className="cg-select" aria-label="下载与观看状态" title="下载与观看状态" value={filter.status} onChange={e => patchFilter({status: e.target.value as CandidateFilter['status']})}>
-        {statusOptions.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+        {statusOptions.filter(o=>!reading||!['local','remote'].includes(o.value)).map(o => <option key={o.value} value={o.value}>{reading&&o.value==='any'?'全部观看进度':o.label}</option>)}
       </select>
       <button
         type="button"
@@ -674,6 +703,7 @@ export default function CandidateGrid({result, busy, enqueue, group, scope: feed
       ><span>{chip.label}</span><Icon name="close" size={11}/></button>)}
       <button type="button" className="cg-chip cg-chip-clear" onClick={resetFilters}>清除全部</button>
     </div>}
+    </>}
 
     {failure && <p className="cg-alert" role="alert"><Icon name="alert" size={15}/><span>{failure}</span><button type="button" className="cg-btn plain" onClick={() => setFailure('')}>关闭</button></p>}
 
@@ -684,7 +714,7 @@ export default function CandidateGrid({result, busy, enqueue, group, scope: feed
     {!!items.length && !visible.length && <div className="cg-empty" role="status">
       <span className="cg-empty-ico" aria-hidden="true"><Icon name="search" size={20}/></span>
       <p className="cg-empty-title">没有符合当前筛选的媒体</p>
-      <p className="cg-empty-hint">{result.next ? '继续向下滚动时，底部加载标记会自动读取更早的媒体并套用当前条件。' : '已加载的全部媒体都不满足当前条件，可以放宽条件或重置筛选。'}</p>
+      <p className="cg-empty-hint">{result.next ? '将按当前条件分批查找更早的媒体。' : '已加载的全部媒体都不满足当前条件，可以放宽条件或重置筛选。'}</p>
       <div className="cg-empty-actions">
         <button type="button" className="cg-btn soft" onClick={resetFilters}>重置筛选</button>
         {filter.kind !== 'all' && <button type="button" className="cg-btn" onClick={() => patchFilter({kind: 'all'})}>查看全部类型</button>}
@@ -712,6 +742,7 @@ export default function CandidateGrid({result, busy, enqueue, group, scope: feed
           className="candidate-slot"
           role="listitem"
           data-key={item.key}
+          data-message={item.row.message_id} data-item={item.row.catalog?.item} data-published={item.row.date}
           data-selected={checked ? 'true' : undefined}
           data-local={item.local ? 'true' : undefined}
           style={{'--cg-i': Math.min(index, 12)} as CSSProperties}
@@ -722,6 +753,7 @@ export default function CandidateGrid({result, busy, enqueue, group, scope: feed
             data-selected={checked}
             onClick={e => { if (e.target === e.currentTarget) onCardClick(e, item); }}
             onContextMenu={e => { e.preventDefault(); e.stopPropagation(); openMenu(e.clientX, e.clientY, item, selected.has(item.key)); }}
+            onMouseLeave={item.hoverable ? () => onFaceLeave(item) : undefined}
           >
             <button
               type="button"
@@ -735,10 +767,10 @@ export default function CandidateGrid({result, busy, enqueue, group, scope: feed
               <span
                 className="cg-face"
                 onMouseEnter={item.hoverable ? e => onFaceEnter(e.currentTarget, item) : undefined}
-                onMouseLeave={item.hoverable ? () => onFaceLeave(item) : undefined}
               >
                 <span className="cg-fallback" aria-hidden="true"><Icon name={kindIcon(item.kind)} size={26}/><em>{item.ext}</em></span>
-                <Cover row={item.row}/>
+                {(!onWater || (water.margin>0 && index>=water.first && index<water.first+water.screen*5)) &&
+                  <Cover row={item.row} localOnly={localOnly || cacheOnly} ahead={onWater?water.margin:undefined}/>}
                 <span className="cg-badge cg-kind">{kindLabels[item.kind]}</span>
                 {duration && <span className="cg-badge cg-duration">{duration}</span>}
                 {item.size > 0 && <span className="cg-badge cg-size">{formatBytes(item.size)}</span>}
@@ -748,10 +780,11 @@ export default function CandidateGrid({result, busy, enqueue, group, scope: feed
                 <span className="cg-title">{item.title}</span>
                 <span className="cg-meta">
                   {item.row.downloadBlocked && <span className="cg-tag" title={item.row.downloadBlocked}>仅浏览</span>}
+                  {item.row.catalog && <CatalogStatus {...item.row.catalog}/>}
                   {item.local && <span className="cg-tag local"><Icon name="check" size={10}/>已下载</span>}
                   {watched && <span className="cg-tag watched"><Icon name="eye" size={10}/>已看完</span>}
                   {wrapped && <span className="cg-tag watching"><Icon name="clock" size={10}/>看到 {Math.round(item.progress * 100)}%</span>}
-                  {item.variants > 1 && <span className="cg-tag source"><Icon name="layers" size={10}/>{item.variants} 版本</span>}
+                  {item.variants > 1 && <span className="cg-tag source"><Icon name="layers" size={10}/>{item.variants} 种画质</span>}
                   <span className="cg-tag kind">{kindLabels[item.kind]}</span>
                   <span className="cg-dim cg-id">#{item.row.message_id ?? '—'}</span>
                   <span className="cg-meta-size cg-dim">{formatBytes(item.size)}</span>
@@ -760,8 +793,10 @@ export default function CandidateGrid({result, busy, enqueue, group, scope: feed
                 </span>
               </span>
             </button>
+            {onLocate && <button type="button" className="plain cg-origin" onClick={()=>onLocate(item.row)}>{(item.row as import('./ResourceSearch').SearchRow).sourceTitle || item.row.peer} · 定位原群</button>}
+            {item.row.catalog?.history?.length ? <VersionPanel row={item.row} onPlay={r=>media.open(r,[r])} onLocate={media.folder}/> : item.row.catalog?.previous?.map((old,i)=><button type="button" className="soft" key={`${old.catalog?.version}:${old.catalog?.sources?.[0]}`} onClick={e=>{e.stopPropagation();media.open(old,[old])}}>播放本地旧版 {i+1}</button>)}
             <span className="candidate-overlay">
-              <label className="candidate-pick" title={item.row.downloadBlocked || '选择（Shift 连选；Ctrl/⌘ 单击卡片切换选择）'}>
+              {!localOnly && <label className="candidate-pick" title={item.row.downloadBlocked || '选择（Shift 连选；Ctrl/⌘ 单击卡片切换选择）'}>
                 <input
                   type="checkbox"
                   className="candidate-check"
@@ -772,7 +807,7 @@ export default function CandidateGrid({result, busy, enqueue, group, scope: feed
                   onClick={e => onCheckClick(e, item)}
                 />
                 <span className="cg-box" aria-hidden="true"><Icon name="check" size={13}/></span>
-              </label>
+              </label>}
               <button
                 type="button"
                 className="candidate-fav"
@@ -781,14 +816,18 @@ export default function CandidateGrid({result, busy, enqueue, group, scope: feed
                 title={item.favorite ? '取消收藏 (F)' : '收藏 (F)'}
                 onClick={e => { e.stopPropagation(); toggleFavorite(item); }}
               ><Icon name="star" size={13} filled={item.favorite}/></button>
-              {item.previewable && <button
+              {item.previewable && (!localOnly || item.local) && <button
                 type="button"
                 className="candidate-play"
                 data-icon={item.kind === 'image' ? 'eye' : 'play'}
                 aria-label={`预览 ${item.title}`}
                 title="预览"
                 onClick={e => { e.stopPropagation(); openItem(item); }}
-              ><Icon name={item.kind === 'image' ? 'eye' : 'play'} size={17} filled={item.kind !== 'image'}/></button>}
+                onMouseEnter={item.hoverable ? e => {
+                  const face = e.currentTarget.closest('.candidate')?.querySelector<HTMLElement>('.cg-face');
+                  if (face) onFaceEnter(face, item);
+                } : undefined}
+              ><Icon name={item.kind === 'image' ? 'eye' : 'play'} size={19} filled={item.kind !== 'image'}/></button>}
             </span>
           </div>
         </div>;
@@ -806,7 +845,7 @@ export default function CandidateGrid({result, busy, enqueue, group, scope: feed
 
     {confirmKeys !== null && <dialog ref={dialogRef} className="desk-dialog cg-dialog" aria-labelledby="cg-confirm-title" onClose={() => setConfirmKeys(null)}>
       <h2 id="cg-confirm-title">{group ? '加入下载队列' : '下载预览'}</h2>
-      <p className="cg-dialog-sum">{confirmItems.length} 个文件 · {formatBytes(confirmBytes)} · {group ? '确认后加入本机队列，不会自动开始下载。' : '下载时预留 50 GB，确认后才会加入队列。'}</p>
+      <p className="cg-dialog-sum">{confirmItems.length} 个文件 · {formatBytes(confirmBytes)} · 确认后加入本机队列，不会自动开始下载。写入时按目标卷检查安全预留。</p>
       {result.root && <p className="cg-dialog-root"><span>保存目录</span><code>{result.root}</code></p>}
       <div className="cg-confirm-list">
         {confirmItems.slice(0, MAX_ROWS_DIALOG).map(item => <p key={item.key} title={item.row.path}><span>{item.title}</span><small>{item.ext} · {formatBytes(downloadBytes(item))}</small></p>)}

@@ -1,6 +1,6 @@
 import {useEffect, useRef, useState, type FormEvent} from 'react';
 import {desktop, type Step} from './desktop';
-import ProxyField from './ProxyField';
+import ProxyField,{DEFAULT_PROXY} from './ProxyField';
 import {QRCodeSVG} from 'qrcode.react';
 import Groups from './Groups';
 import WebApp from './WebApp';
@@ -36,10 +36,9 @@ function DesktopApp(){
  const [message,setMessage]=useState('');
  const [view,setView]=useState<View>('groups');
  useEffect(()=>{live.current=true;return()=>{live.current=false}},[]);
- const [proxy,setProxy]=useState('');
+ const [proxy,setProxy]=useState(DEFAULT_PROXY);
  const [checking,setChecking]=useState(true);
  const [pending,setPending]=useState(false);
- const [needsProxy,setNeedsProxy]=useState(false);
  const checkId=useRef(0);
  async function restore(failure=''){
   const id=++checkId.current;
@@ -47,8 +46,8 @@ function DesktopApp(){
   try{
    const [v,user,endpoint,unfinished]=await desktop.startup();
    if(!live.current||id!==checkId.current)return;
-   setVersion(v);setPending(!!unfinished);setNeedsProxy(!!user&&!endpoint);
-   if(user)setProxy(endpoint??'');
+   setVersion(v);setPending(!!unfinished);
+   if(user)setProxy(endpoint?.trim()||DEFAULT_PROXY);
    setStep(user?{event:'saved',user}:{event:'start'});
    if(!user)setMessage(failure);
   }catch(e){if(live.current&&id===checkId.current){setVersion('');setMessage(String(e))}}
@@ -58,12 +57,6 @@ function DesktopApp(){
  async function discard(){
   setBusy(true);setMessage('');
   try{if(await desktop.discardLogin())await restore()}
-  catch(e){setMessage(String(e))}finally{setBusy(false)}
- }
- async function configure(user:string){
-  if(busy||!ready)return;
-  setBusy(true);setMessage('');
-  try{setProxy(await desktop.saveProxy(user,proxy.trim()));setNeedsProxy(false)}
   catch(e){setMessage(String(e))}finally{setBusy(false)}
  }
  const [tested,setTested]=useState<string>();
@@ -90,7 +83,7 @@ function DesktopApp(){
  const status=savedUser
   ? (version?`本机账号已登记 · ${version}`:'本机账号已登记')
   : (version?`Rust 已连接 · ${version}`:'正在检查本机账号');
- if(savedUser&&!pending&&!needsProxy&&proxy&&version&&!checking) return <div className="desk">
+ if(savedUser&&!pending&&proxy&&version&&!checking) return <div className="desk">
   <Navigation active={view} onChange={navigate}/>
   <Groups key={savedUser} user={savedUser} proxy={proxy} view={view} navigate={navigate} version={version}/>
  </div>;
@@ -101,18 +94,12 @@ function DesktopApp(){
    <section className="login-card">
     <aside><span className="tag">首次设置</span><h1>连接 Telegram</h1>
      <ol><li>测试本机免认证 SOCKS5 代理。</li><li>填写自己的 API ID 和 Hash，扫码或用手机号授权。</li><li>核对账号，选择可写目录并检查可用空间。</li></ol>
-     <p className="note">登录会话在本机加密保存。不会自动扫描或下载。</p></aside>
+     <p className="note">登录会话在本机加密保存。仅自动检查已跟踪群，订阅下载需单独开启。可在「传输与额度」调整托盘行为。</p></aside>
     <article aria-live="polite">{checking?<p>正在检查本机登记和代理设置…</p>:!version?<><h2>无法读取本机状态</h2>{retry}</>:pending?<>
      <h2>上次登录未完成登记</h2>
      <p>未能核实这次授权的账号绑定，已暂停登录。可以保留授权并稍后重试，或确认清理本次未完成的登记后重新登录。</p>
      <p>清理不会撤销 Telegram 服务端会话。需要时请在 Telegram 的「设备」中结束会话。</p>
      <button disabled={busy} onClick={()=>void discard()}>清理本次登记并重新登录</button>{retry}
-    </>:savedUser?<>
-     <h2>为账号 {savedUser} 设置代理</h2>
-     <p>本机未保存此账号的代理，已暂停群组同步。请输入实际端口，测试后确认保存。下次启动会使用此代理。</p>
-     <ProxyField disabled={busy} value={proxy} onChange={setProxy} onTested={setTested}/>
-     <button disabled={busy||!ready} onClick={()=>void configure(savedUser)}>保存并继续</button>
-     <button className="cancel" disabled={busy} onClick={async()=>{setBusy(true);try{if(!await desktop.logout(savedUser))setBusy(false)}catch(e){setMessage(String(e));setBusy(false)}}}>注销本机账号 / 切换账号</button>
     </>:!busy?<form onSubmit={start} autoComplete="off">
      <div className="tabs">{['扫码登录','手机号登录'].map((t,i)=><button type="button" key={t} aria-pressed={phone===!!i} onClick={()=>setPhone(!!i)}>{t}</button>)}</div>
      <ProxyField value={proxy} onChange={setProxy} onTested={setTested}/>

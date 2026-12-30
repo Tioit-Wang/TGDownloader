@@ -1,0 +1,99 @@
+@import './theme.css';
+
+/*
+ * 手动入队「另存一份」单次选项。
+ * 语义色/间距沿用 theme.css：8/12px 间距、10px 容器圆角、6px 行内圆角、pill 徽标。
+ * 勾选态用青绿强调色与左侧 3px 标记，反馈只在 hover/press/focus 与状态切换时出现。
+ */
+
+.save-copy-option{
+  display:flex;
+  align-items:flex-start;
+  justify-content:space-between;
+  flex-wrap:wrap;
+  gap:6px 12px;
+  min-width:0;
+  margin:0 0 12px;
+  padding:8px 10px;
+  border:1px solid var(--line);
+  border-radius:10px;
+  background:var(--surface);
+  color:var(--ink);
+  font:13px/1.5 var(--font-sans);
+  transition:border-color 140ms var(--ease-out),background-color 140ms var(--ease-out),box-shadow 140ms var(--ease-out);
+}
+.save-copy-option *,.save-copy-option *::before,.save-copy-option *::after{box-sizing:border-box}
+.save-copy-option[data-checked="true"]{
+  border-color:var(--accent-line-strong);
+  background:var(--accent-tint);
+  box-shadow:inset 3px 0 0 var(--accent);
+}
+.save-copy-option[data-disabled="true"]{opacity:.66}
+
+.save-copy-label{
+  display:flex;
+  align-items:flex-start;
+  flex:1 1 260px;
+  gap:8px;
+  min-width:0;
+  margin:0;
+  padding:0;
+  color:inherit;
+  font-weight:400;
+  cursor:pointer;
+}
+.save-copy-label:has(.save-copy-check:disabled){cursor:not-allowed}
+.save-copy-option input.save-copy-check[type="checkbox"]{
+  flex:none;
+  width:16px;
+  height:16px;
+  min-width:0;
+  margin:2px 0 0;
+  padding:0;
+  accent-color:var(--accent);
+  cursor:pointer;
+}
+.save-copy-option input.save-copy-check[type="checkbox"]:disabled{cursor:not-allowed}
+.save-copy-option input.save-copy-check[type="checkbox"]:focus-visible{outline:3px solid var(--focus);outline-offset:2px}
+
+.save-copy-text{display:flex;flex-direction:column;gap:2px;min-width:0}
+.save-copy-head{display:flex;align-items:center;flex-wrap:wrap;gap:4px 6px;min-width:0}
+.save-copy-title{color:var(--ink);font-size:13px;font-weight:700;line-height:1.45}
+.save-copy-option[data-checked="true"] .save-copy-title{color:var(--accent-ink-strong)}
+.save-copy-badge{
+  display:inline-flex;
+  align-items:center;
+  padding:1px 7px;
+  border-radius:var(--radius-pill);
+  background:var(--accent-soft);
+  color:var(--accent-ink);
+  font-size:11px;
+  font-weight:700;
+  line-height:1.6;
+  white-space:nowrap;
+}
+.save-copy-option[data-checked="true"] .save-copy-badge{background:var(--surface);border:1px solid var(--accent-line)}
+.save-copy-state{min-width:0;color:var(--ink-muted);font-size:11.5px;font-weight:600;line-height:1.5;overflow-wrap:anywhere}
+.save-copy-option[data-checked="true"] .save-copy-state{color:var(--accent-ink)}
+.save-copy-hint{min-width:0;color:var(--ink-muted);font-size:11.5px;font-weight:400;line-height:1.55;overflow-wrap:anywhere}
+
+.save-copy-option .save-copy-notice{
+  flex:1 1 100%;
+  min-width:0;
+  padding-top:6px;
+  border-top:1px solid var(--accent-line);
+  color:var(--accent-ink);
+  font-size:12px;
+  font-weight:600;
+  line-height:1.5;
+  overflow-wrap:anywhere;
+}
+
+@media (max-width:420px){
+  .save-copy-option{padding:8px}
+  .save-copy-label{flex-basis:100%}
+}
+
+@media (prefers-reduced-motion:reduce){
+  .save-copy-option{transition:none}
+}

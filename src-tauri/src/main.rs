@@ -25,15 +25,19 @@ fn main() {
         instance
     };
     tauri::Builder::default()
+        .manage(tg_downloader::media::video::LocalPlayback::default())
         .setup(move |app| {
             #[cfg(unix)]
             let Some(instance) = shell::claim(app.handle())? else {
                 app.handle().exit(0);
                 return Ok(());
             };
+            tg_downloader::journal::init(app.handle());
             tg_downloader::login::recover_logout(app.handle())?;
             shell::install(app, instance)?;
-            tg_downloader::links::history::start_scheduler(app.handle().clone())?;
+            tg_downloader::links::cadence::start(app.handle().clone())?;
+            tg_downloader::links::download::start_dispatch(app.handle().clone());
+            // Legacy schedules are not an authorization to run v1.1 subscriptions.
             Ok(())
         })
         .register_asynchronous_uri_scheme_protocol("tgdvideo", |ctx, request, responder| {
@@ -52,6 +56,7 @@ fn main() {
         .manage(tg_downloader::login::Login::default())
         .invoke_handler(tauri::generate_handler![
             desktop_version,
+            tg_downloader::network::network_totals,
             tg_downloader::web::web_control,
             tg_downloader::media::duration::index_duration,
             tg_downloader::media::repair::repair_index,
@@ -61,9 +66,6 @@ fn main() {
             tg_downloader::media::media_action,
             tg_downloader::bot::bot_control,
             tg_downloader::proxy::test_proxy,
-            tg_downloader::links::history::scan_history,
-            tg_downloader::links::history::subscriptions::subscription_action,
-            tg_downloader::links::history::cancel_scan,
             tg_downloader::links::download::open_message,
             tg_downloader::links::preview_links,
             tg_downloader::links::browse::enqueue_group,
@@ -72,6 +74,7 @@ fn main() {
             tg_downloader::links::download::download_preview,
             tg_downloader::links::download::queue_action,
             tg_downloader::links::download::download_quota,
+            tg_downloader::links::download::volume_settings,
             tg_downloader::links::download::settings::quota_file,
             tg_downloader::links::download::remove::remove_completed,
             tg_downloader::links::download::run_queue,
@@ -80,6 +83,50 @@ fn main() {
             tg_downloader::login::logout::save_proxy,
             tg_downloader::workspace::pick_root,
             tg_downloader::workspace::list_groups,
+            tg_downloader::storage::tracking::tracking_list,
+            tg_downloader::storage::tracking::tracking_add,
+            tg_downloader::storage::catalog::feed::catalog_feed,
+            tg_downloader::storage::catalog::search::catalog_search,
+            tg_downloader::storage::catalog::search::catalog_preferences,
+            tg_downloader::storage::preview_cache::preview_cache,
+            tg_downloader::storage::preview_cache::preview_usage,
+            tg_downloader::storage::preview_cache::preview_migrate,
+            tg_downloader::storage::preview_cache::preview_cleanup,
+            tg_downloader::storage::dispatch::idle_dispatch,
+            tg_downloader::storage::playback::report_playback,
+            tg_downloader::storage::playback::idle_limit,
+            tg_downloader::storage::playback::set_idle_limit,
+            tg_downloader::media::duplicates::media_duplicates,
+            tg_downloader::media::duplicates::media_copy_folder,
+            tg_downloader::media::save_copy::save_media_copy,
+            tg_downloader::storage::sync_center::sync_center,
+            tg_downloader::storage::sync_center::background_activity,
+            tg_downloader::links::download::automatic::transfer_policy,
+            tg_downloader::links::cadence::cadence_head,
+            tg_downloader::storage::sharing::sharing_policy,
+            tg_downloader::storage::routing::review::subscription_review,
+            tg_downloader::links::access::tracking_check,
+            tg_downloader::links::nearby::catalog_nearby,
+            tg_downloader::storage::catalog::anchor::catalog_anchor,
+            tg_downloader::links::cadence::cadence_focus,
+            tg_downloader::links::cadence::cadence_settings,
+            tg_downloader::storage::discovery::activity::discovery_activity,
+            tg_downloader::media::cleanup::media_duplicate_scan,
+            tg_downloader::media::cleanup::media_cleanup_preview,
+            tg_downloader::media::cleanup::media_cleanup_confirm,
+            tg_downloader::links::discovery::discovery_state,
+            tg_downloader::links::discovery::discovery_control,
+            tg_downloader::links::discovery::discovery_tick,
+            tg_downloader::links::discovery::watch::discovery_hints,
+            tg_downloader::storage::tracking::visit::tracking_visit,
+            tg_downloader::links::sync_all::sync_all,
+            tg_downloader::storage::catalog::feed::catalog_local,
+            tg_downloader::storage::catalog::feed::catalog_folder,
+            tg_downloader::storage::catalog::feed::catalog_latest,
+            tg_downloader::media::video::catalog_release,
+            tg_downloader::storage::tracking::tracking_prepare,
+            tg_downloader::storage::tracking::manage::tracking_manage,
+            tg_downloader::storage::tracking::grant::tracking_grant,
             tg_downloader::storage::favorites::favorite_group,
             tg_downloader::login::logout::logout_local,
             tg_downloader::login::begin_login,

@@ -68,6 +68,13 @@ impl Filter {
     pub(super) fn select(&self, message: &Value) -> Result<Value> {
         if self.browsing {
             let mut row = parse_media(message, true)?;
+            // Keep the searchable caption separate from the link preview's short display text.
+            if let Some(text) = message["text"].as_str() {
+                row["caption"] = json!(text);
+            }
+            if let Some(mime) = message["media"]["mime"].as_str() {
+                row["mime"] = json!(mime);
+            }
             if !row["path"]
                 .as_str()
                 .and_then(|p| p.rsplit_once('.'))

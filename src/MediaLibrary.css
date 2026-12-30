@@ -43,6 +43,7 @@
 
 /* 工具栏：分段按钮 + 已下载群组选择 */
 .media-toolbar{display:flex;align-items:center;flex-wrap:wrap;gap:8px 10px;min-width:0}
+.media-library .media-duplicates{background:var(--accent-soft);color:var(--accent-ink);border:1px solid var(--accent-line);white-space:nowrap}
 .media-seg{display:inline-flex;gap:2px;padding:3px;border:1px solid var(--line-subtle);border-radius:10px;background:var(--surface-muted);min-width:0}
 .media-library .media-seg button{min-height:26px;padding:3px 12px;border:1px solid transparent;border-radius:7px;background:transparent;color:var(--ink-muted);font-size:12px;font-weight:600;line-height:1.4;transition:background-color 140ms var(--ease-out),color 140ms var(--ease-out),box-shadow 140ms var(--ease-out)}
 .media-library .media-seg button:hover:not(:disabled){background:var(--surface-hover);color:var(--ink);border-color:transparent}

@@ -1,0 +1,9 @@
+.photo-settings{margin-top:18px;padding-top:16px;border-top:1px solid var(--line);display:grid;gap:10px}
+.photo-settings div,.photo-settings label{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.photo-settings>div{justify-content:space-between}
+.photo-settings [role=group]{border:1px solid var(--line);border-radius:12px;padding:3px;gap:2px}
+.photo-settings button{font:inherit;font-size:13px;border:none;border-radius:8px;background:transparent;color:inherit;padding:6px 10px;cursor:pointer}
+.photo-settings button[aria-pressed=true]{background:var(--accent-soft);color:var(--accent-ink);font-weight:650}
+.photo-settings input[type=number]{width:82px;text-align:right;font-variant-numeric:tabular-nums}
+.photo-settings p{font-size:13px;line-height:1.6;margin:0}
+.photo-settings [role=alert]{color:var(--danger)}

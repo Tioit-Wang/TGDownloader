@@ -12,6 +12,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
  if(f.epoch!==epoch||f.id<=last)process.exit(11);
  last=f.id;
  const {op,args}=f.request;
+ if(op==='playback_cap')return emit(f.id,'result',args.bytes_per_second);
  if(op==='status')return emit(f.id,'result',{pid:process.pid});
  if(op==='cancel'&&finished&&args.target===jobs[1]){
   emit(jobs[1],'error','cancelled');

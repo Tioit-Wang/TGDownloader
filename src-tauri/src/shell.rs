@@ -12,6 +12,7 @@ use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
+use tg_downloader::links::cadence;
 #[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::{ERROR_ALREADY_EXISTS, GetLastError, WAIT_OBJECT_0},
@@ -93,6 +94,10 @@ fn reveal(w: &WebviewWindow) {
     let _ = w.show();
     let _ = w.unminimize();
     let _ = w.set_focus();
+    sync_visibility(w);
+}
+fn sync_visibility(w: &WebviewWindow) {
+    cadence::set_background(!w.is_visible().unwrap_or(false) || w.is_minimized().unwrap_or(true));
 }
 fn restore(path: &Path, max: [u32; 2]) -> LogicalSize<u32> {
     let [width, height] = fs::read_to_string(path)
@@ -327,6 +332,7 @@ fn destroy_players(main: &WebviewWindow) {
 }
 
 pub fn quit(w: &WebviewWindow) {
+    cadence::shutdown();
     remember(w);
     let _ = w.eval("window.dispatchEvent(new Event('player-exit'))");
     destroy_players(w);
@@ -358,13 +364,27 @@ pub fn install(app: &tauri::App, instance: Instance) -> Result<(), Box<dyn std::
     let w = window.clone();
     window.on_window_event(move |ev| {
         if matches!(ev, tauri::WindowEvent::Destroyed) {
+            cadence::shutdown();
             destroy_players(&w);
+        } else if matches!(
+            ev,
+            tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Focused(_)
+        ) {
+            sync_visibility(&w);
         }
         if let tauri::WindowEvent::CloseRequested { api, .. } = ev {
             #[cfg(windows)]
             {
+                #[cfg(debug_assertions)]
+                if std::env::var_os("TGD_TEST_EXIT_ON_CLOSE").as_deref()
+                    == Some(std::ffi::OsStr::new("1"))
+                {
+                    quit(&w);
+                    return;
+                }
                 remember(&w);
                 if w.hide().is_ok() {
+                    cadence::set_background(true);
                     let _ = w.eval("window.dispatchEvent(new Event('media-pause'))");
                     api.prevent_close()
                 }
@@ -383,6 +403,7 @@ pub fn install(app: &tauri::App, instance: Instance) -> Result<(), Box<dyn std::
     if !hidden() {
         window.show()?;
     }
+    sync_visibility(&window);
     #[cfg(windows)]
     std::thread::Builder::new()
         .name("instance-wake".into())

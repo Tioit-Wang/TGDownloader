@@ -22,7 +22,52 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
       binding:mode==='binding'?'b'.repeat(64):'a'.repeat(64)});
     return;
   }
+  if(mode==='playback'){
+    const {op,args}=f.request;
+    if(op==='status')return emit(f.id,'result',{pid:process.pid,caps:global.caps??[]});
+    if(op==='download'){
+      if(global.caps?.length!==1)process.exit(34);
+      if(gather(f,2))watchdog=setTimeout(()=>process.exit(35),5000);
+      return;
+    }
+    if(op==='cancel'&&inflight[1]?.id===args.target){global.cancel=f.id;return;}
+    if(op!=='playback_cap')process.exit(36);
+    const caps=global.caps??=[];
+    caps.push(args.bytes_per_second);
+    if(caps.length>1)emit(inflight[0].id,'progress',{bytes:caps.length});
+    if(caps.length===4){
+      clearTimeout(watchdog);
+      emit(inflight[1].id,'error','cancelled');
+      emit(inflight[0].id,'result',11);
+      emit(global.cancel,'result',true);
+    }
+    return emit(f.id,'result',args.bytes_per_second);
+  }
+  if(mode==='discovery-hints'){
+    if(f.request.op!=='discovery_hints'||Object.keys(f.request).length!==1)process.exit(37);
+    const peers=global.drained?[]:['-7','-8','-7'];global.drained=true;
+    return emit(f.id,'result',peers);
+  }
+  if(f.request.op==='playback_cap')return emit(f.id,'result',mode==='badCap'?-1:f.request.args.bytes_per_second);
   if(mode==='expired')return emit(f.id,'error','unauthorized');
+  if(mode==='disk_space_low'||mode==='disk_space_unknown')return emit(f.id,'error',mode);
+  if(mode.startsWith('counts-')){
+    if(f.request.op==='status')return emit(f.id,'result',{cooldown_ms:65000,requests:inflight.length});
+    const a=f.request.args;
+    if(f.request.op!=='read'||a.method!=='catalog_counts'||a.peer!=='-7'||Object.keys(a).length!==2)process.exit(33);
+    inflight.push(f.id);
+    if(mode==='counts-wait')return emit(f.id,'error','flood_wait');
+    if(mode==='counts-offline')return emit(f.id,'error','network');
+    if(mode==='counts-denied')return emit(f.id,'error','channel_private');
+    return emit(f.id,'result',{peer:mode==='counts-wrong'?'-8':'-7',estimate:mode==='counts-null'?null:200});
+  }
+  if(mode==='coverWave'){
+    if(f.request.op==='status')return emit(f.id,'result',{pid:process.pid});
+    if(f.request.op!=='read'||f.request.args.method!=='media_cover')process.exit(32);
+    if(!gather(f,4))return;
+    for(const item of inflight.reverse())emit(item.id,'result',{n:item.request.args.message_id,peak:inflight.length,pid:process.pid});
+    return;
+  }
   if(mode==='four'||mode==='fourCancel'){
     if(f.request.op==='status')return emit(f.id,'result',true);
     if(f.request.op==='download'){
@@ -44,7 +89,34 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
     return;
   }
   if(mode.startsWith('batch')){
+    if(mode.startsWith('batchProof:')&&f.request.op==='download'){
+      const {delivery_token,proof_only,item}=f.request.args;
+      if(!item||!delivery_token)return emit(f.id,'error','missing_proof');
+      const kind=mode.split(':')[1];
+      const token=kind.endsWith('Wrong')?'0'.repeat(64):delivery_token;
+      if(proof_only){
+        if(kind==='none')return emit(f.id,'result',null);
+        return emit(f.id,'result',{published_v1:token,bytes:3,reused_bytes:0,sha256:require('node:crypto').createHash('sha256').update('111').digest('hex')});
+      }
+      if(!kind.startsWith('low'))return emit(f.id,'error','unexpected_dispatch');
+      return emit(f.id,'result',{interrupted_v1:token,reason:'disk_space_low',upper:1});
+    }
+    if(f.request.op==='download' && f.request.args.proof_only)return emit(f.id,'result',null);
+    if(f.request.op==='download' && f.request.args.item)f.request.args=f.request.args.item;
     const a=f.request.args;
+    if(mode==='batchReview:flood_wait'&&f.request.op==='status')return emit(f.id,'result',{cooldown_ms:60000});
+    if(mode.startsWith('batchReview:')&&a.method==='catalog_review'){
+      const state=mode.split(':')[1],id=a.ids[0];
+      if(['network','channel_private','flood_wait','content_protected'].includes(state))return emit(f.id,'error',state);
+      const row={id,state};
+      if(state==='present')row.message={id,date:100,protected:false,chat:{id:a.peer,protected:false},media:{kind:'photo',mime:'image/jpeg',size:3,id:`photo:${id}`}};
+      if(['chatBlocked','itemBlocked','missingFlag'].includes(state)){
+        row.state='present';row.message={id,protected:state==='itemBlocked',chat:{id:a.peer,protected:state==='chatBlocked'}};
+        if(state==='missingFlag')delete row.message.chat.protected;
+      }
+      if(state==='wrong'){row.id++;row.state='deleted'}
+      return emit(f.id,'result',{peer:a.peer,rows:[row]});
+    }
     if(mode==='batchMixed'&&f.request.op==='status')return emit(f.id,'result',{cooldown_ms:7210123});
     if(a.method==='resolve_chat')return emit(f.id,'result',{id:'-10',protected:false});
     if(a.method==='messages'){
@@ -66,7 +138,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
         }
         return;
       }
-      if(mode==='batchQuota')return emit(f.id,'result',reply(a.message_id));
+      if(mode==='batchQuota'||mode==='batchReview:present')return emit(f.id,'result',reply(a.message_id));
       if(a.message_id===1){global.first=f.id;return;}
       if(!global.first)process.exit(25);
       if(mode.startsWith('batchGate:')){
@@ -88,17 +160,17 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
   if(mode.startsWith('pair')){
     if(f.request.op==='status')return emit(f.id,'result',true);
     if(f.request.op==='download'){
-      if(f.id===1)return;
-      if(f.id!==2)process.exit(21);
-      emit(2,'progress',{bytes:7});
-      emit(1,'progress',{bytes:3});
+      if(!gather(f,2))return;
+      if(inflight.length!==2)process.exit(21);
+      emit(inflight[1].id,'progress',{bytes:7});
+      emit(inflight[0].id,'progress',{bytes:3});
       if(mode==='pairCancel')return;
-      emit(2,'result',22);
-      return emit(1,'result',11);
+      emit(inflight[1].id,'result',22);
+      return emit(inflight[0].id,'result',11);
     }
-    if(f.request.op==='cancel' && f.request.args.target===1){
-      emit(1,'error','cancelled');
-      emit(2,'result',22);
+    if(f.request.op==='cancel' && f.request.args.target===inflight[0].id){
+      emit(inflight[0].id,'error','cancelled');
+      emit(inflight[1].id,'result',22);
       return emit(f.id,'result',true);
     }
     process.exit(22);

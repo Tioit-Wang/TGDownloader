@@ -19,6 +19,9 @@ export const ACTION_STATES: Record<MutateAction, ReadonlySet<string>> = {
   cancel: new Set(['waiting', 'downloading', 'paused', 'cooldown', 'failed', 'skipped']),
   raise: new Set(['waiting', 'paused', 'cooldown']),
 };
+export function allowsQueueAction(action: MutateAction, job: {state: string; reason?: string | null}) {
+  return ACTION_STATES[action].has(job.state) && !(action === 'retry' && job.reason === '远端已删除');
+}
 export const ACTIONS: {key: MutateAction; label: string; title: string; tone?: 'danger'}[] = [
   {key: 'pause', label: '暂停', title: '暂停所选等待、下载中或冷却中的任务'},
   {key: 'resume', label: '继续', title: '继续所选已暂停任务'},

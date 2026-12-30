@@ -103,6 +103,19 @@ try {
   await metrics(1040, 700, 1);
   await navigate(base + 'src/desktop.ts?raw');
 
+  if(process.argv.includes('--network')){
+    await evaluate(`(${fixture.toString()})('network')`);
+    await waitFor(`document.querySelector('.rail-network')?.textContent.includes('下载2.0MB/s上传32KB/s')`, 'aggregate rates');
+    await evaluate('window.__networkIdle = [100000000,20000000]');
+    await waitFor(`document.querySelector('.rail-network')?.textContent.includes('下载0B/s上传0B/s')`, 'idle rates');
+    for(const [width,height] of [[1040,700],[800,600]]){
+      await metrics(width,height,1);
+      await settle(50);
+      assert.equal(await evaluate(`(()=>{const rail=document.querySelector('.desk-rail');return rail.scrollWidth<=rail.clientWidth && rail.scrollHeight<=rail.clientHeight && rail.querySelectorAll('button').length===6})()`),true);
+    }
+    assert.deepEqual(exceptions,[]);
+    console.log('PASS navigation aggregate download/upload, idle reset, rail layout');
+  } else {
   // ---------- 工作区：真实 App/Groups/Navigation/ThemeSwitch/MediaLibrary/LinkPreview/History ----------
   const setup = await evaluate(`(${fixture.toString()})('workspace')`);
   assert.equal(setup.mode, 'workspace');
@@ -480,6 +493,7 @@ try {
 
   assert.deepEqual(exceptions, [], `page runtime exceptions: ${exceptions.join(' | ')}`);
   console.log('PASS Chrome runtime exceptions: none');
+  }
 } finally {
   clearTimeout(deadline);
   if (ws?.readyState === 1) {

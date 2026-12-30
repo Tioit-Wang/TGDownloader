@@ -106,24 +106,26 @@ async fn poll(
 ) {
     let mut offset = 0;
     let mut attempt = 0;
+    // The identity request is counted once per session.
     let mut identity = None;
     loop {
         let result = async {
             let id = match identity {
                 Some(id) => id,
                 None => {
-                    let id = bot.get_me().await?.id.0 as i64;
+                    let id = measured(bot.get_me()).await?.id.0 as i64;
                     identity = Some(id);
                     id
                 }
             };
             status.send_replace("已连接 · 等待本人私聊".into());
-            let updates = bot
-                .get_updates()
-                .allowed_updates([AllowedUpdate::Message])
-                .offset(offset)
-                .timeout(25)
-                .await?;
+            let updates = measured(
+                bot.get_updates()
+                    .allowed_updates([AllowedUpdate::Message])
+                    .offset(offset)
+                    .timeout(25),
+            )
+            .await?;
             attempt = 0;
             for update in updates {
                 let next = update.id.as_offset();
@@ -158,18 +160,47 @@ async fn poll(
                 // failed commit before here leaves it available for redelivery.
                 offset = next;
                 if let Some(text) = reply {
-                    bot.send_message(ChatId(owner), text).await?;
+                    measured(bot.send_message(ChatId(owner), text)).await?;
                 }
             }
             Ok::<_, teloxide::RequestError>(())
         }
         .await;
         if let Err(e) = result {
+            crate::journal::Event::BotRetry.status(false);
             let wait = delay(&e, &mut attempt);
             status.send_replace(format!("请求失败 · {wait} 秒后重试，请检查代理和令牌"));
             tokio::time::sleep(Duration::from_secs(wait)).await;
         }
     }
+}
+
+// Teloxide owns its HTTPS socket. Count successful logical JSON payloads
+// without retaining their contents; headers/TLS are not included here.
+async fn measured<R>(request: R) -> std::result::Result<teloxide::requests::Output<R>, R::Err>
+where
+    R: teloxide::requests::Request,
+    R::Payload: serde::Serialize,
+    teloxide::requests::Output<R>: serde::Serialize,
+{
+    fn size(value: &impl serde::Serialize) -> u64 {
+        struct Count(u64);
+        impl std::io::Write for Count {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0 += data.len() as u64;
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut count = Count(0);
+        serde_json::to_writer(&mut count, value).map_or(0, |_| count.0)
+    }
+    let tx = size(request.payload_ref());
+    let reply = request.await?;
+    crate::network::add(size(&reply), tx);
+    Ok(reply)
 }
 #[tauri::command]
 pub async fn bot_control(

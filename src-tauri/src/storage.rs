@@ -72,8 +72,54 @@ const MIGRATIONS: &[&str] = &[
      CREATE VIEW active_accounts AS SELECT id,binding FROM accounts WHERE id NOT IN (SELECT account FROM signed_out);",
     "CREATE TABLE workspace_roots(account INTEGER PRIMARY KEY REFERENCES accounts(id),root TEXT NOT NULL) STRICT;",
     bot::PENDING_SCHEMA,
+    tracking::SCHEMA,
+    catalog::SCHEMA,
+    volume::SCHEMA,
+    catalog::receipts::SCHEMA,
+    catalog::feed::SCHEMA,
+    preview_cache::SCHEMA,
+    catalog::search::SCHEMA,
+    catalog::versions::SCHEMA,
+    tracking::manage::SCHEMA,
+    queue::PATH_SCHEMA,
+    tracking::grant::SCHEMA,
+    playback::SCHEMA,
+    discovery::SCHEMA,
+    features::SCHEMA,
+    sharing::SCHEMA,
+    crate::media::save_copy::SCHEMA,
+    "ALTER TABLE tasks ADD COLUMN dedup_mark INTEGER NOT NULL DEFAULT 0 CHECK(dedup_mark IN (0,1));",
+    tracking::restore::SCHEMA,
+    access::SCHEMA,
+    catalog::anchor::SCHEMA,
+    cadence::SCHEMA,
+    "SELECT 1;", // Former routing placeholder; preserve installed migration numbers.
+    queue::ORIGIN_SCHEMA,
+    sharing::INTENT_SCHEMA,
+    routing::SCHEMA,
+    discovery::ACTIVITY_SCHEMA,
+    preview_cache::PLAYBACK_SCHEMA,
+    sync_center::SCHEMA,
+    "CREATE TABLE IF NOT EXISTS account_proxy(account INTEGER PRIMARY KEY REFERENCES accounts(id),port INTEGER NOT NULL CHECK(port BETWEEN 1 AND 65535)) STRICT;",
+    quota::LEDGER,
+    access::QUEUE_SCHEMA,
+    "ALTER TABLE pending_delivery ADD COLUMN token TEXT CHECK(token IS NULL OR length(token)=64);",
 ];
+pub mod access;
+pub mod sync_center;
+pub mod cadence;
+pub mod routing;
 pub mod bot;
+pub mod catalog;
+pub mod dedup;
+pub mod discovery;
+pub mod features;
+pub mod playback;
+pub mod sharing;
+pub mod dispatch;
+pub mod preview_cache;
+pub mod tracking;
+pub mod volume;
 pub mod favorites;
 pub mod queue;
 pub mod quota;

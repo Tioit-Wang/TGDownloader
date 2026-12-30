@@ -300,3 +300,48 @@ fn scan_quality_filters_selected_document_before_counting() {
     assert_eq!(page.rows[0]["media_id"], "document:7");
     assert_eq!(page.rows[0]["size"], 200);
 }
+
+#[test]
+fn legacy_scan_filters_before_connect_and_stops_between_pages() {
+    use crate::{ipc::tests::open, storage::Store};
+    let dir = tempfile::tempdir().unwrap();
+    let db = Store::open(&dir.path().join("scan.db")).unwrap();
+    db.register(1, "a".repeat(64)).unwrap();
+    db.call(|c| {
+        c.execute_batch(
+            "INSERT INTO tracked_groups(account,peer,dialog,permission,removed_at,sort_key) VALUES
+            (1,-7,'{}','allowed',NULL,1),(1,-8,'{}','lost',NULL,2),
+            (1,-9,'{}','restricted',NULL,3),(1,-10,'{}','allowed',123,4)",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let peers = || ["-7", "-8", "-9", "-10"].map(str::to_owned).to_vec();
+    assert_eq!(scan_targets(&db, 1, peers()).unwrap(), ["-7"]);
+    let mut blocked = open("counts-ok").unwrap();
+    assert!(super::super::access::scan_groups(&mut blocked, &db, 1, &peers()[1..]).is_err());
+    for peer in ["-8", "-9", "-10"] {
+        for req in [
+            baseline_request(peer),
+            json!({"method":"messages","peer":peer,"ids":[1]}),
+        ] {
+            assert!(scan_page(&mut blocked, &db, 1, peer, req).is_err());
+        }
+    }
+    assert_eq!(
+        query(&mut blocked, json!({"method":"status"})).unwrap()["requests"],
+        0
+    );
+    let mut flood = open("flood").unwrap();
+    assert!(scan_page(&mut flood, &db, 1, "-7", baseline_request("-7")).is_err());
+    assert!(db.cooling(1).unwrap());
+    assert!(scan_targets(&db, 1, peers()).is_err());
+    assert!(scan_page(&mut blocked, &db, 1, "-7", baseline_request("-7")).is_err());
+    assert_eq!(
+        query(&mut blocked, json!({"method":"status"})).unwrap()["requests"],
+        0
+    );
+    println!(
+        "FIXTURE legacy scan targets=4 eligible=1 lost/restricted/removed dialogs+history+replay=0 flood persisted=1 next page=0"
+    );
+}

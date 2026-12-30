@@ -11,7 +11,7 @@ import {
 import {desktop, type Job, type MutateAction, type Update} from './desktop';
 import {
   ACTIONS,
-  ACTION_STATES,
+  allowsQueueAction,
   QUEUE_TABS,
   QUICK_ACTIONS,
   RUNNING_ACTIONS,
@@ -33,7 +33,60 @@ import {
   stateLabelOf,
   type QueueTab,
 } from './queue';
+import QueueSourceFilter, {
+  normalizeOrigin,
+  originLabel,
+  originMeta,
+  type OriginCounts,
+  type QueueOrigin,
+  type QueueOriginFilter,
+} from './QueueSourceFilter';
 import './QueueCards.css';
+
+type QueueJob = Omit<Job, 'dedupMark' | 'origin'> & {
+  /* T4a S4 / T5d: fields may be absent until the backend queue_rows seam is wired. */
+  origin?: string;
+  started?: boolean | number | string;
+  dedupMark?: boolean | number | string;
+  dedup_mark?: boolean | number | string;
+};
+
+function jobStarted(job: Job) {
+  const value = (job as QueueJob).started;
+  return value === true || value === 1 || value === '1' || value === 'true';
+}
+
+function jobDedupMark(job: Job) {
+  const raw = job as QueueJob;
+  const values = [raw.dedupMark, raw.dedup_mark];
+  return values.some(value => value === true || value === 1 || value === '1' || value === 'true');
+}
+
+/** Source + transfer state are searchable alongside the existing file/path/message text. */
+function queueJobText(job: Job, display: string) {
+  const origin = normalizeOrigin(job.origin);
+  const started = jobStarted(job);
+  const dedup = jobDedupMark(job);
+  return `${queueSearchText(job, display)} ${origin} ${originLabel(origin)} ${originMeta(origin).description} ${started ? '已起传' : '未起传'} ${dedup ? '疑似重复 dedup' : ''}`;
+}
+
+/**
+ * 后端没有给出 reason 时，说明为什么该任务还没有被派发。
+ * 订阅自动派发不会领取手动/历史/Bot/旧记录；订阅项还须通过授权与空位复核。
+ */
+function queueDispatchNote(origin: QueueOrigin, display: string, started: boolean, reason: string) {
+  if (reason) return '';
+  if (display === 'waiting') {
+    if (origin === 'subscription') {
+      return started
+        ? ''
+        : '未派发原因：尚未起传，需等待有效订阅授权、空余位置、额度与目标卷空间复核通过。';
+    }
+    const who = origin === 'manual' ? '手动任务' : origin === 'history' ? '历史批量任务' : origin === 'bot' ? 'Bot 任务' : '旧记录';
+    return `未派发原因：${who}不会由订阅自动派发，仅在点击“执行队列”后按序启动。`;
+  }
+  return '';
+}
 
 export type QueueCardsProps = {
   /** 父级当前队列行（原样传入，组件自行隐藏 cancelled / removed）。 */
@@ -115,9 +168,10 @@ function IconTray() {
 }
 
 /**
- * 桌面下载队列卡片（QD1）。
- * - 状态标签计数、搜索、右键/Shift+F10 菜单、就近操作、打开文件夹与删除方式选择都在此组件内完成。
- * - 选择、全选、批量操作只作用于当前标签与搜索结果；筛选或搜索变化会立即把隐藏任务移出选择。
+ * 桌面下载队列卡片（QD1 / T4a S4）。
+ * - 状态标签计数、来源筛选、搜索、右键/Shift+F10 菜单、就近操作、打开文件夹与删除方式选择都在此组件内完成。
+ * - 选择、全选、批量操作只作用于当前来源 + 状态标签 + 搜索结果；筛选、来源或搜索变化会立即把隐藏任务移出选择，runAction 还会按当前结果 id 再收口一次。
+ * - 卡片展示来源（manual/history/subscription/bot/legacy，缺省按 legacy）、起传标记、疑似重复标记；后端无 reason 时补充未派发原因说明。
  * - cancelled / removed 不显示、不计数、不可选；迟到进度不能把暂停/失败/完成的任务显示成下载中。
  * - 删除对话框只选择“仅删记录（默认）”或“同时删本地文件”；后端 remove_completed 负责原生二次确认与文件归属核验。
  * - job.id 是 tasks.rowid（与 queue_rows、media_action、open_message 一致），只有 completed 卡片提供“打开文件夹”。
@@ -133,6 +187,7 @@ export default function QueueCards({jobs, selected, select, locked, running, act
   const baseId = useId();
 
   const [tab, setTab] = useState<QueueTab>('all');
+  const [originFilter, setOriginFilter] = useState<QueueOriginFilter>('all');
   const [query, setQuery] = useState('');
   const [menu, setMenu] = useState<MenuState | null>(null);
   const [deleting, setDeleting] = useState<DeleteState | null>(null);
@@ -159,15 +214,31 @@ export default function QueueCards({jobs, selected, select, locked, running, act
   }, [receipts]);
 
   const visible = useMemo(() => jobs.filter(job => !isQueueJobHidden(job.state)), [jobs]);
-  const tabCounts = useMemo(() => countQueueTabs(jobs), [jobs]);
+  const tabScoped = useMemo(
+    () => originFilter === 'all' ? jobs : jobs.filter(job => normalizeOrigin(job.origin) === originFilter),
+    [jobs, originFilter],
+  );
+  const tabCounts = useMemo(() => countQueueTabs(tabScoped), [tabScoped]);
   const tokens = useMemo(() => queueSearchTokens(query), [query]);
 
-  const results = useMemo(() => visible.filter(job => {
+  // 状态标签 + 搜索先取基础范围，来源计数基于该范围，再与来源筛选做 AND。
+  const baseResults = useMemo(() => visible.filter(job => {
     if (!matchesQueueTab(job.state, tab)) return false;
     if (tokens.length === 0) return true;
     const display = displayStateOf(job, progressById.has(job.id), receiptById.has(job.id));
-    return matchesQueueTokens(queueSearchText(job, display), tokens);
+    return matchesQueueTokens(queueJobText(job, display), tokens);
   }), [visible, tab, tokens, progressById, receiptById]);
+
+  const originCounts = useMemo(() => {
+    const counts: OriginCounts = {all: baseResults.length, manual: 0, history: 0, subscription: 0, bot: 0, legacy: 0};
+    for (const job of baseResults) counts[normalizeOrigin(job.origin)]++;
+    return counts;
+  }, [baseResults]);
+
+  const results = useMemo(
+    () => originFilter === 'all' ? baseResults : baseResults.filter(job => normalizeOrigin(job.origin) === originFilter),
+    [baseResults, originFilter],
+  );
 
   const resultIds = useMemo(() => results.map(job => job.id), [results]);
   const selectedResults = useMemo(() => results.filter(job => selected.has(job.id)), [results, selected]);
@@ -178,6 +249,7 @@ export default function QueueCards({jobs, selected, select, locked, running, act
   const noMatches = !nothingToFilter && results.length === 0;
   const removeLocked = locked || running;
   const activeTab = QUEUE_TABS.find(item => item.key === tab) ?? QUEUE_TABS[0];
+  const activeOrigin = originFilter === 'all' ? null : originMeta(originFilter);
 
   // 选择只保留在当前结果里：切换状态标签、输入搜索或任务列表刷新时，隐藏任务立即从选择中移除。
   useEffect(() => {
@@ -284,15 +356,20 @@ export default function QueueCards({jobs, selected, select, locked, running, act
 
   function resetFilters() {
     setTab('all');
+    setOriginFilter('all');
     setQuery('');
   }
 
   function runAction(action: MutateAction, ids: number[], event?: ReactMouseEvent<HTMLButtonElement>) {
     if (ids.length === 0 || locked) return;
     if (running && !RUNNING_ACTIONS.has(action)) return;
+    // 严格限定批操作：只提交当前状态 + 来源 + 搜索结果内、且被明确点选/菜单命中的 id。
+    const allowed = new Set(resultIds);
+    const scoped = Array.from(new Set(ids.filter(id => allowed.has(id))));
+    if (scoped.length === 0) return;
     const button = event?.currentTarget;
     const fromKeyboard = event?.detail === 0;
-    act(action, ids);
+    act(action, scoped);
     if (fromKeyboard && button) {
       // 键盘触发的就近操作把焦点留在卡片复选框上，状态刷新后不会掉到页面主体。
       button.closest<HTMLElement>('.qc-card')?.querySelector<HTMLInputElement>('input[type="checkbox"]')?.focus({preventScroll: true});
@@ -482,8 +559,10 @@ export default function QueueCards({jobs, selected, select, locked, running, act
         </div>
       </div>
 
+      <QueueSourceFilter value={originFilter} counts={originCounts} onChange={setOriginFilter} />
+
       <div className="qc-batchbar">
-        <label className="queue-check qc-check-all" title="全选当前状态标签与搜索结果中的任务">
+        <label className="queue-check qc-check-all" title="全选当前来源、状态标签与搜索结果中的任务">
           <input
             ref={allRef}
             type="checkbox"
@@ -497,10 +576,9 @@ export default function QueueCards({jobs, selected, select, locked, running, act
         <span className="queue-selected qc-selected" data-active={selectedCount > 0 ? 'true' : 'false'}>已选 {selectedCount} 项</span>
         <span className="qc-result" role="status">当前结果 {results.length} 项</span>
         {selectedCount > 0 && <button type="button" className="qc-clear" onClick={clearSelection}>清除选择</button>}
-        <div className="queue-batch qc-batch" role="group" aria-label="批量操作所选任务">
+        <div className="queue-batch qc-batch" role="group" aria-label="批量操作所选任务" title="批量操作只提交当前来源、状态与搜索筛选内已勾选且符合状态的任务">
           {ACTIONS.map(action => {
-            const states = ACTION_STATES[action.key];
-            const targets = selectedResults.filter(job => states.has(job.state));
+            const targets = selectedResults.filter(job => allowsQueueAction(action.key, job));
             const count = targets.length;
             const blockedByRun = running && !RUNNING_ACTIONS.has(action.key);
             const disabled = locked || blockedByRun || count === 0;
@@ -532,13 +610,18 @@ export default function QueueCards({jobs, selected, select, locked, running, act
       <div id={`${baseId}-panel`} role="tabpanel" aria-labelledby={`${baseId}-tab-${tab}`} className="qc-panel">
         {noMatches ? <div className="queue-empty qc-empty qc-empty-filter">
           <span className="qc-empty-icon" aria-hidden="true"><IconSearch /></span>
-          <p className="qc-empty-title">{query.trim() ? '没有匹配的任务' : `“${activeTab.label}”下暂无任务`}</p>
+          <p className="qc-empty-title">{query.trim() ? '没有匹配的任务' : activeOrigin ? '没有符合来源与状态的任务' : `“${activeTab.label}”下暂无任务`}</p>
           <p className="qc-empty-text">
             {query.trim()
-              ? `没有找到同时匹配“${query.trim()}”${tab === 'all' ? '' : ` 且属于“${activeTab.label}”`}的任务；全部可见任务共 ${visible.length} 项。`
-              : `其他状态中还有 ${visible.length} 项任务。`}
+              ? `没有找到同时匹配“${query.trim()}”${[
+                tab !== 'all' ? `且属于“${activeTab.label}”` : '',
+                activeOrigin ? `且来源为“${activeOrigin.label}”` : '',
+              ].filter(Boolean).join('')}的任务；全部可见任务共 ${visible.length} 项。`
+              : activeOrigin
+                ? `“${activeTab.label}”下没有来源为“${activeOrigin.label}”的任务；全部可见任务共 ${visible.length} 项。`
+                : `其他状态中还有 ${visible.length} 项任务。`}
           </p>
-          {(tab !== 'all' || query) && <button type="button" className="qc-btn" onClick={resetFilters}>查看全部任务</button>}
+          {(tab !== 'all' || originFilter !== 'all' || query) && <button type="button" className="qc-btn" onClick={resetFilters}>查看全部任务</button>}
         </div> : <ul className="queue-list qc-list" aria-label="本机下载任务">
           {results.map((job, index) => {
             const active = progressById.get(job.id);
@@ -548,6 +631,12 @@ export default function QueueCards({jobs, selected, select, locked, running, act
             const checked = selected.has(job.id);
             const reason = job.reason?.trim() ?? '';
             const reasonTone = display === 'failed' || display === 'skipped' ? 'danger' : display === 'paused' ? 'warn' : display === 'cooldown' ? 'info' : 'neutral';
+            const origin = normalizeOrigin(job.origin);
+            const originInfo = originMeta(origin);
+            const started = jobStarted(job);
+            const dedupMark = jobDedupMark(job);
+            const showStarted = started || display !== 'completed';
+            const dispatchNote = queueDispatchNote(origin, display, started, reason);
             const channel = messageChannelOf(job.peer);
             const downloading = display === 'downloading';
             const cooldown = display === 'cooldown';
@@ -564,10 +653,11 @@ export default function QueueCards({jobs, selected, select, locked, running, act
                 : '等待进度…';
             const speedText = waiting
               ? ''
+              : active && total>0 && active.bytes===total ? '传输完成 · 正在校验'
               : active && active.bps
                 ? `${formatBytes(active.bps)}/s · ${typeof active.eta === 'number' && active.eta >= 0 ? `剩余 ${formatSpan(active.eta)}` : '估算剩余时间'}`
                 : '正在估算速度与剩余时间';
-            const quick = QUICK_ACTIONS[display] ?? [];
+            const quick = (QUICK_ACTIONS[display] ?? []).filter(action => allowsQueueAction(action, job));
             const completed = display === 'completed';
             const bytesExact = Number.isFinite(job.bytes) ? `${job.bytes.toLocaleString()} 字节` : '';
             const cooldownText = display === 'cooldown'
@@ -609,6 +699,20 @@ export default function QueueCards({jobs, selected, select, locked, running, act
                   <IconMore />
                 </button>
               </div>
+              <div className="qc-sourcebar">
+                <span className="qc-origin" data-origin={origin} title={originInfo.description}>
+                  <span className="qc-origin-dot" aria-hidden="true" />
+                  <span className="qc-origin-key">来源</span>
+                  <span className="qc-origin-name">{originInfo.label}</span>
+                </span>
+                {showStarted && <span
+                  className={`qc-flag ${started ? 'qc-flag-started' : 'qc-flag-unstarted'}`}
+                  data-started={started ? 'true' : 'false'}
+                  title={started ? '已开始过传输；之后重试或恢复仍保留起传标记' : '尚未开始传输；授权撤销、暂停、低空间或冷却会阻止起传'}>
+                  {started ? '已起传' : '未起传'}
+                </span>}
+                {dedupMark && <span className="qc-flag qc-flag-dedup" title="多特征疑似重复：只标记提示，不代表正文相同，也不会自动合并或删除文件">疑似重复</span>}
+              </div>
               <div className="qc-file">
                 <b className="qc-name" title={job.path}>{fileNameOf(job.path)}</b>
                 <p className="queue-path qc-path" title={job.path}>{job.path}</p>
@@ -626,7 +730,8 @@ export default function QueueCards({jobs, selected, select, locked, running, act
                 </div>
               </div>}
               {reason && <p className="queue-reason qc-reason" data-tone={reasonTone}>{reason}</p>}
-              {display === 'skipped' && <p className="queue-hint qc-skipped-hint">{SKIPPED_HINT}</p>}
+              {!reason && dispatchNote && <p className="qc-dispatch">{dispatchNote}</p>}
+              {display === 'skipped' && <p className="queue-hint qc-skipped-hint">{job.reason === '远端已删除' ? '远端已删除，无法重试。可取消此任务，已有本地文件不受影响。' : SKIPPED_HINT}</p>}
               {receipt && <p className="queue-row-receipt qc-receipt">
                 <IconCheck /> 本次运行已校验{receipt.sha256 ? ` · SHA-256 ${receipt.sha256.slice(0, 12)}…` : ''}
               </p>}
@@ -726,8 +831,7 @@ export default function QueueCards({jobs, selected, select, locked, running, act
           </button>
         </>}
         {ACTIONS.map(action => {
-          const states = ACTION_STATES[action.key];
-          const targets = menuJobs.filter(job => states.has(job.state));
+          const targets = menuJobs.filter(job => allowsQueueAction(action.key, job));
           const count = targets.length;
           const blockedByRun = running && !RUNNING_ACTIONS.has(action.key);
           const disabled = locked || blockedByRun || count === 0;

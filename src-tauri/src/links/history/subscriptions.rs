@@ -54,7 +54,11 @@ fn manage(db: &Store, user: i64, root: String, input: Value) -> Result<Vec<Value
             Some(crate::storage::schedule::Schedule {
                 mode: mode.into(),
                 value: input["value"].as_i64().ok_or("时间设置无效")?,
-                proxy: input["proxy"].as_str().ok_or("缺少代理")?.into(),
+                proxy: match &input["proxy"] {
+                    Value::Null => crate::proxy::DEFAULT_PROXY.into(),
+                    Value::String(address) => address.clone(),
+                    _ => return Err("代理地址无效"),
+                },
             })
         };
         db.set_schedule(user, id, revision, plan, clock()?, launch())
@@ -132,11 +136,12 @@ fn schedule_opt_in_and_disable() {
     let id = db
         .add_subscription(1, -10, "root".into(), json!({"mode":"incremental"}))
         .unwrap();
-    let mut input = json!({"action":"schedule","id":id,"revision":1,"mode":"startup","value":0,"proxy":"127.0.0.1:7890"});
+    let mut input = json!({"action":"schedule","id":id,"revision":1,"mode":"startup","value":0});
     assert!(manage(&db, 1, "root".into(), input.clone()).is_err());
     input["confirmed"] = json!(true);
     let rows = manage(&db, 1, "root".into(), input.clone()).unwrap();
     assert_eq!(rows[0]["schedule"]["mode"], "startup");
+    assert_eq!(rows[0]["schedule"]["proxy"], "127.0.0.1:7890");
     assert!(
         db.claim_due(1, clock().unwrap(), launch())
             .unwrap()

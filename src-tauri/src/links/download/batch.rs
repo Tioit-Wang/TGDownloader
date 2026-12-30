@@ -2,6 +2,10 @@ use super::*;
 use crate::storage::queue::{Backoff, Job};
 use crate::storage::speed::MAX_FILES;
 
+fn gates() -> (bool, bool) {
+    (crate::links::cadence::running() && !manual_pending(), crate::links::cadence::subscription_allowed())
+}
+
 pub(super) struct Batch<'a> {
     pub db: &'a Store,
     pub root: &'a Path,
@@ -54,11 +58,14 @@ fn batch_parallel_receipts_network_and_quota() {
         db.register(1, "a".repeat(64)).unwrap();
         db.quota(1, Some([charged, 100, 0, 0])).unwrap();
         let rows=(1..=files).map(|id|{
-            let path=format!("-10/{id}_photo_{id}.jpg");std::fs::write(root.join(&path),id.to_string().repeat(3)).unwrap();
+            let path=format!("-10/{id}_photo_{id}.jpg");
             json!({"peer":"-10","message_id":id,"media_id":format!("photo:{id}"),"size":3,"path":path})
         }).collect();
         let dir = root.to_str().unwrap().to_string();
         db.enqueue(1, dir.clone(), rows).unwrap();
+        for row in db.queue_rows(1, dir.clone()).unwrap() {
+            std::fs::write(root.join(row["path"].as_str().unwrap()),row["message"].to_string().repeat(3)).unwrap();
+        }
         if mode == "batchRetry" {
             db.call(|db| {
                 db.execute("UPDATE tasks SET network_failures=1 WHERE message=3", [])?;
@@ -164,7 +171,17 @@ impl<'a> Batch<'a> {
         &self,
         worker: &mut Worker,
         files: usize,
-        guard_for: impl Fn(&'a Path, &'a Path, u64) -> Result<disk::Guard<'a>>,
+        guard_for: impl Fn(&'a Store, &'a Path, &'a Path, &Value) -> Result<disk::Guard<'a>>,
+    ) -> Result<Option<Outcome>> {
+        self.run_scoped(worker, files, guard_for, false, gates)
+    }
+    pub(super) fn automatic(&self, worker: &mut Worker, files: usize) -> Result<Option<Outcome>> {
+        self.run_scoped(worker, files, disk::Guard::new, true, gates)
+    }
+    fn run_scoped(
+        &self, worker: &mut Worker, files: usize,
+        guard_for: impl Fn(&'a Store, &'a Path, &'a Path, &Value) -> Result<disk::Guard<'a>>,
+        automatic: bool, policy: impl Fn() -> (bool, bool),
     ) -> Result<Option<Outcome>> {
         if !(1..=MAX_FILES).contains(&files) {
             return Err("并发文件数无效");
@@ -176,19 +193,44 @@ impl<'a> Batch<'a> {
         let mut transfer_indices = Vec::new();
         let mut reserved = Vec::new();
         let mut guards = Vec::new();
-        let mut needed = 0u64;
+        let mut offsets = vec![std::cell::Cell::new(0u64); files];
         let start = Instant::now();
         for i in 0..files {
+            let (background, subscriptions) = policy();
+            if automatic && !background { break; }
             let Some(job) = db
-                .claim_next(self.user, dir.into())
+                .claim_permitted(self.user, dir.into(), automatic, subscriptions)
                 .map_err(|_| "读取任务失败")?
             else {
                 break;
             };
             let ready = (|| {
-                validate_source(worker, &job.row)?;
+                if job.row["subscription"] == true {
+                    remote::validate(worker, db, &job)?;
+                } else {
+                    validate_source(worker, &job.row)?;
+                }
                 if !db.active(&job).map_err(|_| "队列不可用")? {
                     return Err("任务已停止");
+                }
+                if let Some(receipt) = db.verified_delivery(&job).map_err(|_| "读取交付凭证失败")? {
+                    let proof = json!({"bytes":receipt["bytes"],"reused_bytes":receipt["reused"],"sha256":receipt["sha256"]});
+                    let (file, _) = verify(self.root, &job.row, &proof)?;
+                    if receipt["file"] != file || receipt["at"] != job.id || receipt["owns_file"] != true {
+                        return Err("交付凭证与任务不符");
+                    }
+                    return Ok(Some(receipt));
+                }
+                if let Some(token) = db.delivery_token(&job, None).map_err(|_| "读取交付凭证失败")? {
+                    if let Some(proof) = multiplex::published(worker, &job.row, &token)? {
+                        let (file, digest) = verify(self.root, &job.row, &proof)?;
+                        let receipt = json!({"owns_file":true,"at":job.id,"file":file,"sha256":digest,
+                            "reused":0,"bytes":proof["bytes"],"total":proof["bytes"],"ms":start.elapsed().as_millis() as u64});
+                        if !db.recover_delivery(&job, &receipt).map_err(|_| "恢复交付凭证失败")? {
+                            return Err("交付凭证与任务不符");
+                        }
+                        return Ok(Some(receipt));
+                    }
                 }
                 reuse::find(db, self.root, &job, start)
             })();
@@ -209,6 +251,7 @@ impl<'a> Batch<'a> {
             .iter()
             .any(|r| matches!(r, Err(PLATFORM_WAIT | NETWORK | crate::workspace::EXPIRED)));
         let mut sending = vec![];
+        let mut requests = Vec::new();
         for i in transfer_indices {
             let job = &jobs[i];
             if blocked {
@@ -218,13 +261,19 @@ impl<'a> Batch<'a> {
             }
             let prepare = (|| {
                 let size = job.row["size"].as_u64().ok_or("大小未知")?;
-                let sum = needed.checked_add(size).ok_or("大小异常")?;
-                let guard = guard_for(self.root, self.data, sum)?;
+                let mut guard = guard_for(db, self.root, self.data, &job.row)?;
+                guard.warn(job.id, size, self.events);
                 self.events
                     .send(json!({"at":job.id,"bytes":0,"total":size}))
                     .map_err(|_| "窗口已关闭")?;
                 let key = db.reserve(job).map_err(|_| "额度预留失败")??;
-                needed = sum;
+                let Ok(Some(token)) = db.delivery_token(job, Some(key)) else {
+                    db.settle(self.user, key, size as i64).map_err(|_| "释放预留失败")?;
+                    return Err("无法绑定交付凭证");
+                };
+                let mut request = job.row.clone();
+                request["delivery_token"] = json!(token);
+                requests.push(request);
                 reserved.push(key);
                 guards.push(guard);
                 sending.push(i);
@@ -234,18 +283,45 @@ impl<'a> Batch<'a> {
                 results[i] = Err(e)
             }
         }
-        let rows: Vec<_> = sending.iter().map(|&i| &jobs[i].row).collect();
+        let mut submitted = vec![false; sending.len()];
+        let rows: Vec<_> = requests.iter().collect();
         let mut meters: [metrics::Meter; MAX_FILES] = Default::default();
-        let replies = multiplex::exchange(
+        let window = db.speed.downloads(db.traffic_scope(self.user, dir));
+        let replies = multiplex::exchange_proven(
             worker,
             &rows,
+            Some(&window),
             |k| {
                 if !db.active(&jobs[sending[k]]).map_err(|_| "队列不可用")? {
                     return Err("任务已停止");
                 }
-                guards[k].poll()
+                let i = sending[k];
+                guards[k].progress(offsets[i].get())?;
+                guards[k].poll()?;
+                if !submitted[k] {
+                    let (background, subscriptions) = policy();
+                    let yield_slot = automatic && !background;
+                    let paused = jobs[i].row["subscription"] == true && !subscriptions;
+                    if yield_slot || paused || !db.start_transfer(&jobs[i]).map_err(|_| "队列不可用")? {
+                        db.defer(&jobs[i]).map_err(|_| "退回未派发任务失败")?;
+                        return Err("任务已停止");
+                    }
+                    submitted[k] = true;
+                }
+                guards[k].warn(
+                    jobs[i].id,
+                    jobs[i].row["size"].as_u64().ok_or("大小未知")?,
+                    self.events,
+                );
+                Ok(())
             },
             |k, mut p| {
+                if let Some(n) = p["bytes"]
+                    .as_u64()
+                    .filter(|n| Some(*n) <= p["total"].as_u64())
+                {
+                    offsets[sending[k]].set(n);
+                }
                 meters[k].update(&mut p, start.elapsed());
                 let rate = if p["bytes"] == p["total"] {
                     0
@@ -255,6 +331,10 @@ impl<'a> Batch<'a> {
                 db.speed.report(self.user, dir, k, rate);
                 p["at"] = json!(jobs[sending[k]].id);
                 let _ = self.events.send(p);
+            },
+            |k, upper| {
+                // A stale or invalid terminal must never refund an uncertain transfer.
+                let _ = db.settle_interrupted(&jobs[sending[k]], reserved[k], upper);
             },
         );
         for k in 0..sending.len() {
@@ -268,10 +348,14 @@ impl<'a> Batch<'a> {
         for (k, reply) in replies.into_iter().enumerate() {
             let i = sending[k];
             let job = &jobs[i];
+            if !submitted[k] {
+                db.settle(self.user,reserved[k],job.row["size"].as_i64().ok_or("大小未知")?).map_err(|_|"释放预留失败")?;
+            }
             results[i]=reply.map_err(|e|guards[k].failure(e)).and_then(|reply|{
                 let (file,digest)=verify(self.root,&job.row,&reply).map_err(|e|guards[k].failure(e))?;
-                db.settle(self.user,reserved[k],reply["reused_bytes"].as_i64().ok_or("复用字节异常")?).map_err(|_|"额度结算失败，已保留预留额")?;
-                Ok(Some(json!({"owns_file":true,"at":job.id,"file":file,"sha256":digest,"reused":reply["reused_bytes"],"bytes":reply["bytes"],"total":reply["bytes"],"ms":start.elapsed().as_millis() as u64,"cleanup":reply["skipped"]==false})))
+                let receipt=json!({"owns_file":true,"at":job.id,"file":file,"sha256":digest,"reused":reply["reused_bytes"],"bytes":reply["bytes"],"total":reply["bytes"],"ms":start.elapsed().as_millis() as u64});
+                db.settle_verified(job,reserved[k],&receipt).map_err(|_|"额度结算失败，已保留预留额")?;
+                Ok(Some(receipt))
             });
         }
         for (job, result) in jobs.iter().zip(&results) {
@@ -281,7 +365,8 @@ impl<'a> Batch<'a> {
                 outcome.error = Some("平台等待，请在冷却结束后执行队列");
             }
         }
-        for (job, result) in jobs.into_iter().zip(results) {
+        drop(guards);
+        for ((job, result), offset) in jobs.into_iter().zip(results).zip(offsets.drain(..)) {
             match result {
                 Ok(Some(receipt)) => match self.commit(worker, &job, receipt, start) {
                     Ok(done) => outcome.completed += usize::from(done),
@@ -304,10 +389,19 @@ impl<'a> Batch<'a> {
                         Backoff::Wait(n) => outcome.reconnect.push((job, n)),
                     }
                 }
+                Err(crate::storage::volume::LOW) => {
+                    if db
+                        .pause_space(&job, offset.get())
+                        .map_err(|_| "记录空间暂停失败")?
+                    {
+                        let _=self.events.send(json!({"at":job.id,"bytes":offset.get(),"total":job.row["size"],"disk":"paused","reason":"space"}));
+                    }
+                    // Keep dispatching independent volumes; paused rows cannot be reclaimed.
+                }
                 Err(reason) => {
-                    let stop = if reason.contains("禁止保存")
-                        || reason.contains("无权限")
-                        || reason.contains("已删除")
+                    let stop = if matches!(reason, remote::DENIED | "资源访问待核验" | "消息已删除或不可见") || reason.contains("无权限") || (job.row["subscription"] == true && reason.contains("禁止保存")) {
+                        Stop::Paused(reason.into())
+                    } else if reason.contains("禁止保存") || reason == remote::DELETED
                     {
                         Stop::Skipped(reason.into())
                     } else if disk::pause(reason)
@@ -334,24 +428,14 @@ impl<'a> Batch<'a> {
 
     fn commit(
         &self,
-        worker: &mut Worker,
+        _worker: &mut Worker,
         job: &Job,
         mut receipt: Value,
-        start: Instant,
+        _start: Instant,
     ) -> Result<bool> {
-        let mut duplicate = None;
-        if receipt["cleanup"].take() == true {
-            let digest = receipt["sha256"].as_str().ok_or("缺少摘要")?.to_owned();
-            let file = receipt["file"].as_str().ok_or("缺少文件")?.to_owned();
-            if let Some(candidate) = reuse::lookup(self.db, self.root, job, start, Some(&digest))?
-                && let Some(original) = candidate["file"].as_str()
-                && !original.eq_ignore_ascii_case(&file)
-            {
-                duplicate = Some((file, digest));
-                receipt["file"] = json!(original);
-                receipt["owns_file"] = json!(false);
-            }
-        }
+        // Once published, keep the delivered path even when a matching digest
+        // appears concurrently. Only explicit, confirmed cleanup may unlink it.
+        if let Some(fields) = receipt.as_object_mut() { fields.remove("cleanup"); }
         if !self
             .db
             .complete_job(job.clone(), receipt.clone())
@@ -360,13 +444,90 @@ impl<'a> Batch<'a> {
             return Ok(false);
         }
         record_event(self.data, Action::Completed);
-        self.events.send(receipt).map_err(|_| "窗口已关闭")?;
-        if let Some((path, sha)) = duplicate
-            && reuse::unreferenced(self.db, path)?
-        {
-            reuse::cleanup(worker, &job.row, &sha)
-                .map_err(|_| "回执已保存，重复副本清理未确认，请核对磁盘")?;
+        // Never expose the internal reuse fence to the webview. Index failure
+        // does not roll back a completed transfer: P5 revisits missing entries.
+        if let Some(fields) = receipt.as_object_mut() { fields.remove("sharing_generation"); }
+        if let Some(root) = self.root.to_str() {
+            let _ = self.db.index_completed(job.account, root, job.id);
         }
+        self.events.send(receipt).map_err(|_| "窗口已关闭")?;
         Ok(true)
     }
 }
+
+#[cfg(test)]
+#[test]
+fn volume_batch_warning_pause_before_send_then_recover() {
+    use crate::storage::volume::{GIB, Lease};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("media");
+    let data = tmp.path().join("app");
+    std::fs::create_dir_all(root.join("-10")).unwrap();
+    std::fs::create_dir(&data).unwrap();
+    let dir = root.to_str().unwrap();
+    let db = Store::open(&data.join("db")).unwrap();
+    db.register(1, "a".repeat(64)).unwrap();
+    let rows=(1..=2).map(|n|{
+        let path=format!("-10/{n}_photo_{n}.jpg");
+        json!({"peer":"-10","message_id":n,"media_id":format!("photo:{n}"),"size":3,"path":path})
+    }).collect();
+    db.enqueue(1, dir.into(), rows).unwrap();
+    for row in db.queue_rows(1, dir.to_owned()).unwrap() {
+        std::fs::write(root.join(row["path"].as_str().unwrap()),row["message"].to_string().repeat(3)).unwrap();
+    }
+    let notices = Arc::new(Mutex::new(Vec::new()));
+    let sink = notices.clone();
+    let events = Channel::new(move |body| {
+        if let tauri::ipc::InvokeResponseBody::Json(body) = body {
+            let event: Value = serde_json::from_str(&body).unwrap();
+            if let Some(code) = event["disk"].as_str() {
+                sink.lock().unwrap().push(code.to_string());
+            }
+        }
+        Ok(())
+    });
+    let batch = Batch {
+        db: &db,
+        root: &root,
+        data: &data,
+        user: 1,
+        events: &events,
+    };
+    let mut worker = crate::ipc::tests::open("batchQuota").unwrap();
+    let outcome = batch
+        .run_with(&mut worker, 2, |db, root, data, row| {
+            disk::Guard::build(db, root, data, row, |db, path, n| {
+                Lease::with_probe(db, path, n, |_| Ok(("batch-pressure".into(), 5 * GIB + 5)))
+            })
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome.completed, 1);
+    assert_eq!(*notices.lock().unwrap(), ["warning", "paused"]);
+    assert_eq!(db.quota(1, None).unwrap()["today"], 3);
+    let rows = db.queue_rows(1, dir.into()).unwrap();
+    assert_eq!(rows.iter().filter(|r| r["spaceBlocked"] == true).count(), 1);
+    assert!(db.claim_next(1, dir.into()).unwrap().is_none());
+    let candidate = db.space_candidates(1, dir.into()).unwrap().pop().unwrap();
+    assert!(db.clear_space(candidate, dir.into()).unwrap());
+    assert_eq!(
+        batch
+            .run_scoped(&mut worker, 2, disk::test_guard, true, || (true,false))
+            .unwrap()
+            .unwrap()
+            .completed,
+        1
+    );
+    assert!(
+        db.queue_rows(1, dir.into())
+            .unwrap()
+            .iter()
+            .all(|r| r["state"] == "completed")
+    );
+}
+
+#[cfg(test)]
+mod subscription_tests;
+
+#[cfg(test)]
+mod delivery_tests;

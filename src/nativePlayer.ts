@@ -1,6 +1,6 @@
 import {emitTo, listen} from '@tauri-apps/api/event';
 
-export type PlayerEvent = {type:string; gen:number; time:number; duration:number; rate:number; at:number; value:number};
+export type PlayerEvent = {type:string; gen:number; buffered:number; time:number; duration:number; rate:number; at:number; value:number};
 
 // A fresh channel per mount/attempt, never shared storage or a workspace name.
 export function nativePlayer(receive:(event:PlayerEvent)=>void) {
@@ -8,11 +8,26 @@ export function nativePlayer(receive:(event:PlayerEvent)=>void) {
   const channel = new BroadcastChannel('tg-player-' + id);
   const command = (action:string) => emitTo('main','player-window',[action,id]);
   let disposed = false, ready = false, pinned = false;
-  const send = (data:object) => { if (!disposed) channel.postMessage(data); };
+  let seekId = 0, source = -1;
+  const send = (data:object) => {
+    if (disposed) return;
+    if ('reset' in data) source = -1;
+    if ('src' in data && 'gen' in data && typeof data.gen === 'number') {
+      source = data.gen;
+      seekId = 0;
+    }
+    channel.postMessage('seek' in data ? {...data, seekId: ++seekId} : data);
+  };
   const finished = () => { if (!disposed) receive({type:'closed'} as PlayerEvent); };
   const timer = window.setTimeout(finished, 10000);
   channel.onmessage = ({data}) => {
     if (disposed) return;
+    // Opposite directions on the channel can cross during a seek or source change.
+    if (data.type === 'seek' && data.gen !== source) return;
+    if (data.type === 'playing' || data.type === 'buffer') {
+      if (source < 0 || data.gen !== source || data.seekId !== seekId) return;
+      if (!Number.isFinite(data.buffered) || data.buffered < 0) data.buffered = 0;
+    }
     if (data.type === 'ready') {
       clearTimeout(timer);
       if (ready) return finished(); // reload: revoke the old lease

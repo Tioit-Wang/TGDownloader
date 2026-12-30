@@ -50,7 +50,7 @@ case "$ext" in
     if [[ "$PLATFORM" == macos-x64 ]]; then arch=x86_64; fi
     for f in tg-downloader tdl-rust; do
       test -x "$bin/$f"
-      lipo -verify_arch "$arch" "$bin/$f"
+      lipo "$bin/$f" -verify_arch "$arch"
     done
     node scripts/probe-engine.mjs "$bin/tdl-rust"
     ;;

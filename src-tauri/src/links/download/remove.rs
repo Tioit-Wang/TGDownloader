@@ -1,3 +1,4 @@
+pub(crate) mod edges;
 use super::*;
 use rusqlite::params;
 use sha2::{Digest, Sha256};
@@ -5,35 +6,44 @@ use std::io::Read;
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 
 fn snapshot(db: &Store, user: i64, root: String, id: i64) -> Result<Value> {
-    // Count receipts globally, then add only completed references whose own
-    // receipt is missing. A repair copy is evidence of sharing, not ownership.
+    db.call(move |c| snapshot_in(c, user, &root, id))
+        .map_err(|_| "任务不存在或状态已变化")
+}
+fn snapshot_in(
+    c: &rusqlite::Connection,
+    user: i64,
+    root: &str,
+    id: i64,
+) -> crate::storage::Result<Value> {
+    // Never infer a receipt by media identity if the selected task lost its path.
     const QUERY: &str = "SELECT t.peer,t.message,t.media,t.state,t.bytes,r.path,r.digest,
         o.peer,o.message,o.media,o.relative,
-        (SELECT count(*) FROM receipts WHERE path=r.path COLLATE NOCASE) +
-        (SELECT count(*) FROM tasks a
-         WHERE a.rowid<>t.rowid AND a.state='completed'
-           AND (a.receipt_path=r.path COLLATE NOCASE OR
-                CASE WHEN json_valid(a.receipt_copy) THEN json_extract(a.receipt_copy,'$[0]') END=r.path COLLATE NOCASE)
-           AND NOT EXISTS(SELECT 1 FROM receipts b WHERE b.account=a.account
-             AND b.peer=CAST(a.peer AS TEXT) AND b.message=a.message AND b.media=a.media
-             AND b.path=r.path COLLATE NOCASE)),r.bytes
+        r.rowid,r.bytes,e.generation,t.attempt,t.receipt_copy,
+        EXISTS(SELECT 1 FROM catalog_completed v WHERE v.local_id=t.rowid),
+        (SELECT generation FROM login_generation), (SELECT epoch FROM catalog_roots WHERE account=t.account)
         FROM tasks t LEFT JOIN receipts r ON r.rowid=(SELECT rowid FROM receipts
           WHERE account=t.account AND peer=CAST(t.peer AS TEXT) AND message=t.message AND media=t.media
-          AND (t.receipt_path IS NULL OR path=t.receipt_path) ORDER BY finished DESC,rowid DESC LIMIT 1)
+          AND path=t.receipt_path LIMIT 1)
         LEFT JOIN file_owners o ON o.account=t.account AND o.path=r.path AND o.digest=r.digest
-        WHERE t.account=? AND t.root=? AND t.rowid=? AND t.state IN ('completed','removed')";
-    db.call(move |c| {
-        Ok(c.query_row(QUERY, params![user, root, id], |r| {
+        LEFT JOIN sharing_entities e ON e.account=r.account AND e.path=r.path AND e.digest=r.digest AND e.bytes=r.bytes
+        WHERE t.account=? AND t.root=? AND t.rowid=? AND t.account IN (SELECT id FROM active_accounts)
+          AND t.state IN ('completed','removed')
+          AND NOT EXISTS (SELECT 1 FROM workspace_roots w WHERE w.account=t.account AND w.root<>t.root)";
+    let mut row = c.query_row(QUERY, params![user, root, id], |r| {
             Ok(json!({
                 "id":id,"peer":r.get::<_,i64>(0)?.to_string(),"message":r.get::<_,i32>(1)?,
                 "media":r.get::<_,String>(2)?,"state":r.get::<_,String>(3)?,"size":r.get::<_,i64>(4)?,
                 "file":r.get::<_,Option<String>>(5)?,"digest":r.get::<_,Option<String>>(6)?,
                 "owner":{"peer":r.get::<_,Option<String>>(7)?,"message_id":r.get::<_,Option<i32>>(8)?,
                          "media_id":r.get::<_,Option<String>>(9)?,"path":r.get::<_,Option<String>>(10)?,"size":r.get::<_,i64>(4)?},
-                "refs":r.get::<_,i64>(11)?,"receipt_size":r.get::<_,Option<i64>>(12)?
+                "receiptId":r.get::<_,Option<i64>>(11)?,"receipt_size":r.get::<_,Option<i64>>(12)?,
+                "bound":r.get::<_,bool>(16)?,"login":r.get::<_,i64>(17)?,"epoch":r.get::<_,Option<i64>>(18)?,
+                "generation":r.get::<_,Option<i64>>(13)?,"attempt":r.get::<_,i64>(14)?,"copy":r.get::<_,Option<String>>(15)?
             }))
-        })?)
-    }).map_err(|_|"任务不存在或状态已变化")
+        })?;
+    let refs = edges::References::read(c)?;
+    row["refs"] = json!(row["file"].as_str().map_or(0, |p| refs.at(p).len()));
+    Ok(row)
 }
 fn hash_file(path: &Path) -> Result<String> {
     let mut file = std::fs::File::open(path).map_err(|_| "文件不可读")?;
@@ -96,23 +106,99 @@ fn check_file(row: &Value, root: &Path) -> Result<()> {
     }
     Ok(())
 }
+#[cfg(test)]
 fn finish(db: &Store, user: i64, root: String, row: Value, file: bool) -> Result<()> {
-    if !matches!(row["state"].as_str(), Some("completed" | "removed")) {
-        return Err("任务状态已变化，请刷新");
+    commit_removal(db, user, root, row, file, || Ok(()))
+}
+
+// Hold the writer reservation on a separate connection, leaving WAL readers
+// and the Store worker available while the engine checks ownership.
+fn commit_removal(
+    db: &Store,
+    user: i64,
+    root: String,
+    row: Value,
+    file: bool,
+    cleanup: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    const FAILED: &str = "记录更新失败，请核对文件与数据库";
+    let mut c = db
+        .call(|db| {
+            let path = db.path().ok_or(crate::storage::Error::UnsafeSqlite)?;
+            let c = rusqlite::Connection::open_with_flags(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )?;
+            c.busy_timeout(std::time::Duration::from_secs(5))?;
+            c.execute_batch(
+                "PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;",
+            )?;
+            Ok(c)
+        })
+        .map_err(|_| FAILED)?;
+    let tx = c
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| FAILED)?;
+    let id = row["id"].as_i64().ok_or(FAILED)?;
+    if snapshot_in(&tx, user, &root, id).ok().as_ref() != Some(&row)
+        || (file && (row["refs"] != 1 || row["generation"].is_null() || row["bound"] != true))
+    {
+        return Err(if file {
+            "文件引用已变化，请刷新"
+        } else {
+            "记录已变化，请刷新"
+        });
     }
-    db.call(move|c|{
- let tx=c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
- let id=row["id"].as_i64().ok_or(crate::storage::Error::StalePage)?;
- let changed=if file {
-  tx.execute("UPDATE tasks SET state='removed',reason='本地文件已删除' WHERE account=? AND root=? AND rowid=? AND state='completed' AND CAST(peer AS TEXT)=? AND message=? AND media=? AND bytes=?",params![user,root,id,row["peer"].as_str(),row["message"].as_i64(),row["media"].as_str(),row["size"].as_i64()])?
- }else{
-  tx.execute("DELETE FROM tasks WHERE account=? AND root=? AND rowid=? AND state=? AND CAST(peer AS TEXT)=? AND message=? AND media=? AND bytes=?",params![user,root,id,row["state"].as_str(),row["peer"].as_str(),row["message"].as_i64(),row["media"].as_str(),row["size"].as_i64()])?
- };
- if changed!=1{return Err(crate::storage::Error::StalePage)}
- tx.execute("DELETE FROM receipts WHERE account=? AND peer=? AND message=? AND media=? AND path=?",params![user,row["peer"].as_str(),row["message"].as_i64(),row["media"].as_str(),row["file"].as_str()])?;
- tx.execute("DELETE FROM file_owners WHERE account=? AND path=? COLLATE NOCASE AND NOT EXISTS(SELECT 1 FROM receipts r WHERE r.account=file_owners.account AND r.path=file_owners.path COLLATE NOCASE)",params![user,row["file"].as_str()])?;
- tx.commit()?;Ok(())
- }).map_err(|_|"记录更新失败，请核对文件与数据库")
+    stage(&tx, user, &root, id, &row, file).map_err(|_| FAILED)?;
+    if file {
+        if !edges::References::read(&tx)
+            .map_err(|_| FAILED)?
+            .at(row["file"].as_str().ok_or(FAILED)?)
+            .is_empty()
+        {
+            return Err("文件引用已变化，请刷新");
+        }
+        cleanup()?;
+    }
+    tx.commit().map_err(|_| FAILED)
+}
+
+fn stage(
+    tx: &rusqlite::Transaction<'_>,
+    user: i64,
+    root: &str,
+    id: i64,
+    row: &Value,
+    file: bool,
+) -> crate::storage::Result<()> {
+    let changed = if file {
+        tx.execute("UPDATE tasks SET state='removed',reason='本地文件已删除' WHERE account=? AND root=? AND rowid=? AND state='completed' AND CAST(peer AS TEXT)=? AND message=? AND media=? AND bytes=?",params![user,root,id,row["peer"].as_str(),row["message"].as_i64(),row["media"].as_str(),row["size"].as_i64()])?
+    } else {
+        tx.execute("DELETE FROM tasks WHERE account=? AND root=? AND rowid=? AND state=? AND CAST(peer AS TEXT)=? AND message=? AND media=? AND bytes=?",params![user,root,id,row["state"].as_str(),row["peer"].as_str(),row["message"].as_i64(),row["media"].as_str(),row["size"].as_i64()])?
+    };
+    if changed != 1 {
+        return Err(crate::storage::Error::StalePage);
+    }
+    if row["bound"] == true {
+        let detached = tx.execute(
+            "DELETE FROM receipts WHERE rowid=? AND account=? AND path=?",
+            params![row["receiptId"].as_i64(), user, row["file"].as_str()],
+        )?;
+        if detached != 1 {
+            return Err(crate::storage::Error::StalePage);
+        }
+        let path = row["file"]
+            .as_str()
+            .ok_or(crate::storage::Error::StalePage)?;
+        if edges::References::read(tx)?.at(path).is_empty() {
+            tx.execute(
+                "DELETE FROM file_owners WHERE account=? AND path=? AND digest=?",
+                params![user, path, row["digest"].as_str()],
+            )?;
+        }
+    }
+    Ok(())
 }
 struct Removal {
     user: i64,
@@ -134,8 +220,15 @@ fn remove_with<G>(
     cleanup: impl FnOnce(&mut G, &Value, &str) -> Result<()>,
 ) -> Result<bool> {
     let row = snapshot(db, user, root.clone(), id)?;
-    let prompt = if file {
+    let identity = if file {
         check_file(&row, Path::new(&root))?;
+        Some(crate::media::cleanup::identity(
+            row["file"].as_str().ok_or("缺少路径")?,
+        )?)
+    } else {
+        None
+    };
+    let prompt = if file {
         format!(
             "永久删除本地文件？不会移入回收站。\n{}\n将通过代理启动引擎核验归属，成功后从队列移除。",
             row["file"].as_str().ok_or("缺少路径")?
@@ -151,22 +244,20 @@ fn remove_with<G>(
     }
     // Keep the worker or profile lock alive through the database commit.
     let mut guard = acquire()?;
-    if snapshot(db, user, root.clone(), id)? != row {
-        return Err(if file {
-            "文件引用已变化，请刷新"
-        } else {
-            "记录已变化，请刷新"
-        });
-    }
-    if file {
+    commit_removal(db, user, root.clone(), row.clone(), file, || {
         check_file(&row, Path::new(&root))?;
+        if Some(crate::media::cleanup::identity(
+            row["file"].as_str().ok_or("缺少路径")?,
+        )?) != identity
+        {
+            return Err("文件身份已变化，请刷新");
+        }
         cleanup(
             &mut guard,
             &row["owner"],
             row["digest"].as_str().ok_or("缺少摘要")?,
-        )?;
-    }
-    finish(db, user, root, row, file)?;
+        )
+    })?;
     Ok(true)
 }
 
@@ -201,7 +292,9 @@ pub async fn remove_completed(
                 },
                 confirm,
                 || {
-                    let (worker, path, owner) = crate::workspace::connect(app.clone(), proxy)?;
+                    let (worker, path, owner) = crate::links::browse::standalone(|| {
+                        crate::workspace::connect(app.clone(), proxy)
+                    })?;
                     if owner != user as u64 || path != Path::new(&root) {
                         return Err("目录或账号已改变");
                     }
@@ -220,11 +313,13 @@ pub async fn remove_completed(
                 },
                 confirm,
                 || {
-                    crate::profile::Profile::acquire(
-                        &crate::workspace::data_dir(&app)?,
-                        std::num::NonZeroU64::MIN,
-                    )
-                    .map_err(|_| "账号正被使用")
+                    crate::links::browse::standalone(|| {
+                        crate::profile::Profile::acquire(
+                            &crate::workspace::data_dir(&app)?,
+                            std::num::NonZeroU64::MIN,
+                        )
+                        .map_err(|_| "账号正被使用")
+                    })
                 },
                 |_, _, _| Err("仅删除记录时不能删除文件"),
             )
@@ -263,7 +358,7 @@ mod tests {
         let canonical = file.canonicalize().unwrap();
         let path = canonical.to_str().unwrap().to_string();
         let digest = hash_file(&canonical).unwrap();
-        db.enqueue(
+        db.enqueue_legacy_fixture(
             1,
             directory.into(),
             vec![json!({"peer":peer,"message_id":message,"media_id":media,"size":content.len(),"path":name})],
@@ -297,7 +392,7 @@ mod tests {
         let path = file.canonicalize().unwrap();
         let digest = hash_file(&path).unwrap();
         for (peer, name) in [("-1", "first.jpg"), ("-2", "second.jpg")] {
-            db.enqueue(
+            db.enqueue_legacy_fixture(
                 1,
                 directory.clone(),
                 vec![
@@ -429,7 +524,7 @@ mod tests {
             b"abc",
             true,
         );
-        db.enqueue(
+        db.enqueue_legacy_fixture(
             2,
             directory.clone(),
             vec![json!({"peer":"-1","message_id":1,"media_id":"photo:77","size":3,"path":"shared.jpg"})],
@@ -565,10 +660,14 @@ mod tests {
         assert_eq!(rows[0]["state"], "waiting");
         assert_eq!(rows[0]["media_id"], "photo:77");
         let job = db.claim_next(1, directory).unwrap().unwrap();
+        let new_file = root.join(job.row["path"].as_str().unwrap());
+        assert!(!new_file.exists());
+        std::fs::write(&new_file, b"abc").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"abc");
         assert!(
             db.complete_job(
                 job,
-                json!({"file":path,"sha256":digest,"bytes":3,"reused":0,"ms":1,"owns_file":true})
+                json!({"file":new_file.canonicalize().unwrap(),"sha256":digest,"bytes":3,"reused":0,"ms":1,"owns_file":true})
             )
             .unwrap()
         );

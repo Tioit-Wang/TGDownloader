@@ -16,8 +16,10 @@ const js = assets.filter(f=>f.endsWith('.js')).map(read).join('\n');
 for(const cmd of commands) assert(js.includes(cmd),cmd);
 const markers = /mockJobs|mockTasks|demoTasks|fakeQueue|fixtureJobs|模拟任务|\d{7,12}:[\w-]{30,50}|["'][a-fA-F0-9]{32}["']|-----BEGIN (?:RSA |EC )?PRIVATE KEY-----/;
 const base = process.argv.includes('--isolated') ? 'isolated-demo' : 'target';
-for(const file of [...assets,`${base}/debug/tg-downloader.exe`,`${base}/engine/debug/tdl-rust.exe`]) {
+const engine = process.env.ENGINE_TARGET_DIR || `${base}/engine`;
+for(const file of [...assets,`${base}/debug/tg-downloader.exe`,`${engine}/debug/tdl-rust.exe`]) {
   const data = readFileSync(file);
   for(const encoding of ['utf8','utf16le']) assert(!markers.test(data.toString(encoding)),`review ${file} (${encoding})`);
-  console.log('PASS marker scan:',file);
+  console.log('PASS marker scan:',file.split(/[\\/]/).pop());
 }
+console.log('FIXTURE desktop views='+views.length+' commands='+commands.length+' assets='+assets.length+' binaries=2');

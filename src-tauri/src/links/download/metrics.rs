@@ -19,7 +19,8 @@ impl Meter {
             return;
         }
         let elapsed = now.saturating_sub(start);
-        if elapsed >= Duration::from_secs(1) {
+        // The engine reports roughly every 400 ms. Short clips may finish before a second.
+        if elapsed >= Duration::from_millis(350) {
             self.rate = ((bytes - base) as f64 / elapsed.as_secs_f64()) as u64;
             self.baseline = Some((now, bytes));
         }
@@ -45,4 +46,14 @@ fn resume_excludes_reused_bytes_and_retry_resets_rate() {
     let mut p = json!({"bytes":10300,"total":10501});
     meter.update(&mut p, Duration::from_secs(14));
     assert!(p.get("eta").is_none());
+}
+
+#[test]
+fn short_clip_reports_before_one_second() {
+    let mut meter = Meter::default();
+    meter.update(&mut json!({"bytes":128000}), Duration::ZERO);
+    let mut p = json!({"bytes":328000,"total":1000000});
+    meter.update(&mut p, Duration::from_millis(400));
+    assert_eq!(p["bps"], 500000);
+    assert_eq!(p["eta"], 2);
 }

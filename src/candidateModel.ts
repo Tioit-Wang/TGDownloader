@@ -11,6 +11,11 @@ export type Quality = 'any'|'480'|'720'|'1080'|'1440'|'2160';
 export type Orientation = 'any'|'landscape'|'portrait'|'square';
 export type Shape = 'landscape'|'portrait'|'square'|'unknown';
 export type StatusFilter = 'any'|'local'|'remote'|'watched'|'watching'|'unwatched';
+export const catalogStatuses = {
+  all:'全部状态', undownloaded:'未下载', downloading:'下载中', downloaded:'已下载',
+  favorite:'已收藏', similar:'疑似重复', unavailable:'远端不可用', missing:'本地文件缺失',
+} as const;
+export type CatalogStatusFilter = keyof typeof catalogStatuses;
 export type SourceFilter = 'any'|'multi'|'single';
 
 export type CandidateFilter = {
@@ -161,6 +166,12 @@ export function rowsAtIndices(rows: Row[], indices: number[]): Row[] {
 
 export function keyOf(row: Row): string {
   return JSON.stringify([row.peer, row.message_id, row.media_id, row.path, row.size]);
+}
+
+// A reading position follows the message slot through a replacement. Selection
+// and enqueue still use keyOf, which must not silently select a new version.
+export function readingKey(row: Row): string {
+  return row.catalog ? JSON.stringify([row.peer, row.message_id, row.catalog.item]) : keyOf(row);
 }
 
 function dimFrom(w: number | undefined, h: number | undefined): Dim | undefined {
@@ -334,7 +345,7 @@ export function matchesFilter(item: CandidateItem, filter: CandidateFilter, now:
   if (filter.status !== 'any') {
     const p = item.progress;
     if (filter.status === 'local' && !item.local) return false;
-    if (filter.status === 'remote' && item.local) return false;
+    if (filter.status === 'remote' && (item.local || item.row.catalog?.local === 'missing')) return false;
     if (filter.status === 'watched' && !(p >= 0.95)) return false;
     if (filter.status === 'watching' && !(p > 0 && p < 0.95)) return false;
     if (filter.status === 'unwatched' && p > 0) return false;

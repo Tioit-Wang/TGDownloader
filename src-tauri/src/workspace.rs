@@ -1,5 +1,6 @@
 use crate::{
     ipc::{Failure, Kind, Worker},
+    links::idle::meter::Receipt,
     login::executable,
     profile::Profile,
     storage::Store,
@@ -186,6 +187,11 @@ pub async fn pick_root(app: AppHandle, restore: Option<bool>) -> Result<Option<V
             canonical
         };
         let free = inspect(&root, &data)?;
+        // Serialize catalog epoch changes with publication of the selected root.
+        let workspace = app.state::<Workspace>();
+        let mut selected = workspace.0.lock().map_err(|_| "目录状态异常")?;
+        db.catalog_select_root(user, &root)
+            .map_err(|_| "切换资源索引目录失败")?;
         if restore != Some(true) {
             let path = root.to_str().ok_or("目录无效")?.to_owned();
             db.call(move |c| {
@@ -198,10 +204,11 @@ pub async fn pick_root(app: AppHandle, restore: Option<bool>) -> Result<Option<V
             .map_err(|_| "保存媒体目录失败")?;
         }
         let result = json!({"path":root,"free":free});
-        *app.state::<Workspace>()
-            .0
-            .lock()
-            .map_err(|_| "目录状态异常")? = Some(root);
+        *selected = Some(root);
+        drop(selected);
+        if restore != Some(true) {
+            crate::links::discovery::watch::stop_all();
+        }
         Ok(Some(result))
     })
     .await
@@ -250,18 +257,37 @@ fn explain(f: Failure) -> &'static str {
     }
 }
 pub(crate) fn groups(worker: &mut Worker) -> Result<Vec<Value>> {
+    groups_guarded(worker, || Ok(()), |_| {})
+}
+fn groups_guarded(
+    worker: &mut Worker,
+    mut check: impl FnMut() -> Result<()>,
+    mut received: impl FnMut(Receipt),
+) -> Result<Vec<Value>> {
     let mut rows = Vec::new();
     let mut cursor = None::<String>;
     let mut cursors = HashSet::new();
     let mut seen = HashSet::new();
     loop {
+        check()?;
         let id = worker
             .send(
                 json!({"method":"dialogs","cursor":cursor,"limit":100}),
                 Duration::from_secs(90),
             )
             .map_err(explain)?;
-        let frame = worker.receive().map_err(explain)?;
+        let result = worker.receive().map_err(explain);
+        // Account::dialogs refreshes the entire snapshot on cursor=None.
+        // Slices (including stale-cursor errors) never perform a second RPC.
+        if cursor.is_none() {
+            let data = result
+                .as_ref()
+                .ok()
+                .filter(|f| f.id == id && f.kind == Kind::Result)
+                .map(|f| &f.data);
+            received(Receipt::dialogs(data));
+        }
+        let frame = result?;
         if frame.id != id || frame.kind != Kind::Result {
             if frame.id == id
                 && frame.kind == Kind::Error
@@ -300,10 +326,39 @@ pub(crate) fn groups(worker: &mut Worker) -> Result<Vec<Value>> {
     }
 }
 pub(crate) fn checked_groups(worker: &mut Worker, db: &Store, user: i64) -> Result<Vec<Value>> {
+    checked_groups_guarded(worker, db, user, || Ok(()), |_| {})
+}
+pub(crate) fn checked_groups_guarded(
+    worker: &mut Worker,
+    db: &Store,
+    user: i64,
+    check: impl FnMut() -> Result<()>,
+    mut received: impl FnMut(u64),
+) -> Result<Vec<Value>> {
+    // Compatibility for untyped guards: this is a budget, NOT throughput.
+    checked_groups_metered(worker, db, user, check, |r| received(r.budget()))
+}
+pub(crate) fn checked_groups_metered(
+    worker: &mut Worker,
+    db: &Store,
+    user: i64,
+    mut check: impl FnMut() -> Result<()>,
+    received: impl FnMut(Receipt),
+) -> Result<Vec<Value>> {
     if db.cooling(user).map_err(|_| "冷却状态异常")? {
         return Err("平台等待尚未结束");
     }
-    let result = groups(worker);
+    let result = groups_guarded(
+        worker,
+        || {
+            check()?;
+            if db.cooling(user).map_err(|_| "冷却状态异常")? {
+                return Err("平台等待尚未结束");
+            }
+            Ok(())
+        },
+        received,
+    );
     crate::links::enforce_wait(db, user, worker, result)
 }
 
@@ -353,7 +408,9 @@ pub(crate) fn connect_tuned(
     let (user, binding) = owner(&data)?.ok_or("请先登录")?;
     let profile = Profile::acquire(&data, std::num::NonZeroU64::MIN)
         .map_err(|_| crate::storage::subscriptions::PROFILE_BUSY)?;
-    let profile = profile.tuned(tuning);
+    let profile = profile
+        .tuned(tuning)
+        .with_reserve(&Store::open(&data.join("tasks.db")).map_err(|_| "读取安全预留失败")?)?;
     let worker = Worker::start(
         profile,
         &executable()?,
@@ -436,6 +493,7 @@ pub async fn list_groups(app: AppHandle, proxy: String) -> Result<Value> {
         if db.cooling(account).map_err(|_| "冷却状态异常")? {
             return Err("平台等待尚未结束");
         }
+        let _permit = crate::storage::dispatch::direct(0, crate::storage::dispatch::Work::Updates)?;
         crate::links::browse::with_desktop_worker(&app, proxy, |worker, user| {
             if user != account as u64 {
                 return Err("账号已变更");

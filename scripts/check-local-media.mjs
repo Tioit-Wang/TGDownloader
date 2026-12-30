@@ -19,6 +19,22 @@ async function fixture(reload) {
   const scope = JSON.stringify(['42','test-root']);
   const store = collectionStoreFor(scope);
   const check = (ok, msg) => { if (!ok) throw Error(msg); };
+  const {configurePreviewStore} = await import('/src/previewStore.ts');
+  const warnings = [], reads = [], writes = [];
+  const frameKey = id=>'local-video-v1:'+String(id).repeat(64);
+  // Leave desktop.previewCache intact. Only the native side is simulated;
+  // sessionStorage lasts across real page navigations in this throwaway tab.
+  window.__TAURI_INTERNALS__ = {invoke:async (command,{account,root,key,value})=>{
+    check(command==='preview_cache' && JSON.stringify([account,root])===scope,'unexpected frame IPC');
+    check(key.peer==='local' && key.category==='cover' && key.variant==='jpeg','bad frame identity');
+    const id = JSON.stringify([account,key]);
+    if(value!==undefined){
+      check(/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(value),'invalid frame');
+      writes.push(key.resource);sessionStorage.setItem(id,value);
+    }else reads.push(key.resource);
+    return sessionStorage.getItem(id);
+  }};
+  const unregister = configurePreviewStore({account:'42',root:'test-root',onWarning:m=>warnings.push(m)});
   const wait = async (fn, msg) => {
     const end = Date.now()+4000;
     while (!fn()) { if (Date.now()>end) throw Error(msg+' '+document.body.innerText.slice(-300)); await new Promise(ok=>setTimeout(ok,20)); }
@@ -39,14 +55,17 @@ async function fixture(reload) {
       queries.push(f);
       return {rows:rows.filter(r=>!f.favorites||f.favoriteKeys.some(k=>k.join()===[r.peer,r.message,r.media_id].join())),more:false};
     },
-    videoUrl:()=>{ decode++;return 'synthetic'; },
+    videoUrl:id=>{ decode++;return String(id+revision); },
   });
-  // Exercise actual capture and IDB with deterministic decoded pixels, independent of GPU codecs.
+  // Exercise actual capture and preview IPC with deterministic decoded pixels, independent of GPU codecs.
   const create = document.createElement.bind(document);
   document.createElement = (name,...args)=>{
     if(name!=='video')return create(name,...args);
     const v=create('canvas');v.width=v.videoWidth=24;v.height=v.videoHeight=12;
-    v.getContext('2d').fillRect(0,0,24,12);v.pause=()=>{};v.load=()=>queueMicrotask(()=>v.onloadeddata?.());
+    v.pause=()=>{};v.load=()=>{
+      const ctx=v.getContext('2d');ctx.fillStyle=`rgb(${Number(v.src)*40},20,30)`;ctx.fillRect(0,0,24,12);
+      queueMicrotask(()=>v.onloadeddata?.());
+    };
     return v;
   };
   document.body.replaceChildren();
@@ -56,10 +75,18 @@ async function fixture(reload) {
   const ready = () => document.querySelectorAll('.media-thumb-img').length===2;
   show('library');await wait(ready,'library covers');
   check(store.persistent,'IDB unavailable');
+  const frames=new Map();
+  for(const {id} of rows){
+    const frame = await cache(frameKey(id));
+    check(frame && frame===$(`.media-card[data-id="${id}"] .media-thumb-img`).src,'frame was not saved');
+    check(reads.filter(k=>k===frameKey(id)).length>=2,'library skipped frame lookup');
+    frames.set(id,frame);
+  }
+  check(frames.get(1)!==frames.get(2),'distinct media shared a frame');
   if(!reload){
     check(imports===1 && store.favorite(row),'SQLite migration');
     check(decode===2,'cold cache did not decode');
-    check(await cache('local-video-v1:'+'2'.repeat(64)),'frame was not saved');
+    check(writes.length===2 && rows.every(({id})=>writes.includes(frameKey(id))),'cold frame writes');
     $('.media-card[data-id="2"] .media-star').click();await wait(()=>!store.favorite(row),'single unstar');
     for (const input of document.querySelectorAll('.media-pick-input')) input.click();
     await wait(()=>$('.media-sel-fav'),'selection');$('.media-sel-fav').click();
@@ -71,31 +98,39 @@ async function fixture(reload) {
     store.setHistoryEnabled(false);await store.flush();
   }else{
     check(!imports && !store.favorite(row) && store.favoriteKeys.length===1,'legacy favorite resurrected');
-    check(!decode,'warm cache decoded');
+    check(!decode && !writes.length,'warm cache decoded or rewritten');
     const sibling=collectionStoreFor(JSON.stringify(['42','other']));await sibling.load();
     check(!sibling.historyEnabled && sibling.position(row)===25,'history was not persisted');
     const shared=sibling.history[0].row;
     check(!shared.path && !shared.localId && !shared.imageUrl,'cross-directory capability');
-    show('watched');await wait(()=>$('.collection-thumb img[src]'),'history cover');check(!decode,'history ignored cache');
+    show('watched');await wait(()=>$('.collection-thumb img[src]'),'history cover');check(!decode && !writes.length,'history ignored cache');
     revision=3;
     check((await startLocalVideoCover(scope,row,cache).promise)?.status==='ready' && decode===1,'changed file did not decode');
+    const changed=await cache(frameKey(5));
+    check(writes.length===1 && writes[0]===frameKey(5) && await cache(frameKey(2))===frames.get(2) && changed && changed!==frames.get(2),'revision overwrote old frame');
     allowed=false;
+    const beforeDenied=reads.length;
     check((await startLocalVideoCover(scope,row,cache).promise)?.status==='error' && decode===1,'unauthorized cache hit');
+    check(reads.length===beforeDenied,'unauthorized IPC');
     allowed=true;
     const late=startLocalVideoCover(scope,row,async key=>{allowed=false;return cache(key);});
-    check((await late.promise)?.status==='error','authorization change during IDB read');
+    check((await late.promise)?.status==='error' && decode===1 && reads.length===beforeDenied+1,'authorization change during cache read');
     allowed=true;
     const cancelled=startLocalVideoCover(scope,row,cache);cancelled.cancel();check(await cancelled.promise===null,'cancelled hit');
+    check(writes.length===1 && decode===1 && reads.length===beforeDenied+1,'cancelled or denied operation accessed frames');
   }
-  root.unmount();return {decode,imports};
+  root.unmount();unregister();
+  const count=reads.length;
+  check(!await cache(frameKey(2)) && reads.length===count && !warnings.length,'revoked workspace or warning');
+  return {decode,imports,reads:count,writes:writes.length,revoked:true};
 }
 
 const exe=['C:/Program Files/Google/Chrome/Application/chrome.exe','C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'].find(existsSync);
 assert(exe,'Chrome/Edge required');
 const profile=mkdtempSync(join(process.env.PI_SCRATCH_DIR||tmpdir(),'local-media-'));
-const server=await createServer({configFile:false,optimizeDeps:{entries:['src/main.tsx']},server:{host:'127.0.0.1',port:0,watch:null,hmr:false}});
+const server=await createServer({configFile:false,envDir:false,optimizeDeps:{entries:['src/main.tsx']},server:{host:'127.0.0.1',port:0,watch:null,hmr:false}});
 await server.listen();
-const browser=spawn(exe,['--headless=new','--disable-background-networking','--no-first-run','--disable-extensions','--remote-debugging-port=0',`--user-data-dir=${profile}`,'about:blank'],{stdio:['ignore','ignore','pipe']});
+const browser=spawn(exe,['--headless=new','--disable-background-networking','--disable-sync','--disable-component-update','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1','--no-first-run','--disable-extensions','--remote-debugging-port=0',`--user-data-dir=${profile}`,'about:blank'],{stdio:['ignore','ignore','pipe']});
 const deadline=setTimeout(()=>browser.kill(),30000);
 let ws;
 try{
@@ -104,12 +139,14 @@ try{
   ws=new WebSocket(page.webSocketDebuggerUrl);await once(ws,'open');let sequence=0;
   const send=(method,params={})=>new Promise((ok,fail)=>{const id=++sequence;function receive(e){const msg=JSON.parse(e.data);if(msg.id!==id)return;ws.removeEventListener('message',receive);if(msg.error)fail(Error(msg.error.message));else ok(msg.result);}ws.addEventListener('message',receive);ws.send(JSON.stringify({id,method,params}));});
   await send('Page.enable');
+  console.log('Browser', (await send('Browser.getVersion')).product);
   for(const reload of [false,true]){
     const loaded=new Promise(ok=>{function receive(e){if(JSON.parse(e.data).method==='Page.loadEventFired'){ws.removeEventListener('message',receive);ok();}}ws.addEventListener('message',receive);});
     await send('Page.navigate',{url:server.resolvedUrls.local[0]+`src/desktop.ts?raw&reload=${reload}`});await loaded;
     const result=await send('Runtime.evaluate',{awaitPromise:true,userGesture:true,returnByValue:true,expression:`(${fixture.toString()})(${reload})`});
     assert(!result.exceptionDetails,result.exceptionDetails?.exception?.description||'browser error');
     console.log('PASS synthetic local media',reload?'reload':'cold',result.result.value);
+    console.log('UI_ASSERT '+JSON.stringify({reload,...result.result.value}));
   }
 }finally{
   clearTimeout(deadline);if(ws?.readyState===1)ws.send(JSON.stringify({id:9999,method:'Browser.close'}));else browser.kill();

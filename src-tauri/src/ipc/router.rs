@@ -39,7 +39,7 @@ impl Inbox {
 #[derive(Default)]
 struct Routes {
     seq: u64,
-    active: BTreeMap<u64, Inbox>,
+    active: BTreeMap<u64, (Inbox, crate::journal::Event, Instant)>,
     failure: Option<Failure>,
 }
 #[derive(Clone, Default)]
@@ -63,9 +63,12 @@ impl Router {
             return Err(Failure::Busy);
         }
         let id = state.seq.checked_add(1).ok_or(Failure::Protocol)?;
+        let event = crate::journal::Event::command(&command);
         write(tx, json!({"v":2,"epoch":epoch,"id":id,"request":command}))?;
         state.seq = id;
-        state.active.insert(id, inbox.clone());
+        state
+            .active
+            .insert(id, (inbox.clone(), event, Instant::now()));
         Ok(id)
     }
 
@@ -78,7 +81,7 @@ impl Router {
             _ => return Err(Failure::Protocol),
         };
         let progress = kind == Kind::Progress;
-        let inbox = {
+        let (inbox, event, started) = {
             let mut state = self.0.lock().map_err(|_| Failure::Disconnected)?;
             if progress {
                 state.active.get(&id).cloned()
@@ -87,6 +90,12 @@ impl Router {
             }
             .ok_or(Failure::Protocol)?
         };
+        if !progress {
+            event.finish(
+                started,
+                (kind == Kind::Error).then(|| frame["data"].as_str().unwrap_or_default()),
+            );
+        }
         inbox.deliver(Event {
             id,
             kind,
@@ -100,7 +109,11 @@ impl Router {
                 return;
             }
             state.failure = Some(error.clone());
-            for (_, inbox) in std::mem::take(&mut state.active) {
+            if !state.active.is_empty() || error != Failure::Disconnected {
+                crate::journal::Event::Transport.failed(&error, 0);
+            }
+            for (_, (inbox, event, started)) in std::mem::take(&mut state.active) {
+                event.failed(&error, started.elapsed().as_millis());
                 let _ = inbox.tx.send(Err(error.clone()));
             }
         }

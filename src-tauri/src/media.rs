@@ -1,3 +1,6 @@
+pub mod cleanup;
+pub mod duplicates;
+pub mod save_copy;
 use crate::{links::download::context, storage::Store};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::{Connection, OpenFlags, params};
@@ -180,8 +183,13 @@ fn page(db: &Connection, user: i64, root: &str, f: &Value) -> Result<Value> {
     };
     let sql = format!("SELECT t.rowid,t.peer,t.message,t.relative,t.bytes,r.finished,{starred},t.duration_ms,t.media,r.path,r.digest FROM tasks t INDEXED BY library
  JOIN receipts r ON r.rowid=(SELECT rowid FROM receipts WHERE account=t.account AND peer=CAST(t.peer AS TEXT) AND message=t.message AND media=t.media AND (t.receipt_path IS NULL OR path=t.receipt_path) ORDER BY finished DESC,rowid DESC LIMIT 1)
- WHERE (?12 OR t.duration_ms BETWEEN ?13 AND ?14)
- AND t.account=?1 AND t.root=?2 AND t.state='completed' {by_id} AND {seek} AND r.finished BETWEEN ?4 AND ?5 AND t.bytes BETWEEN ?6 AND ?7 AND (?8 IS NULL OR t.peer=?8) AND (?9=0 OR ({starred})) AND (?10='' OR lower(substr(t.relative,-length(?10)-1))='.'||?10) AND (?11='' OR instr(lower(t.relative),lower(?11))>0 OR instr(CAST(t.message AS TEXT),?11)>0) {category} ORDER BY {order} LIMIT 61");
+ WHERE (?12 OR (t.duration_ms>0 AND t.duration_ms BETWEEN ?13 AND ?14))
+ AND t.account=?1 AND t.root=?2 AND t.state='completed' {by_id} AND {seek} AND r.finished BETWEEN ?4 AND ?5 AND t.bytes BETWEEN ?6 AND ?7 AND (?8 IS NULL OR t.peer=?8) AND (?9=0 OR ({starred})) AND (?10='' OR lower(substr(t.relative,-length(?10)-1))='.'||?10)
+ AND (?11='' OR instr(lower(t.relative),lower(?11))>0 OR instr(CAST(t.message AS TEXT),?11)>0
+      OR EXISTS (SELECT 1 FROM catalog_matched m JOIN catalog_display d ON d.resource=m.resource AND d.version=m.version
+                  WHERE m.local_id=t.rowid AND m.account=t.account AND m.task_root=t.root AND m.path=r.path AND m.digest=r.digest
+                    AND instr(lower(json_extract(d.metadata,'$.name')),lower(?11))>0))
+ {category} ORDER BY {order} LIMIT 61");
     let mut stmt = db.prepare(&sql).map_err(|_| "媒体索引异常")?;
     let anchor = if sort == "default" {
         upper(before)
@@ -235,8 +243,9 @@ fn page(db: &Connection, user: i64, root: &str, f: &Value) -> Result<Value> {
 #[tauri::command]
 pub async fn media_page(app: tauri::AppHandle, filter: Value) -> Result<Value> {
     tauri::async_runtime::spawn_blocking(move || {
-        let (_db, user, root) = context(&app)?;
-        page(
+        let (store, user, root) = context(&app)?;
+        duration::library_page(
+            &store,
             &reader(&crate::workspace::data_dir(&app)?.join("tasks.db"))?,
             user,
             &root,
@@ -377,7 +386,7 @@ fn render_thumb(path: &Path, digest: &str, desktop: bool) -> Result<String> {
     cache.push_back((cache_key, data.clone()));
     Ok(data)
 }
-fn open_media(file: &Path, folder: bool) -> Result<()> {
+pub(crate) fn open_media(file: &Path, folder: bool) -> Result<()> {
     let target = if folder {
         file.parent().ok_or("无法定位目录")?
     } else {
@@ -395,6 +404,7 @@ fn open_media(file: &Path, folder: bool) -> Result<()> {
 }
 #[tauri::command]
 pub async fn media_action(app: tauri::AppHandle, id: i64, action: String) -> Result<String> {
+    if !(1..(1_i64 << 51)).contains(&id) { return Err("无效的媒体记录"); }
     static DECODE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
     let _permit = if action == "thumb" {
         Some(DECODE.acquire().await.map_err(|_| "缩略图服务关闭")?)

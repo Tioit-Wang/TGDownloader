@@ -1,8 +1,11 @@
 pub mod bot;
+mod diagnostics;
 pub mod ipc;
+pub mod journal;
 pub mod links;
 pub mod login;
 pub mod media;
+pub mod network;
 mod notifications;
 pub mod profile;
 pub mod proxy;

@@ -49,6 +49,13 @@ fn reject_wrong_version_epoch_user_binding() {
         "missing:identity",
         "missing:cleanup",
         "missing:byte_pacing_unlimited_v1",
+        "missing:disk_reserve_v1",
+        "missing:catalog_review",
+        "missing:catalog_counts",
+        "missing:disk_reserve_live_v1",
+        "missing:playback_cap_v1",
+        "missing:photo_meter_v1",
+        "missing:discovery_hints_v1",
     ] {
         assert_eq!(open(mode).err(), Some(Failure::Protocol));
     }

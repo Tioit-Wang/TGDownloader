@@ -20,9 +20,14 @@ fn receipts_commit_during_scan_and_thumbnail_generation() {
  tx.execute("WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<100000) INSERT INTO tasks(account,peer,message,media,bytes,state,root,relative) SELECT 1,-77,i,'seed:'||i,10,'completed',?,'seed/'||i||'.jpg' FROM ids",[base])?;
  tx.execute_batch("INSERT INTO receipts(account,peer,message,media,path,bytes,digest,reused,elapsed_ms) SELECT account,CAST(peer AS TEXT),message,media,relative,bytes,printf('%064d',message),0,1 FROM tasks;")?;tx.commit()?;Ok(())}).unwrap();
     let rows=(1..=2).map(|id|{
- let name=format!("-10/{id}_photo_{id}.jpg");std::fs::write(root.join(&name),id.to_string().repeat(3)).unwrap();
+ let name=format!("-10/{id}_photo_{id}.jpg");
  json!({"peer":"-10","message_id":id,"media_id":format!("photo:{id}"),"size":3,"path":name})}).collect();
     store.enqueue(1, dir.clone(), rows).unwrap();
+    for id in 1..=2 {
+        let row=json!({"peer":"-10","message_id":id,"media_id":format!("photo:{id}"),"path":format!("-10/{id}_photo_{id}.jpg")});
+        let path=crate::storage::queue::allocated_path(1,&row,0).unwrap();
+        std::fs::write(root.join(path),id.to_string().repeat(3)).unwrap();
+    }
     let png = root.join("generated.png");
     let pages = AtomicUsize::new(0);
     let covers = AtomicUsize::new(0);
