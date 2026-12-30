@@ -224,7 +224,8 @@ fn retryable(error: &str) -> bool {`],
                         reader.read(at, count).await
                     };
                     let Some(media) = sparse else { return remote(offset, len).await; };
-                    let parts = media.lookup(&self.preview_dir, offset, len).await;
+                    let _guards = self.download_window.claim(media, offset, len).await;
+                    let parts = self.download_window.lookup(media, &self.preview_dir, offset, len).await;
                     self.user.pool.check_session()?;
                     let bytes = super::sparse::assemble(parts, offset, len, remote).await?;
                     if bytes.len() == len {
@@ -339,7 +340,7 @@ mod poster;`],
     Dialogs { cursor: Option<String>, limit: usize },
     CatalogReview { peer: String, ids: Vec<i32> },
     CatalogCounts { peer: String },
-    VideoPart { peer: String, message_id: i32, media_id: String, size: u64, offset: u64 },
+    VideoPart { peer: String, message_id: i32, media_id: String, size: u64, offset: u64, #[serde(default)] sequential: bool },
     MediaCover { peer: String, message_id: i32, media_id: String, size: u64, #[serde(default)] photo: Option<tdl_rust::telegram::photo::Request> },`],
     ['Query::Identity => json!(user.me.chat),',`Query::Identity => {
                 use base64::Engine;
@@ -379,7 +380,7 @@ mod poster;`],
   modify('src/ipc/mod.rs', [
     ['async fn read(&self, query: Query) -> Result<Value> {', 'async fn read(&self, id: u64, query: Query) -> Result<Value> {'],
     ['result=self.read(q)=>result,', 'result=self.read(id, q)=>result,'],
-    [`            Query::Dialogs { cursor, limit } => user.dialogs(cursor.as_deref(), limit).await?,`, `            Query::Dialogs { cursor, limit } => user.dialogs(cursor.as_deref(), limit).await?,\n            Query::VideoPart { peer, message_id, media_id, size, offset } => {\n                video_part::read(self, id, &peer, message_id, &media_id, size, offset).await?\n            }\n            Query::MediaCover { peer, message_id, media_id, size, photo } => {\n                media_cover::read(self, id, &peer, message_id, &media_id, size, photo).await?\n            }`],
+    [`            Query::Dialogs { cursor, limit } => user.dialogs(cursor.as_deref(), limit).await?,`, `            Query::Dialogs { cursor, limit } => user.dialogs(cursor.as_deref(), limit).await?,\n            Query::VideoPart { peer, message_id, media_id, size, offset, sequential } => {\n                tokio::time::timeout(Duration::from_secs(34), video_part::read(self, id, &peer, message_id, &media_id, size, offset, sequential)).await.map_err(|_| "rpc_timeout")??\n            }\n            Query::MediaCover { peer, message_id, media_id, size, photo } => {\n                media_cover::read(self, id, &peer, message_id, &media_id, size, photo).await?\n            }`],
   ]);
   modify('src/ipc/wire.rs', [['    "cleanup",', `    "cleanup",\n    "video_part",\n    "media_cover",\n    "photo_meter_v1",`]]);
   writeFileSync(join(build,'src/ipc/mod.rs'),`\n#[test]
@@ -389,7 +390,7 @@ fn preview_and_metadata_fit_alongside_four_downloads() {
     let mut pending = Vec::new();
     for id in 1..=4 { pending.push(activity.admit(id, &download).unwrap()); }
     assert!(activity.admit(5, &download).is_none());
-    let video = Command::Read(Query::VideoPart {peer:"-1".into(), message_id:1, media_id:"document:7".into(), size:12, offset:0});
+    let video = Command::Read(Query::VideoPart {peer:"-1".into(), message_id:1, media_id:"document:7".into(), size:12, offset:0, sequential:false});
     pending.push(activity.admit(6, &video).unwrap());
     pending.push(activity.admit(7, &Command::Read(Query::Identity)).unwrap());
     assert_eq!(activity.status()["active_downloads"], 4);

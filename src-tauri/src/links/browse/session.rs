@@ -209,9 +209,47 @@ impl<'a> ReadGuard<'a> {
             return Err(NETWORK);
         }
         let context = state.acquired.take().ok_or(CHANGED)?;
-        let tuning = context.applied(owner, root, proxy)?;
+        context.applied(owner, root, proxy)?;
+        Self::pin(session, &mut state, worker, context)
+    }
+
+    // Playback already owns a validated transport. Pin it while SESSION is
+    // unlocked, without consuming a concurrent metadata acquisition snapshot.
+    pub(super) fn playback(
+        session: &'a Mutex<Session>,
+        state: &mut Session,
+        id: i64,
+    ) -> Result<(Self, Worker)> {
+        state.allowed()?;
+        let player = state
+            .player
+            .as_ref()
+            .filter(|p| p.id == id)
+            .ok_or(CHANGED)?;
+        let worker = player
+            .worker
+            .as_ref()
+            .filter(|w| w.connected())
+            .ok_or(NETWORK)?
+            .fork();
+        let context = Context::new(player.owner, &player.root, &player.proxy, player.tuning);
+        let guard = Self::pin(session, state, &worker, context)?;
+        Ok((guard, worker))
+    }
+
+    fn pin(
+        session: &'a Mutex<Session>,
+        state: &mut Session,
+        worker: &Worker,
+        context: Context,
+    ) -> Result<Self> {
         if let Some((client, count)) = &mut state.readers {
-            if client.context.applied(owner, root, proxy)? != tuning || !client.worker.connected() {
+            if client
+                .context
+                .applied(context.owner, &context.root, &context.proxy)?
+                != context.tuning
+                || !client.worker.connected()
+            {
                 return Err(CHANGED);
             }
             *count += 1;

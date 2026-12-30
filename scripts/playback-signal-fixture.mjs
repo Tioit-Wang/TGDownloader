@@ -4,7 +4,7 @@ import MediaHost from '../src/MediaHost';
 import IdleLimit from '../src/IdleLimit';
 import {useMedia} from '../src/mediaContext';
 import {desktop} from '../src/desktop';
-import {startSignal, bufferedAhead} from '../src/playbackSignal';
+import {startSignal, bufferedAhead, bufferedSpans} from '../src/playbackSignal';
 
 const trace = [], samples = [], calls = [], saves = [];
 const $ = selector => document.querySelector(selector);
@@ -48,6 +48,8 @@ window.exercisePlayback = async () => {
     check('A1 Web IPC', samples.length, 0);
     window.isTauri = true;
     check('A2 spans + gap + boundary', [4,14,20,30,42].map(currentTime=>bufferedAhead({buffered:ranges,currentTime})), [10,0,0,10,0]);
+    check('A2 merged + clamped spans', bufferedSpans({buffered:{length:3,start:i=>[0,10,60][i],end:i=>[10,25,130][i]}},120), [{start:0,end:25},{start:60,end:120}]);
+    check('A2 empty spans for broken ranges', bufferedSpans({buffered:{length:1,start:()=>NaN,end:()=>NaN}},120), []);
     const opens = [], released = [];
     desktop.stream = async (_proxy,_row,close) => {
       if (close) { released.push(close); return 0; }

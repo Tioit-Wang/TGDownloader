@@ -96,7 +96,7 @@ function Editor({account,root}:Props){
   <div className="ps-line"><strong>预览缓存</strong>
    <button className="plain" type="button" disabled={!!busy} onClick={()=>void run('refresh')}>刷新占用</button>
   </div>
-  <p>图片预览和视频封面不限制容量，不自动清理。取消跟踪后仍保留缓存。每个卷单独预留空间，默认 5 GiB，不是缓存配额。</p>
+  <p>图片、封面和视频播放的磁盘缓存默认不限容量、不过期。播放与下载共享最多 2 GiB 内存缓存，按需占用。每个卷单独预留安全空间，默认 5 GiB，不是缓存配额。</p>
   {usage&&<>
    <div className="ps-path">可迁移的预览目录：{usage.directory}</div>
    {(usage.blocked||usage.warning)&&<div role="alert" className="ps-space" data-blocked={usage.blocked}>

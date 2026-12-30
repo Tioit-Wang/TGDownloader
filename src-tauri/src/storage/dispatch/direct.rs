@@ -164,7 +164,7 @@ fn acquire(
     {
         return Err(STALE);
     }
-    if request.work == Work::Interact {
+    if matches!(request.work, Work::Interact | Work::Playback) {
         d.activity(Instant::now())
     }
     if request.work.idle() && !d.idle_admissible(request.work, Instant::now()) {

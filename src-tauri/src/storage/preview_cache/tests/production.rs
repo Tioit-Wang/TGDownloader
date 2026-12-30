@@ -138,6 +138,14 @@ fn a5_slot_metadata_requires_matching_file_and_rejects_destructive_scopes() {
     assert_eq!(c.usage().unwrap().rows[0].peer, "unassigned");
     fs::remove_file(&path).unwrap();
     assert_eq!(c.usage().unwrap().total, 0);
+    let blocks = dir.join(".preview-v2");
+    fs::create_dir(&blocks).unwrap();
+    fs::write(blocks.join(h), &bytes).unwrap();
+    fs::write(blocks.join("0".repeat(64)), &bytes).unwrap();
+    fs::write(blocks.join(format!("{h}.pending")), &bytes).unwrap();
+    let usage = c.usage().unwrap();
+    assert_eq!(usage.playback, bytes.len() as u64);
+    assert_eq!(usage.rows[0].peer, "-2");
     println!(
         "FIXTURE slot_bytes={} managed=0->5->0 busy_slot_unchanged=true collision=unassigned missing=0",
         bytes.len()

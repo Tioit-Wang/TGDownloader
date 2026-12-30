@@ -88,10 +88,13 @@ export default async function nativeBuffer() {
       segments.push((await take('playing',mark)).buffered);
     }
     check(segments.join()==='3,0,0,20','discontinuous ranges '+segments);
+    const track = seek.style.getPropertyValue('--track');
+    check((track.match(/linear-gradient/g)||[]).length===3 && track.includes('31.25%') && track.includes('62.5%') && CSS.supports('background',track),'detached segmented track');
     mark = events.length;
     bridge.send({reset:true});
     inject.postMessage({type:'buffer',gen:2,seekId:0,buffered:999});
     await sleep(1100);
+    check(!seek.style.getPropertyValue('--track'),'reset clears detached track');
     check(!events.slice(mark).some(fresh) && !events.some(e=>e.buffered===999),'stale/reset signal');
     return {firstMs,pcm:[first,pulse,resumed].map(e=>+e.buffered.toFixed(2)),segments,dragProtected:true,waitingProtected:true,staleRejected:true};
   } finally {

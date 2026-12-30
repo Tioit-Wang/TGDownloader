@@ -38,6 +38,7 @@ pub enum Priority {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Work {
     Interact,
+    Playback,
     Screen,
     Cover(u64),
     Water,
@@ -54,7 +55,7 @@ impl Work {
     pub fn priority(self) -> Priority {
         use Work::*;
         match self {
-            Interact => Priority::P0,
+            Interact | Playback => Priority::P0,
             Screen | Cover(_) => Priority::P1,
             Water => Priority::P2,
             Updates | Discovery => Priority::P3,

@@ -9,6 +9,7 @@
  * - 间距：4/8 节奏；控件 34px（小屏 30px），主播放钮 38px 圆形，圆角 10/14/16/18px。
  * - 动效：仅承载状态变化——120–200ms cubic-bezier(.2,.8,.2,1) 的悬停/按下/菜单/弹层；
  *   列表项 16ms 递增入场（上限 12 项）；全屏 2.8s 无操作淡出标题栏与控制栏；prefers-reduced-motion 下全部关闭（加载指示除外）。
+ * - 进度条：轨道底色 = 未加载；亮色分段 = 真实 video.buffered 区间（可多段，空洞不补）；青绿 = 已播放 / 拖动预览；切换项、换源或拆源立即清空。
  * - Do：默认让焦点落在播放器窗口（tabIndex=-1）以承接键盘；弹层用 aria-haspopup/aria-checked，控件带 title + 快捷键提示；
  *   关闭、切源、暂停都先保存进度再断开视频源；浮动窗口几何始终约束在视口内。
  * - Don't：不覆盖全局 button/input 外观（全部限定在 .fp-root 与 .fp-* 类下）；不使用 transition:all；
@@ -529,7 +530,43 @@
   to { width: 100%; }
 }
 
-/* 进度 / 音量滑条：轨道用 CSS 变量绘制已播与缓冲范围 */
+/* 进度 / 音量滑条：进度轨道自绘三层——未加载底色、真实 buffered 分段、已播放强调色；
+   range 输入只保留滑块与键盘/拖动交互，原生轨道透明以便下方分段可见。 */
+.fp-seek-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 18px;
+}
+.fp-seek-track {
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  top: 50%;
+  height: 4px;
+  margin-top: -2px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, .18);
+  pointer-events: none;
+}
+.fp-mini-loaded,
+.fp-seek-loaded {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: rgba(226, 238, 247, .5);
+}
+.fp-seek-played {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  background: var(--fp-accent);
+}
+.fp-root .fp-seek-wrap:has(.fp-seek:disabled) .fp-seek-track { opacity: .45; }
 .fp-root input[type="range"].fp-seek,
 .fp-root input[type="range"].fp-vol {
   -webkit-appearance: none;
@@ -546,15 +583,8 @@
   cursor: pointer;
   accent-color: var(--fp-accent);
 }
-.fp-root input[type="range"].fp-seek { flex: 1 1 auto; width: 100%; }
-.fp-root input[type="range"].fp-seek::-webkit-slider-runnable-track {
-  height: 4px;
-  border-radius: 2px;
-  background: linear-gradient(to right,
-    var(--fp-accent) 0 var(--fp-played, 0%),
-    rgba(255, 255, 255, .32) var(--fp-played, 0%) var(--fp-buf, 0%),
-    rgba(255, 255, 255, .16) var(--fp-buf, 0%) 100%);
-}
+.fp-root input[type="range"].fp-seek { position: relative; z-index: 1; flex: none; width: 100%; }
+.fp-root input[type="range"].fp-seek::-webkit-slider-runnable-track { height: 4px; border-radius: 2px; background: transparent; }
 .fp-root input[type="range"].fp-seek::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;
@@ -590,8 +620,8 @@
   background: #fff;
   box-shadow: 0 1px 4px rgba(0, 0, 0, .5);
 }
-.fp-root input[type="range"].fp-seek::-moz-range-track { height: 4px; border-radius: 2px; background: rgba(255, 255, 255, .16); }
-.fp-root input[type="range"].fp-seek::-moz-range-progress { height: 4px; border-radius: 2px; background: var(--fp-accent); }
+.fp-root input[type="range"].fp-seek::-moz-range-track { height: 4px; border-radius: 2px; background: transparent; }
+.fp-root input[type="range"].fp-seek::-moz-range-progress { height: 4px; border-radius: 2px; background: transparent; }
 .fp-root input[type="range"].fp-seek::-moz-range-thumb { width: 12px; height: 12px; border: 0; border-radius: 50%; background: #fff; }
 .fp-root input[type="range"].fp-vol::-moz-range-track { height: 3px; border-radius: 2px; background: rgba(255, 255, 255, .22); }
 .fp-root input[type="range"].fp-vol::-moz-range-progress { height: 3px; border-radius: 2px; background: var(--fp-accent); }

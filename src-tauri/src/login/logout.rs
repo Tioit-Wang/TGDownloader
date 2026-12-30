@@ -406,6 +406,19 @@ fn logout_switch_restart_and_rebind() {
         "grammers-salts.dpapi",
         ".preview-v1-1ff",
     ];
+    let blocks = dir.join(".preview-v2");
+    use std::fs;
+    fs::create_dir(&blocks).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&blocks, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    tests::write(blocks.join("a".repeat(64)), b"sealed");
+    tests::write(
+        blocks.join(format!("{}.pending", "b".repeat(64))),
+        b"pending",
+    );
     for file in files.into_iter().chain(["grammers-cooldown-ms", "unknown"]) {
         tests::write(dir.join(file), b"fixture");
     }
@@ -420,6 +433,7 @@ fn logout_switch_restart_and_rebind() {
     drop(db);
     recover(data).unwrap();
     recover(data).unwrap();
+    assert!(!blocks.exists());
     for file in files {
         assert!(!dir.join(file).exists(), "{file}");
     }

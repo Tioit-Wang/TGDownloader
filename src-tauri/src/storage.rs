@@ -104,6 +104,10 @@ const MIGRATIONS: &[&str] = &[
     quota::LEDGER,
     access::QUEUE_SCHEMA,
     "ALTER TABLE pending_delivery ADD COLUMN token TEXT CHECK(token IS NULL OR length(token)=64);",
+    "CREATE TABLE preview_blocks(account INTEGER NOT NULL,peer INTEGER NOT NULL,
+        header BLOB NOT NULL CHECK(length(header)=32),PRIMARY KEY(account,header)) WITHOUT ROWID, STRICT;
+     INSERT OR IGNORE INTO preview_blocks SELECT account,peer,header FROM preview_slots;
+     DROP TABLE preview_slots;",
 ];
 pub mod access;
 pub mod sync_center;

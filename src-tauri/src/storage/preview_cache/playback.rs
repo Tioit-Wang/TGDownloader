@@ -1,4 +1,4 @@
-//! The engine owns these sealed slots. Observe identities, never copy payloads.
+//! Observe engine-owned sealed blocks by header, never copy payloads.
 use super::*;
 use serde_json::Value;
 
@@ -10,7 +10,7 @@ const PART: u64 = 128 * 1024;
 
 // Keep in sync with engine/sparse.rs Media::{new,block}. A successful stream
 // reply does NOT imply a successful best-effort slot write.
-fn identity(account: i64, row: &Value, offset: u64) -> Option<(i64, i64, Vec<u8>)> {
+fn identity(account: i64, row: &Value, offset: u64) -> Option<(i64, Vec<u8>)> {
     let peer = row["peer"].as_str()?.parse::<i64>().ok()?;
     let message = i32::try_from(row["message_id"].as_i64()?).ok()?;
     let document = row["media_id"]
@@ -37,25 +37,22 @@ fn identity(account: i64, row: &Value, offset: u64) -> Option<(i64, i64, Vec<u8>
         .chain_update(document.to_le_bytes())
         .chain_update(size.to_le_bytes())
         .finalize();
-    let base = u64::from_le_bytes(key[..8].try_into().ok()?);
-    let slot = base.wrapping_add(offset / PART) % 512;
     let header = Sha256::new()
         .chain_update(key)
         .chain_update(offset.to_le_bytes())
         .finalize();
-    Some((peer, slot as i64, header.to_vec()))
+    Some((peer, header.to_vec()))
 }
 
 pub(crate) fn observe_playback(db: &Store, account: i64, row: &Value, offset: u64) {
-    let Some((peer, slot, header)) = identity(account, row, offset) else {
+    let Some((peer, header)) = identity(account, row, offset) else {
         return;
     };
     let _ = db.call(move |c| {
         generation(c, account)?;
         c.execute(
-            "INSERT INTO preview_slots VALUES(?,?,?,?) ON CONFLICT(account,slot)
-            DO UPDATE SET peer=excluded.peer,header=excluded.header WHERE header<>excluded.header",
-            params![account, slot, peer, header],
+            "INSERT OR IGNORE INTO preview_blocks(account,peer,header) VALUES(?,?,?)",
+            params![account, peer, header],
         )?;
         Ok(())
     });
@@ -85,28 +82,17 @@ impl Cache {
                 _ => return Err(IO),
             }
         }
-        let slots = self.query(|db, id| {
-            let mut stmt =
-                db.prepare("SELECT slot,peer,header FROM preview_slots WHERE account=?")?;
+        let owners = self.query(|db, id| {
+            let mut stmt = db.prepare("SELECT header,peer FROM preview_blocks WHERE account=?")?;
             Ok(stmt
-                .query_map([id], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        (r.get::<_, i64>(1)?, r.get::<_, Vec<u8>>(2)?),
-                    ))
-                })?
+                .query_map([id], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)))?
                 .collect::<rusqlite::Result<HashMap<_, _>>>()?)
         })?;
         let mut groups = BTreeMap::new();
-        for slot in 0..512 {
-            let Some((header, bytes)) = inspect(&dir.join(format!(".preview-v1-{slot:03x}")))
-            else {
-                continue;
-            };
-            let peer = slots
-                .get(&slot)
-                .filter(|(_, h)| h.as_slice() == header)
-                .map_or_else(|| "unassigned".to_owned(), |(peer, _)| peer.to_string());
+        let mut record = |header: [u8; 32], bytes: u64| {
+            let peer = owners
+                .get(header.as_slice())
+                .map_or_else(|| "unassigned".to_owned(), i64::to_string);
             let row = groups.entry(peer.clone()).or_insert(manage::Row {
                 peer,
                 category: "playback".into(),
@@ -116,6 +102,34 @@ impl Cache {
             });
             row.bytes += bytes;
             row.count += 1;
+        };
+        for slot in 0..512 {
+            if let Some((header, bytes)) = inspect(&dir.join(format!(".preview-v1-{slot:03x}"))) {
+                record(header, bytes);
+            }
+        }
+        let blocks = dir.join(".preview-v2");
+        if blocks.try_exists().map_err(|_| IO)? {
+            if !blocks.symlink_metadata().map_err(|_| IO)?.is_dir()
+                || blocks.canonicalize().map_err(|_| IO)? != blocks
+            {
+                return Err(IO);
+            }
+            for entry in std::fs::read_dir(blocks).map_err(|_| IO)? {
+                let entry = entry.map_err(|_| IO)?;
+                let name = entry.file_name();
+                let Some(name) = name
+                    .to_str()
+                    .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                else {
+                    continue;
+                };
+                if let Some((header, bytes)) = inspect(&entry.path())
+                    && hex(&header) == name
+                {
+                    record(header, bytes);
+                }
+            }
         }
         self.query(|_, _| Ok(()))?;
         Ok(groups.into_values().collect())

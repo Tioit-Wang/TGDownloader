@@ -11,6 +11,29 @@ export function bufferedAhead(el: HTMLMediaElement) {
   } catch { /* TimeRanges may disappear while detaching. */ }
   return 0;
 }
+export type BufferedSpan = {start: number; end: number};
+
+// Real video.buffered ranges clamped to the known duration, sorted and merged
+// only when adjacent. Holes stay holes: nothing is invented to fill gaps or
+// the distance between currentTime and the next loaded range.
+export function bufferedSpans(el: {buffered: TimeRanges}, duration = 0): BufferedSpan[] {
+  const spans: BufferedSpan[] = [];
+  try {
+    const ranges = el.buffered;
+    const limit = Number.isFinite(duration) && duration > 0 ? duration : Infinity;
+    for (let i = 0; i < ranges.length; i++) {
+      const start = Math.max(0, ranges.start(i));
+      const end = Math.min(limit, ranges.end(i));
+      if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue;
+      const last = spans[spans.length - 1];
+      if (last && start <= last.end + 1e-3) last.end = Math.max(last.end, end);
+      else spans.push({start, end});
+    }
+    spans.sort((a, b) => a.start - b.start);
+  } catch { /* TimeRanges may disappear while detaching. */ }
+  return spans;
+}
+
 
 // Send immediately, never queue a protection event behind an outstanding heartbeat.
 // The receiver orders callbacks by seq and permanently retires ended sessions.

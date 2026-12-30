@@ -1,5 +1,5 @@
-//! Best-effort shared preview blocks in the private account workdir. A slot
-//! collision evicts an entry; neither its filename nor the clear index is trusted.
+//! Shared sealed preview blocks. V2 has no age or capacity eviction; V1 slots
+//! remain readable. Names are locators only, never proof of media identity.
 use super::video_part::PART;
 use crate::{Result, dpapi};
 use sha2::{Digest, Sha256};
@@ -10,10 +10,36 @@ use std::{
 };
 use tdl_rust::user::canonical;
 
-// Fixed names bound storage even across crashes and concurrent workers.
+// Only used to locate existing V1 records.
 const SLOTS: u64 = 512;
 const MAX_RECORD: u64 = PART + 4096;
 type Hits = Vec<(u64, Vec<u8>)>;
+
+fn cache_dir(dir: &Path, create: bool) -> Option<PathBuf> {
+    let path = dir.join(".preview-v2");
+    if create && !path.exists() {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        if let Err(e) = builder.create(&path)
+            && e.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return None;
+        }
+    }
+    let meta = path.symlink_metadata().ok()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return None;
+        }
+    }
+    meta.is_dir().then_some(path)
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Media {
@@ -44,18 +70,23 @@ impl Media {
         if offset >= self.size || !offset.is_multiple_of(PART) {
             return None;
         }
-        // Consecutive parts use consecutive slots instead of evicting each other.
-        let base = u64::from_le_bytes(self.key[..8].try_into().ok()?);
-        let slot = base.wrapping_add(offset / PART) % SLOTS;
+        let id = Sha256::new()
+            .chain_update(self.key)
+            .chain_update(offset.to_le_bytes())
+            .finalize();
         Some(Block {
-            path: dir.join(format!(".preview-v1-{slot:03x}")),
-            id: Sha256::new()
-                .chain_update(self.key)
-                .chain_update(offset.to_le_bytes())
-                .finalize()
-                .into(),
+            path: dir.join(".preview-v2").join(format!("{id:x}")),
+            id: id.into(),
             len: (self.size - offset).min(PART) as usize,
         })
+    }
+
+    fn legacy(&self, dir: &Path, offset: u64) -> Option<Block> {
+        let mut block = self.block(dir, offset)?;
+        let base = u64::from_le_bytes(self.key[..8].try_into().ok()?);
+        let slot = base.wrapping_add(offset / PART) % SLOTS;
+        block.path = dir.join(format!(".preview-v1-{slot:03x}"));
+        Some(block)
     }
 
     pub async fn store(self, dir: &Path, offset: u64, data: &[u8]) {
@@ -66,7 +97,12 @@ impl Media {
             return;
         }
         let data = data.to_vec();
-        let _ = tokio::task::spawn_blocking(move || block.write(&data)).await;
+        let dir = dir.to_owned();
+        let _ = tokio::task::spawn_blocking(move || {
+            cache_dir(&dir, true)?;
+            block.write(&data)
+        })
+        .await;
     }
 
     pub async fn lookup(self, dir: &Path, offset: u64, len: usize) -> Hits {
@@ -75,6 +111,7 @@ impl Media {
         };
         let dir = dir.to_owned();
         tokio::task::spawn_blocking(move || {
+            let current = cache_dir(&dir, false);
             (offset..end)
                 .step_by(PART as usize)
                 .filter_map(|at| {
@@ -82,7 +119,11 @@ impl Media {
                     if block.len as u64 > end - at {
                         return None;
                     }
-                    Some((at, block.read()?))
+                    let bytes = current
+                        .as_ref()
+                        .and_then(|_| block.read())
+                        .or_else(|| self.legacy(&dir, at)?.read())?;
+                    Some((at, bytes))
                 })
                 .collect()
         })
@@ -208,14 +249,89 @@ where
 }
 
 // Per-engine download -> playback handoff, after live source validation.
-// Keep up to 4 head blocks per media and a rolling window of recent data.
-type WindowBlock = ([u8; 32], u64, Vec<u8>);
+// One engine service per active account. Allocate only on demand and evict by
+// last access. Every entry holds at most PART bytes, including short tails.
+type Key = ([u8; 32], u64);
 #[derive(Default)]
-pub(super) struct DownloadWindow {
-    blocks: std::sync::Mutex<std::collections::VecDeque<WindowBlock>>,
+struct Memory {
+    clock: u64,
+    data: std::collections::HashMap<Key, (u64, Vec<u8>)>,
+    order: std::collections::BTreeMap<u64, Key>,
 }
 
+pub(super) struct DownloadWindow {
+    limit: usize,
+    blocks: std::sync::Mutex<Memory>,
+    gates: Box<[tokio::sync::Mutex<()>]>,
+}
+
+impl Default for DownloadWindow {
+    fn default() -> Self {
+        Self {
+            limit: ((2_u64 << 30) / PART) as usize,
+            blocks: Default::default(),
+            gates: (0..1024).map(|_| tokio::sync::Mutex::new(())).collect(),
+        }
+    }
+}
 impl DownloadWindow {
+    // Lock overlapping fills in a stable order; cancellation drops all guards.
+    pub async fn claim(
+        &self,
+        media: Media,
+        offset: u64,
+        len: usize,
+    ) -> Vec<tokio::sync::MutexGuard<'_, ()>> {
+        let base = u16::from_le_bytes([media.key[0], media.key[1]]) as usize;
+        let first = base + (offset / PART) as usize;
+        let count = (offset % PART + len as u64).div_ceil(PART) as usize;
+        let mut ids: Vec<_> = (0..count.min(self.gates.len()))
+            .map(|i| (first + i) % self.gates.len())
+            .collect();
+        ids.sort_unstable();
+        let mut guards = Vec::with_capacity(ids.len());
+        for id in ids {
+            guards.push(self.gates[id].lock().await);
+        }
+        guards
+    }
+
+    // A background transfer may be rate-limited for tens of seconds. Give it
+    // a short chance to publish, then recheck memory/disk before an urgent read.
+    pub async fn claim_preview(
+        &self,
+        media: Media,
+        offset: u64,
+        len: usize,
+    ) -> Vec<tokio::sync::MutexGuard<'_, ()>> {
+        tokio::time::timeout(
+            std::time::Duration::from_millis(750),
+            self.claim(media, offset, len),
+        )
+        .await
+        .unwrap_or_default()
+    }
+
+    pub async fn lookup(&self, media: Media, dir: &Path, offset: u64, len: usize) -> Hits {
+        let mut hits = vec![];
+        let end = offset + len as u64;
+        for at in (offset..end).step_by(PART as usize) {
+            if let Some(data) = self.get(media, at) {
+                if data.len() as u64 <= end - at {
+                    hits.push((at, data));
+                }
+            }
+        }
+        if hits.len() != len.div_ceil(PART as usize) {
+            for (at, bytes) in media.lookup(dir, offset, len).await {
+                if let Err(i) = hits.binary_search_by_key(&at, |(pos, _)| *pos) {
+                    hits.insert(i, (at, bytes));
+                }
+            }
+        }
+        hits
+    }
+
     pub fn publish(&self, media: Media, offset: u64, data: &[u8]) {
         if !offset.is_multiple_of(PART)
             || offset >= media.size
@@ -223,28 +339,41 @@ impl DownloadWindow {
         {
             return;
         }
-        let Ok(mut blocks) = self.blocks.lock() else { return };
+        let Ok(mut blocks) = self.blocks.lock() else {
+            return;
+        };
         for (index, chunk) in data.chunks(PART as usize).enumerate() {
             let at = offset + index as u64 * PART;
             if chunk.len() as u64 != PART.min(media.size - at) {
                 continue;
             }
-            blocks.retain(|(key, pos, _)| *key != media.key || *pos != at);
-            if blocks.len() >= 128 {
-                let heads = blocks.iter().filter(|(_, pos, _)| *pos < 4 * PART).count();
-                let evict = blocks.iter().position(|(_, pos, _)| {
-                    (*pos < 4 * PART) == (at < 4 * PART && heads >= 32)
-                });
-                blocks.remove(evict.unwrap_or(0));
+            let key = (media.key, at);
+            if let Some((old, _)) = blocks.data.remove(&key) {
+                blocks.order.remove(&old);
             }
-            blocks.push_back((media.key, at, chunk.to_vec()));
+            if blocks.data.len() >= self.limit
+                && let Some((_, victim)) = blocks.order.pop_first()
+            {
+                blocks.data.remove(&victim);
+            }
+            blocks.clock += 1;
+            let stamp = blocks.clock;
+            blocks.data.insert(key, (stamp, chunk.to_vec()));
+            blocks.order.insert(stamp, key);
         }
     }
 
     pub fn get(&self, media: Media, offset: u64) -> Option<Vec<u8>> {
-        self.blocks.lock().ok()?.iter()
-            .find(|(key, at, _)| *key == media.key && *at == offset)
-            .map(|(_, _, bytes)| bytes.clone())
+        let mut blocks = self.blocks.lock().ok()?;
+        let key = (media.key, offset);
+        blocks.clock += 1;
+        let stamp = blocks.clock;
+        let (old, bytes) = blocks.data.get_mut(&key)?;
+        let old = std::mem::replace(old, stamp);
+        let data = bytes.clone();
+        blocks.order.remove(&old);
+        blocks.order.insert(stamp, key);
+        Some(data)
     }
 }
 
@@ -254,18 +383,110 @@ mod tests {
 
     #[test]
     fn concurrent_download_window_is_bounded_and_version_scoped() {
-        let window = DownloadWindow::default();
-        let media = sample(140 * PART + 3);
+        let mut window = DownloadWindow::default();
+        assert_eq!(window.limit as u64 * PART, 2_u64 << 30);
+        window.limit = 2;
+        let media = sample(2 * PART + 3);
         window.publish(media, 0, &[1, 2]);
         assert!(window.get(media, 0).is_none());
-        window.publish(media, 0, &vec![7; 140 * PART as usize + 3]);
-        assert_eq!(window.blocks.lock().unwrap().len(), 128);
+        window.publish(media, 0, &vec![7; 2 * PART as usize]);
         assert_eq!(window.get(media, 0).unwrap().len(), PART as usize);
-        assert!(window.get(media, 4 * PART).is_none());
-        assert_eq!(window.get(media, 140 * PART).unwrap(), [7, 7, 7]);
-        assert!(window.get(sample(140 * PART), 0).is_none());
+        window.publish(media, 2 * PART, &[7, 7, 7]);
+        assert!(window.get(media, PART).is_none());
+        assert_eq!(window.get(media, 2 * PART).unwrap(), [7, 7, 7]);
+        assert!(window.get(sample(2 * PART), 0).is_none());
         let other = Media::new(1, "-2", 3, "document:5", media.size).unwrap();
         assert!(window.get(other, 0).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_download_cannot_starve_a_seek() {
+        let window = DownloadWindow::default();
+        let media = sample(PART);
+        let download = window.claim(media, 0, PART as usize).await;
+        let started = tokio::time::Instant::now();
+        assert!(
+            window
+                .claim_preview(media, 0, PART as usize)
+                .await
+                .is_empty()
+        );
+        assert_eq!(started.elapsed(), std::time::Duration::from_millis(750));
+        drop(download);
+        assert_eq!(window.claim_preview(media, 0, PART as usize).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn overlapping_download_and_preview_share_one_fill() {
+        let window = DownloadWindow::default();
+        let media = sample(2 * PART);
+        let n = PART as usize;
+        let ((), bytes) = tokio::join!(biased;
+            async {
+                let _guards = window.claim(media, 0, 2*n).await;
+                tokio::task::yield_now().await;
+                window.publish(media, 0, &vec![42; 2*n]);
+            },
+            async {
+                let _guards = window.claim(media, PART, n).await;
+                let hits = window.lookup(media, Path::new("."), PART, n).await;
+                assemble(hits, PART, n, |_, _| async { Err("duplicate_fetch") }).await.unwrap()
+            }
+        );
+        assert_eq!(bytes, vec![42; n]);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn preview_then_play_then_download_reuses_memory_and_disk() {
+        let dir = std::env::temp_dir().join(format!("cache-flow-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let n = PART as usize;
+        let media = sample(10 * PART);
+        let cache = DownloadWindow::default();
+        media.store(&dir, 0, &vec![0; n]).await;
+        let replay = cache.lookup(media, &dir, 0, n).await;
+        assert_eq!(
+            assemble(replay, 0, n, |_, _| async { Err("duplicate_preview") })
+                .await
+                .unwrap(),
+            vec![0; n]
+        );
+        cache.publish(media, PART, &vec![1; n]);
+        let hits = cache.lookup(media, &dir, 0, 10 * n).await;
+        let fetched = std::cell::Cell::new(0);
+        let file = assemble(hits, 0, 10 * n, |at, len| {
+            assert!(at >= 2 * PART);
+            fetched.set(fetched.get() + len);
+            async move { Ok(vec![(at / PART) as u8; len]) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(fetched.get(), 8 * n);
+        assert!(
+            file.chunks(n)
+                .enumerate()
+                .all(|(i, part)| part.iter().all(|&b| b == i as u8))
+        );
+        let held = cache.claim(media, PART, n).await;
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(10),
+                cache.claim(media, 0, 2 * n)
+            )
+            .await
+            .is_err()
+        );
+        drop(held);
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                cache.claim(media, 0, 2 * n)
+            )
+            .await
+            .is_ok()
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     fn sample(size: u64) -> Media {
@@ -291,7 +512,11 @@ mod tests {
         assert!(media.block(dir, 1).is_none());
         assert!(media.block(dir, size).is_none());
         let tail = media.block(dir, SLOTS * PART).unwrap();
-        assert_eq!(first.path, tail.path);
+        assert_ne!(first.path, tail.path);
+        assert_eq!(
+            media.legacy(dir, 0).unwrap().path,
+            media.legacy(dir, SLOTS * PART).unwrap().path
+        );
         assert_ne!(first.id, tail.id);
         let mut record = [&tail.digest(&[1; 9])[..], &[1; 9]].concat();
         assert_eq!(tail.verify(&record).unwrap(), [1; 9]);
@@ -363,7 +588,16 @@ mod tests {
                 .unwrap(),
             [9; 3]
         );
-        fs::remove_file(file).unwrap();
-        fs::remove_dir(dir).unwrap();
+        // Legacy slots remain readable, but new records never wrap at 64 MiB.
+        let large = sample(SLOTS * PART + 3);
+        let head = vec![42; PART as usize];
+        large.store(&dir, 0, &head).await;
+        large.store(&dir, SLOTS * PART, &[4, 5, 6]).await;
+        assert_eq!(large.lookup(&dir, 0, head.len()).await[0].1, head);
+        assert_eq!(large.lookup(&dir, SLOTS * PART, 3).await[0].1, [4, 5, 6]);
+        let legacy = large.legacy(&dir, 0).unwrap();
+        fs::rename(large.block(&dir, 0).unwrap().path, legacy.path).unwrap();
+        assert_eq!(large.lookup(&dir, 0, head.len()).await[0].1, head);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

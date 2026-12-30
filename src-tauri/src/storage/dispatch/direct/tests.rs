@@ -21,6 +21,17 @@ fn sandbox() -> (tempfile::TempDir, Store, Mutex<Dispatcher>) {
 }
 
 #[test]
+fn old_ranges_do_not_block_a_seek_or_exceed_the_engine_limit() {
+    let shared = Mutex::new(Dispatcher::new(Instant::now()));
+    shared.lock().unwrap().level = 0;
+    let take = |work| acquire(&shared, req(0, work), false, None).unwrap();
+    let _old = [take(Work::Playback).unwrap(), take(Work::Playback).unwrap()];
+    assert!(take(Work::Cover(1)).is_none());
+    let _seek = [take(Work::Playback).unwrap(), take(Work::Playback).unwrap()];
+    assert!(take(Work::Playback).is_none());
+}
+
+#[test]
 fn idle_and_foreground_share_one_budget_until_cancelled_worker_exits() {
     let (_dir, db, shared) = sandbox();
     let f = acquire(&shared, req(-1, Work::SyncAll), true, None)

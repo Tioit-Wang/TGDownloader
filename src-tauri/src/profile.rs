@@ -199,7 +199,12 @@ impl Profile {
         let account = parent.join("default");
         directory(&account)?;
         for entry in fs::read_dir(account)? {
-            check_file(&entry?.path())?;
+            let entry = entry?;
+            if entry.file_name() == ".preview-v2" {
+                directory(&entry.path())?;
+            } else {
+                check_file(&entry.path())?;
+            }
         }
         Ok(())
     }
@@ -458,6 +463,21 @@ impl Profile {
             "grammers-salts.dpapi",
         ] {
             remove_private(&dir.join(name))?;
+        }
+        // Only remove engine-owned block names, never follow a redirected directory.
+        let blocks = dir.join(".preview-v2");
+        if blocks.try_exists()? {
+            directory(&blocks)?;
+            for entry in fs::read_dir(&blocks)? {
+                let entry = entry?;
+                if entry.file_name().to_str().is_some_and(|name| {
+                    let id = name.strip_suffix(".pending").unwrap_or(name);
+                    id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
+                }) {
+                    remove_private(&entry.path())?;
+                }
+            }
+            fs::remove_dir(&blocks)?;
         }
         // Include bounded preview slots and interrupted engine cache writes.
         for entry in fs::read_dir(&dir)? {

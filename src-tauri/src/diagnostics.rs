@@ -5,6 +5,38 @@ use std::sync::{
 };
 use std::time::Instant;
 
+// Only fixed stage names and numeric deltas cross the diagnostics boundary.
+pub(crate) fn part_timing(seq: u64, timing: &serde_json::Value) {
+    let Some(times) = timing.as_array() else {
+        return;
+    };
+    let layer = match times.len() {
+        3 => "part-memory",
+        4 => "part-disk",
+        8 => "part-network",
+        _ => return,
+    };
+    let mut previous = 0;
+    for (i, time) in times.iter().enumerate() {
+        let Some(ms) = time.as_u64() else { return };
+        let stage = if i + 1 == times.len() {
+            layer
+        } else {
+            [
+                "source-lock",
+                "validate",
+                "fill-lock",
+                "disk-miss",
+                "backend-open",
+                "pace",
+                "network-read",
+            ][i]
+        };
+        mark(stage, seq, ms.saturating_sub(previous));
+        previous = ms;
+    }
+}
+
 pub(crate) fn mark(stage: &'static str, value: u64, count: u64) {
     match stage {
         "opened" => crate::journal::Event::PreviewOpen.status(true),

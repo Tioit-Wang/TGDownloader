@@ -394,12 +394,43 @@ pub(crate) fn video_block(
         return None;
     }
     // Don't infer network bytes from IPC lengths, even with older engines.
-    let fetched = data["fetchedBytes"].as_u64().filter(|n| *n <= bytes.len() as u64).unwrap_or(0);
+    let filled = data["filled"]
+        .as_u64()
+        .filter(|n| *n <= (size - offset).min(4 * PART))
+        .unwrap_or(bytes.len() as u64);
+    let fetched = data["fetchedBytes"]
+        .as_u64()
+        .filter(|n| *n <= filled)
+        .unwrap_or(0);
     if let Some(traffic) = traffic {
         traffic.received(fetched, Instant::now());
     }
     *block = Some((offset, bytes));
     Some(Some(fetched))
+}
+
+// WebView may repeat an abandoned Range before the original has returned.
+// Join it outside both SESSION and the physical budget. No payload or access
+// grant lives here: after waiting, revalidate and use the usual block cache.
+fn range_gate(id: i64, offset: u64) -> Option<std::sync::Arc<Mutex<()>>> {
+    use std::sync::{Arc, LazyLock, Weak};
+    type Gates = std::collections::HashMap<(i64, u64), Weak<Mutex<()>>>;
+    static GATES: LazyLock<Mutex<Gates>> = LazyLock::new(Default::default);
+    let mut gates = GATES.lock().ok()?;
+    gates.retain(|_, gate| gate.strong_count() != 0);
+    let slot = gates.entry((id, offset)).or_default();
+    let gate = slot.upgrade().unwrap_or_default();
+    *slot = Arc::downgrade(&gate);
+    Some(gate)
+}
+
+#[test]
+fn range_waiters_share_only_the_same_player_and_part() {
+    let gate = range_gate(42, PART).unwrap();
+    let _held = gate.lock().unwrap();
+    assert!(range_gate(42, PART).unwrap().try_lock().is_err());
+    assert!(range_gate(43, PART).unwrap().try_lock().is_ok());
+    assert!(range_gate(42, 2 * PART).unwrap().try_lock().is_ok());
 }
 
 pub(crate) fn stream(
@@ -414,14 +445,30 @@ pub(crate) fn stream(
     }
     // A close must never wait behind a stream that is itself waiting for
     // a physical slot with SESSION held. Revalidate id after admission.
-    SESSION
+    let size = SESSION
         .lock()
         .ok()?
         .player
         .as_ref()
-        .filter(|p| p.id == id)?;
-    let mut permit = dispatch::direct(0, Work::Interact).ok()?;
+        .filter(|p| p.id == id)?
+        .row["size"]
+        .as_u64()?;
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as u64;
+    let arrival = Instant::now();
+    mark("range-enter", seq, 0);
+    let range = req
+        .headers()
+        .get("range")
+        .map_or(Some("bytes=0-"), |v| v.to_str().ok())?;
+    let gate = crate::media::video::segment(range, size)
+        .filter(|_| req.method() != Method::HEAD)
+        .and_then(|(start, _)| range_gate(id, start / PART * PART));
+    let _flight = gate.as_ref().map(|g| g.lock()).transpose().ok()?;
+    mark("range-join", seq, arrival.elapsed().as_millis() as u64);
+    let mut permit = dispatch::direct(0, Work::Playback).ok()?;
     let mut state = SESSION.lock().ok()?;
+    mark("range-admit", seq, arrival.elapsed().as_millis() as u64);
     let p = state.player.as_mut().filter(|p| p.id == id)?;
     let (db, user, root) = download::context(app).ok()?;
     if user as u64 != p.owner || p.root.to_str() != Some(&root) {
@@ -456,11 +503,16 @@ pub(crate) fn stream(
             .ok();
     };
     let offset = start / PART * PART;
+    mark("range-position", seq, start.saturating_mul(10000) / size);
+    // A first read or discontinuity is latency sensitive. Only expand when
+    // the browser asks for the next block and its Range covers the window.
+    let sequential = p.block.as_ref().is_some_and(|(at, _)| *at + PART == offset)
+        && end + 1 >= size.min(offset + 4 * PART);
     let end = end.min(offset + PART - 1);
-    let traffic = p.meter.as_ref().and_then(|m| m.traffic.as_deref());
-    let started = Instant::now();
-    if let Some(fetched) = video_block(&mut p.block, offset, size, traffic, || {
-        let request = json!({"method":"video_part","peer":p.row["peer"],"message_id":p.row["message_id"],"media_id":p.row["media_id"],"size":size,"offset":offset});
+    if !p.block.as_ref().is_some_and(|(at, _)| *at == offset) {
+        let traffic = p.meter.as_ref().and_then(|m| m.traffic.clone());
+        let started = Instant::now();
+        let request = json!({"method":"video_part","peer":p.row["peer"],"message_id":p.row["message_id"],"media_id":p.row["media_id"],"size":size,"offset":offset,"sequential":sequential});
         if p.worker.is_none() {
             if db.cooling(user).ok()? {
                 return None;
@@ -477,25 +529,56 @@ pub(crate) fn stream(
             }
             p.worker = Some(worker);
         }
-        mark("part-start", (offset == 0) as u64, 0);
-        read(app, p.worker.as_mut()?, request)
-            .inspect_err(|_| mark("part-failed", 0, 0))
-            .ok()
-    })? {
+        let (pin, mut worker) = session::ReadGuard::playback(&SESSION, &mut state, id).ok()?;
+        drop(state);
+        mark("part-start", seq, offset / PART);
+        let mut block = None;
+        let result = video_block(&mut block, offset, size, traffic.as_deref(), || {
+            read(app, &mut worker, request)
+                .inspect(|data| crate::diagnostics::part_timing(seq, &data["timing"]))
+                .inspect_err(|_| mark("part-failed", seq, started.elapsed().as_millis() as u64))
+                .ok()
+        });
+        drop(worker);
+        drop(pin);
+        let fetched = result??;
         let ms = started.elapsed().as_millis() as u64;
         mark("part", fetched, ms);
+        permit.success(fetched);
+        let (_, active, current) = download::context(app).ok()?;
+        if active != user || current != root {
+            return None;
+        }
+        state = SESSION.lock().ok()?;
+        let Some(p) = state
+            .player
+            .as_mut()
+            .filter(|p| p.id == id && p.worker.as_ref().is_some_and(Worker::connected))
+        else {
+            mark("range-retired", seq, ms);
+            return None;
+        };
+        p.block = block;
         if let Some(meter) = &p.meter {
             let _ = meter.channel.send([fetched, ms]);
         }
-        permit.success(fetched);
-        crate::storage::preview_cache::observe_playback(&db,user,&p.row,offset);
+        mark("range-fetched", seq, fetched);
+        for i in 0..fetched.div_ceil(PART).max(1) {
+            crate::storage::preview_cache::observe_playback(&db, user, &p.row, offset + i * PART);
+        }
+    } else {
+        mark("range-local", seq, 0);
     }
-    let body = p
+    let body = state
+        .player
+        .as_ref()
+        .filter(|p| p.id == id)?
         .block
         .as_ref()?
         .1
         .get((start - offset) as usize..=(end - offset) as usize)?
         .to_vec();
+    mark("range-reply", seq, arrival.elapsed().as_millis() as u64);
     reply
         .status(206)
         .header("Content-Length", body.len())

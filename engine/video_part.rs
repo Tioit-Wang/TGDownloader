@@ -10,7 +10,7 @@ use tdl_rust::user::canonical;
 pub(super) struct Cached<'a> {
     key: (i64, i32, String, u64),
     at: std::time::Instant,
-    source: tdl_rust::telegram::Source<'a>,
+    source: std::rc::Rc<tdl_rust::telegram::Source<'a>>,
 }
 
 pub(super) const PART: u64 = 128 * 1024;
@@ -36,6 +36,14 @@ fn geometry(peer: &str, message_id: i32, media_id: &str, size: u64, offset: u64)
     Ok((size - offset).min(PART) as usize)
 }
 
+// Stop before the first cache hit. The transport accepts 1, 2 or 4 pieces
+// or an arbitrary short EOF tail. Only the leading piece goes over IPC.
+fn missing_prefix(bytes: usize, first_hit: Option<usize>) -> usize {
+    let n = first_hit.unwrap_or(bytes).min(bytes);
+    if n == bytes || n <= 2 * PART as usize { n } else { 2 * PART as usize }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn read(
     service: &Service<'_>,
     id: u64,
@@ -44,10 +52,14 @@ pub(super) async fn read(
     media_id: &str,
     size: u64,
     offset: u64,
+    sequential: bool,
 ) -> Result<Value> {
     let len = geometry(peer, message_id, media_id, size, offset)?;
     let key = (canonical(peer)?, message_id, media_id.to_owned(), size);
+    let started = std::time::Instant::now();
+    let elapsed = || started.elapsed().as_millis() as u64;
     let mut cached = service.video.lock().await;
+    let locked = elapsed();
     if cached
         .as_ref()
         .is_none_or(|entry| entry.key != key || entry.at.elapsed().as_secs() >= 30)
@@ -75,25 +87,62 @@ pub(super) async fn read(
         *cached = Some(Cached {
             key,
             at: std::time::Instant::now(),
-            source,
+            source: std::rc::Rc::new(source),
         });
     }
-    let source = &cached.as_ref().ok_or("invalid_media")?.source;
-    // A sealed part is not an access grant. Keep the live source checks above
-    // and serialize lookup/fill with the same per-service video lock.
+    // Hold the validated source, not its lookup mutex, while waiting on network.
+    let source = cached.as_ref().ok_or("invalid_media")?.source.clone();
+    let validated = elapsed();
+    drop(cached);
+    let source = source.as_ref();
+    // A sealed part is not an access grant. Only overlapping fills serialize.
     let media = Media::new(service.user.id, peer, message_id, media_id, size);
+    let window = if sequential && media.is_some() {
+        (size - offset).min(4 * PART) as usize
+    } else { len };
+    let guards = match media {
+        Some(key) => service.download_window.claim_preview(key, offset, window).await,
+        None => Vec::new(),
+    };
+    service.user.pool.check_session()?;
+    let claimed = elapsed();
     if let Some(data) = media.and_then(|key| service.download_window.get(key, offset)) {
-        service.user.pool.check_session()?;
-        return Ok(json!({"data": STANDARD.encode(data), "fetchedBytes": 0}));
+        return Ok(json!({"data": STANDARD.encode(data), "fetchedBytes": 0,
+            "timing": [locked, validated, claimed]}));
     }
+    // Cumulative milliseconds: source lock, validation, fill lock, disk miss,
+    // backend open, pacing, network, publication. Disk hits skip the fetch closure.
+    let mut milestones = vec![locked, validated, claimed];
+    let mut count = len;
     let (data, fetched) = part(media, &service.preview_dir, offset, len, async || {
+        if window > len && let Some(key) = media && !guards.is_empty() {
+            let next = service.download_window.lookup(key, &service.preview_dir, offset + PART, window - len).await;
+            count = missing_prefix(window, next.first().map(|(at, _)| (*at - offset) as usize));
+        }
+        milestones.push(elapsed());
         let input = service.backend.open(id, source).await?;
-        service.backend.admit_preview(len).await;
-        let data = input.read(offset, len).await?;
-        Ok((data, input.fetched()))
+        milestones.push(elapsed());
+        service.backend.admit_preview(count).await;
+        milestones.push(elapsed());
+        let data = input.read(offset, count).await?;
+        milestones.push(elapsed());
+        service.user.pool.check_session()?;
+        if data.len() != count { return Err("size_mismatch"); }
+        if count > len && let Some(key) = media {
+            service.download_window.publish(key, offset + PART, &data[len..]);
+            for (i, chunk) in data[len..].chunks(PART as usize).enumerate() {
+                key.store(&service.preview_dir, offset + (i as u64 + 1) * PART, chunk).await;
+            }
+        }
+        Ok((data[..len].to_vec(), input.fetched()))
     })
     .await?;
-    Ok(json!({"data": STANDARD.encode(data), "fetchedBytes": fetched}))
+    service.user.pool.check_session()?;
+    if let Some(key) = media {
+        service.download_window.publish(key, offset, &data);
+    }
+    milestones.push(elapsed());
+    Ok(json!({"data": STANDARD.encode(data), "fetchedBytes": fetched, "filled": count, "timing": milestones}))
 }
 
 async fn part(
@@ -121,6 +170,15 @@ async fn part(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sequential_reads_stop_at_hits_and_keep_short_tails() {
+        let p = PART as usize;
+        assert_eq!(missing_prefix(4*p, None), 4*p);
+        assert_eq!(missing_prefix(4*p, Some(p)), p);
+        assert_eq!(missing_prefix(4*p, Some(3*p)), 2*p);
+        assert_eq!(missing_prefix(2*p+17, None), 2*p+17);
+    }
 
     #[test]
     fn aligned_parts_and_tail_are_bounded() {

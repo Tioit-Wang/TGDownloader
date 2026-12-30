@@ -7,9 +7,9 @@ import {useLayoutEffect} from 'react';
 import {nativePlayer, type PlayerEvent} from './nativePlayer';
 import {attemptId,monitor,trace} from './mediaTrace';
 import {streamMeter} from './streamMeter';
-import {bufferedAhead, startSignal, type PlaybackSignal} from './playbackSignal';
+import {bufferedSpans, startSignal, type BufferedSpan, type PlaybackSignal} from './playbackSignal';
 import {WatchClock} from './watchClock';
-import {createPortal} from 'react-dom';
+import {createPortal, flushSync} from 'react-dom';
 import {desktop, type Row} from './desktop';
 import {serialized} from './browseCache';
 import {formatBytes} from './queue';
@@ -86,6 +86,9 @@ const session: Session = {rect: null, mini: null, rate: 1, volume: 0.8, muted: f
 
 function clamp01(value: number) {
   return Number.isFinite(value) ? clamp(value, 0, 1) : 0;
+}
+function sameSpans(a: BufferedSpan[], b: BufferedSpan[]) {
+  return a.length === b.length && a.every((span, i) => span.start === b[i].start && span.end === b[i].end);
 }
 function errorText(reason: unknown) {
   if (typeof reason === 'string') return reason;
@@ -545,7 +548,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
   const [paused, setPausedState] = useState(true);
   const [time, setTimeState] = useState(0);
   const [duration, setDurationState] = useState(0);
-  const [buffered, setBuffered] = useState(0);
+  const [spans, setSpans] = useState<BufferedSpan[]>([]);
   const [scrub, setScrub] = useState<number | null>(null);
   const [error, setError] = useState<{title: string; text: string} | null>(null);
   const [attempt, setAttempt] = useState(0);
@@ -872,6 +875,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
     }
     genRef.current++;
     detachVideoElement();
+    setSpans([]);
     const id = streamIdRef.current;
     streamIdRef.current = null;
     releaseStream(id);
@@ -886,6 +890,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
     }
     genRef.current++;
     detachVideoElement();
+    setSpans([]);
     const id = streamIdRef.current;
     streamIdRef.current = null;
     releaseStream(id);
@@ -901,7 +906,8 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
     try {
       const result = el.play();
       if (result && typeof result.catch === 'function') {
-        result.catch((reason: unknown) => {
+        result.then(() => trace('play-result',gen,1), (reason: unknown) => {
+          trace('play-result',gen,0,Number(el.paused));
           const name = (reason as {name?: string} | null)?.name || '';
           if (gen !== genRef.current || current !== signal.current || el !== videoRef.current) return;
           if (name === 'AbortError' && !el.paused) return;
@@ -923,7 +929,9 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
     }
   }
   function updateBuffered(el: HTMLVideoElement) {
-    setBuffered(el.currentTime + bufferedAhead(el));
+    const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : durationRef.current;
+    const next = bufferedSpans(el, dur);
+    setSpans(current => (sameSpans(current, next) ? current : next));
   }
 
   function pausePlayback(record = true) {
@@ -1064,7 +1072,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
     setBuffering(false);
     setTime(0);
     setDuration(durationOfRow(next));
-    setBuffered(0);
+    setSpans([]);
     setPaused(!play);
     pendingRef.current = {at: null, play};
     detachedRef.current = false;
@@ -1221,6 +1229,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
         pendingRef.current = {at: timeRef.current, play: !pausedRef.current};
       }
       if (!detachedRef.current) setSourceRev(n => n + 1);
+      setSpans([]);
     }
     if (next) flash(`已手选 ${qualityLabel(next)}${nextId !== prevId ? '，保留当前位置' : ''}`);
     else flash(`已切换为自动选源${resolved ? `（${qualityLabel(resolved)}）` : ''}`);
@@ -1452,6 +1461,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
     const dur = Number.isFinite(real) && real > 0 ? real : durationOfRow(rowRef.current);
     if (dur > 0) setDuration(dur);
     applyElementPrefs(el);
+    updateBuffered(el);
     const targetSeek = pendingSeekRef.current;
     pendingSeekRef.current = 0;
     let seeked = false;
@@ -1481,7 +1491,10 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
   }
   function onDurationChange() {
     const el = videoRef.current;
-    if (el && Number.isFinite(el.duration) && el.duration > 0) setDuration(el.duration);
+    if (el && Number.isFinite(el.duration) && el.duration > 0) {
+      setDuration(el.duration);
+      updateBuffered(el);
+    }
   }
   function onTimeUpdate() {
     const el = videoRef.current;
@@ -1501,6 +1514,8 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
   function onWaiting() {
     signal.current?.waiting();
     watch.current.break();
+    const el = videoRef.current;
+    if (el && el.getAttribute('src')) updateBuffered(el);
     if (phaseRef.current === 'ready' && !pausedRef.current) setBuffering(true);
   }
   function onPlaying() {
@@ -1564,6 +1579,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
     const dur = durationRef.current;
     let value = Math.max(0, target);
     if (dur > 0) value = Math.min(value, Math.max(0, dur - 0.05));
+    trace('seek-intent',genRef.current,dur > 0 ? value / dur * 10000 : 0,Number(wantPlayRef.current));
     setTime(value);
     signal.current?.waiting();
     watch.current.break();
@@ -1905,6 +1921,26 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
     }
   }, [index, list, list.length]);
 
+  // WebView2 can update TimeRanges hundreds of ms before its next progress
+  // event. Reconcile before paint, committing only when endpoints change.
+  useLayoutEffect(() => {
+    const el = videoRef.current;
+    if (!el || !isTimeMedia || independent.current || phase === 'error') return;
+    let frame = 0;
+    const sample = () => {
+      if (el.getAttribute('src') && el.networkState === 2 && el.duration > 0) {
+        const next = bufferedSpans(el, el.duration);
+        if (!sameSpans(spans, next)) {
+          flushSync(() => setSpans(next));
+          return;
+        }
+      }
+      frame = requestAnimationFrame(sample);
+    };
+    frame = requestAnimationFrame(sample);
+    return () => cancelAnimationFrame(frame);
+  }, [activeKey, isTimeMedia, phase, spans]);
+
   // 当前项 / 版本 / 重试 / 代理变化：加载视频或音频源。
   useLayoutEffect(() => {
     const target = rowRef.current;
@@ -1936,17 +1972,24 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
     setPhase('opening');
     setError(null);
     setBuffering(false);
-    setBuffered(0);
+    setSpans([]);
     setScrub(null);
     scrubRef.current = null;
     lastRecordRef.current = 0;
     detachedRef.current = false;
-    if (timerRef.current !== undefined) window.clearTimeout(timerRef.current);
-    timerRef.current = window.setTimeout(() => {
-      timerRef.current = undefined;
+    // Opening can span several slow ranges. A completed range (including a
+    // verified cache hit) is progress, but never extend a retired attempt.
+    const deadline = performance.now() + 3 * OPEN_TIMEOUT_MS;
+    const armOpening = () => {
       if (gen !== genRef.current) return;
-      failLoad(gen, '读取超时', '长时间没有收到媒体数据。请检查网络或代理后重试，也可以先下载再观看。');
-    }, OPEN_TIMEOUT_MS);
+      if (timerRef.current !== undefined) window.clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(() => {
+        if (gen !== genRef.current) return;
+        timerRef.current = undefined;
+        failLoad(gen, '读取超时', '打开媒体耗时过长。请检查网络或代理后重试，也可以先下载再观看。');
+      }, Math.max(0, Math.min(OPEN_TIMEOUT_MS, deadline - performance.now())));
+    };
+    armOpening();
     const el = videoRef.current;
     const attemptToken=attemptId();trace('player-open',attemptToken);
     const unwatch=el?monitor(el,attemptToken):undefined;
@@ -1989,13 +2032,17 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
         serialized(() => {
           if (gen !== genRef.current) throw new Error('播放请求已取消');
           setConnecting(true);trace('resolve',attemptToken);
-          return desktop.stream(proxy, streamRow,undefined,meter.part);
+          return desktop.stream(proxy, streamRow, undefined, sample => {
+            if (timerRef.current !== undefined) armOpening();
+            meter.part(sample);
+          });
         }).then(
           key => {
             if (gen !== genRef.current) {
               releaseStream(key);
               return;
             }
+            if (timerRef.current !== undefined) armOpening();
             streamIdRef.current = key;
             setResolved(true);trace('resolved',attemptToken);
             attach(desktop.videoUrl(key));
@@ -2135,7 +2182,13 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
 
   const displayTime = scrub !== null ? scrub : time;
   const playedPct = duration > 0 ? clamp((displayTime / duration) * 100, 0, 100) : 0;
-  const bufferedPct = duration > 0 ? clamp((buffered / duration) * 100, 0, 100) : 0;
+  const loadedSpans = duration > 0 ? spans.map(span => ({
+    key: `${span.start}:${span.end}`,
+    start: span.start,
+    end: span.end,
+    left: clamp((span.start / duration) * 100, 0, 100),
+    width: clamp(((span.end - span.start) / duration) * 100, 0, 100),
+  })) : [];
   const showPoster = kind === 'video' && phase !== 'ready';
   const showBigPlay = isTimeMedia && paused && !error && phase !== 'opening' && phase !== 'error';
   const isFav = favHint && favHint.key === activeKey ? favHint.value : readFavorite(row);
@@ -2350,8 +2403,13 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
             onDurationChange={onDurationChange}
             onTimeUpdate={onTimeUpdate}
             onProgress={onProgress}
+            onLoadedData={onProgress}
+            onSeeked={onProgress}
             onWaiting={onWaiting}
-            onPlaying={onPlaying}
+            onPlaying={() => {
+              onProgress();
+              onPlaying();
+            }}
             onPlay={onPlay}
             onEnded={event => {
               if (event.currentTarget === videoRef.current && event.currentTarget.ended && !detachedRef.current) handleEnded();
@@ -2513,44 +2571,57 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
           {isTimeMedia ? (
             <div className="fp-seek-row">
               <span className="fp-time">{scrub !== null ? fmtTime(scrub) : fmtTime(displayTime)}</span>
-              <input
-                className="fp-seek"
-                type="range"
-                min={0}
-                max={Math.max(0.1, duration)}
-                step={0.1}
-                value={seekValue}
-                disabled={duration <= 0 || phase === 'error'}
-                aria-label="播放进度"
-                aria-valuetext={`${fmtTime(displayTime)} / ${duration > 0 ? fmtTime(duration) : '时长未知'}`}
-                style={{'--fp-played': `${playedPct}%`, '--fp-buf': `${bufferedPct}%`} as CSSProperties}
-                onPointerDown={() => {
-                  pointerSeekRef.current = true;
-                }}
-                onChange={e => {
-                  const value = Number(e.currentTarget.value);
-                  if (pointerSeekRef.current) {
-                    scrubRef.current = value;
-                    setScrub(value);
-                  } else {
-                    seekTo(value);
-                  }
-                }}
-                onPointerUp={() => {
-                  const value = scrubRef.current;
-                  if (value !== null) commitScrub(value);
-                  pointerSeekRef.current = false;
-                }}
-                onPointerCancel={() => {
-                  scrubRef.current = null;
-                  pointerSeekRef.current = false;
-                  setScrub(null);
-                }}
-                onBlur={() => {
-                  const value = scrubRef.current;
-                  if (value !== null) commitScrub(value);
-                }}
-              />
+              <div className="fp-seek-wrap">
+                <div className="fp-seek-track" aria-hidden="true">
+                  {loadedSpans.map(span => (
+                    <span
+                      key={span.key}
+                      className="fp-seek-loaded"
+                      data-start={span.start}
+                      data-end={span.end}
+                      style={{left: `${span.left}%`, width: `${span.width}%`}}
+                    />
+                  ))}
+                  <span className="fp-seek-played" style={{width: `${playedPct}%`}} />
+                </div>
+                <input
+                  className="fp-seek"
+                  type="range"
+                  min={0}
+                  max={Math.max(0.1, duration)}
+                  step={0.1}
+                  value={seekValue}
+                  disabled={duration <= 0 || phase === 'error'}
+                  aria-label="播放进度"
+                  aria-valuetext={`${fmtTime(displayTime)} / ${duration > 0 ? fmtTime(duration) : '时长未知'}`}
+                  onPointerDown={() => {
+                    pointerSeekRef.current = true;
+                  }}
+                  onChange={e => {
+                    const value = Number(e.currentTarget.value);
+                    if (pointerSeekRef.current) {
+                      scrubRef.current = value;
+                      setScrub(value);
+                    } else {
+                      seekTo(value);
+                    }
+                  }}
+                  onPointerUp={() => {
+                    const value = scrubRef.current;
+                    if (value !== null) commitScrub(value);
+                    pointerSeekRef.current = false;
+                  }}
+                  onPointerCancel={() => {
+                    scrubRef.current = null;
+                    pointerSeekRef.current = false;
+                    setScrub(null);
+                  }}
+                  onBlur={() => {
+                    const value = scrubRef.current;
+                    if (value !== null) commitScrub(value);
+                  }}
+                />
+              </div>
               <span className="fp-time">{duration > 0 ? fmtTime(duration) : '0:00'}</span>
             </div>
           ) : kind === 'image' ? (
@@ -2749,7 +2820,11 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
           </div>
         </div>
 
-        <span className="fp-mini-bar" style={{'--fp-progress': `${miniProgress}%`} as CSSProperties} aria-hidden="true" />
+        <span className="fp-mini-bar" style={{'--fp-progress': `${miniProgress}%`} as CSSProperties} aria-hidden="true">
+          {isTimeMedia && loadedSpans.map(span => (
+            <span key={span.key} className="fp-mini-loaded" style={{left: `${span.left}%`, width: `${span.width}%`}} />
+          ))}
+        </span>
       </section>
 
       {/* 八方向缩放热区放在窗口之外（不受圆角裁剪），只在浮动模式出现。 */}

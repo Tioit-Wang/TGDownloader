@@ -45,7 +45,7 @@ fn ready(d: &Dispatcher, account: i64, generation: i64, now: Instant) -> bool {
         && !d
             .occupants()
             .chain(d.queue.iter().copied())
-            .any(|r| r.work == Work::Interact)
+            .any(|r| matches!(r.work, Work::Interact | Work::Playback))
 }
 impl<'a> Batch<'a> {
     fn claim(

@@ -7,6 +7,11 @@ impl Dispatcher {
             1 => (3, 2, 3, 1),
             _ => (4, 3, 4, 2),
         };
+        // The engine admits four reads. Slow old WebView ranges can occupy
+        // both adaptive lanes; let a new seek use the remaining physical slots.
+        if r.work == Work::Playback {
+            return self.active.len() + self.direct.running() < 4;
+        }
         if self.active.len() + self.direct.running() >= total {
             return false;
         }
@@ -22,7 +27,7 @@ impl Dispatcher {
         }
         let mut used = 0;
         for l in self.occupants() {
-            if !l.work.cover() && l.work != Work::Interact {
+            if !l.work.cover() && !matches!(l.work, Work::Interact | Work::Playback) {
                 if l.peer == r.peer {
                     return false;
                 }

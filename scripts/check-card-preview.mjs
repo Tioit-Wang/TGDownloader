@@ -120,6 +120,7 @@ try {
   console.log('PASS frame fallback', await evaluate('window.__card.frameFallback()'));
   console.log('PASS group selection', await evaluate('window.__card.groupSelection()'));
   console.log('PASS queue playback', await evaluate('window.__card.queuePlayback()'));
+  console.log('PASS buffer bar', await evaluate('window.__card.bufferBar()'));
 
   // 1. reduced motion variant (isolated synthetic events)
   await send('Emulation.setEmulatedMedia', {features: [

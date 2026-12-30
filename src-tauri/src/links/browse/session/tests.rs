@@ -36,6 +36,34 @@ fn status(w: &mut Worker) -> Value {
     e.data
 }
 #[test]
+fn pending_range_survives_close_without_keeping_player_or_stealing_acquisition() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let launch = with_profile(Profile::acquire(root, NonZeroU64::MIN).unwrap(), "shared");
+    let session = Mutex::new(empty());
+    let (pin, mut reader) = {
+        let mut s = session.lock().unwrap();
+        s.player = Some(player(launch, root, Tuning::default()));
+        s.existing(42, root, PROXY).unwrap();
+        ReadGuard::playback(&session, &mut s, 125).unwrap()
+    };
+    let pending = reader.send(json!({"method":"status"}), WAIT).unwrap();
+    let mut next = {
+        let mut s = session.try_lock().unwrap();
+        s.player = None;
+        assert!(s.acquired.is_some());
+        assert!(ReadGuard::playback(&session, &mut s, 125).is_err());
+        assert!(s.handoff().is_err());
+        s.existing(42, root, PROXY).unwrap().unwrap().0
+    };
+    assert!(status(&mut next)["pid"].is_number());
+    assert_eq!(reader.receive().unwrap().id, pending);
+    drop(reader);
+    drop(pin);
+    assert!(session.lock().unwrap().readers.is_none());
+}
+
+#[test]
 fn video_and_metadata_during_four_downloads_both_orders() {
     for play_first in [true, false] {
         let tmp = tempfile::tempdir().unwrap();

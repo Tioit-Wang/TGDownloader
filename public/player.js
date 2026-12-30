@@ -19,7 +19,25 @@ function bufferedAhead() {
 const post = (type, value) => channel.postMessage({type, value, gen, seekId, time:video.currentTime,
   buffered:type === 'playing' || type === 'buffer' ? bufferedAhead() : 0,
   duration:video.duration, rate:video.playbackRate, at:performance.now()});
+function paintSeek() {
+  const seek = $('#seek');
+  const duration = video.duration;
+  if (!Number.isFinite(duration) || duration <= 0) {
+    seek.style.removeProperty('--track');
+    return;
+  }
+  const pct = t => Math.min(100, Math.max(0, t / duration * 100)) + '%';
+  const played = pct(dragging ? seek.valueAsNumber : video.currentTime);
+  const layers = [`linear-gradient(to right,#64dfcc ${played},transparent ${played})`];
+  const ranges = video.buffered;
+  for (let i = 0; i < ranges.length; i++) {
+    const a = pct(ranges.start(i)), b = pct(ranges.end(i));
+    layers.push(`linear-gradient(to right,transparent ${a},#82939f ${a} ${b},transparent ${b})`);
+  }
+  seek.style.setProperty('--track', [...layers, 'rgba(255,255,255,.18)'].join(','));
+}
 function reset() {
+  $('#seek').style.removeProperty('--track');
   clearInterval(heartbeat);
   pendingSeek = undefined;
   dragging = false;
@@ -72,6 +90,25 @@ channel.onmessage = ({data:s}) => {
   gen = s.gen;
   seekId = 0;
   const el = video;
+  // TimeRanges can change well before the throttled progress event.
+  let previous = '';
+  function syncRanges() {
+    if (el !== video) return;
+    if (el.networkState === HTMLMediaElement.NETWORK_LOADING && el.duration > 0) {
+      const ranges = el.buffered;
+      let signature = String(el.duration);
+      for (let i = 0; i < ranges.length; i++) signature += `:${ranges.start(i)}:${ranges.end(i)}`;
+      if (signature !== previous) {
+        previous = signature;
+        paintSeek();
+      }
+    }
+    requestAnimationFrame(syncRanges);
+  }
+  requestAnimationFrame(syncRanges);
+  for (const name of ['progress','loadeddata','durationchange','playing','timeupdate','seeking','seeked']) {
+    el.addEventListener(name, () => { if (el === video) paintSeek(); });
+  }
   for (const name of ['playing','seeking','waiting','ended','error','pause','timeupdate']) {
     el.addEventListener(name, () => {
       if (el !== video) return;
@@ -101,8 +138,9 @@ for (const id of ['seek','rate','volume']) $('#' + id).onchange = e => { draggin
 $('#seek').oninput = () => {
   if (!dragging) post('seeking');
   dragging = true;
+  paintSeek();
 };
-$('#seek').onblur = () => { dragging = false; };
+$('#seek').onblur = () => { dragging = false; paintSeek(); };
 $('main').onclick = () => post('toggle');
 window.onkeydown = e => {
   if (e.target.closest('button,input,select')) return;

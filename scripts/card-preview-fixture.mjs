@@ -6,6 +6,7 @@ import MediaHost from '../src/MediaHost';
 import CandidateGrid from '../src/CandidateGrid';
 import {desktop} from '../src/desktop';
 import {defaultView, defaultFilter} from '../src/candidateModel';
+import {useMedia} from '../src/mediaContext';
 import {serialized} from '../src/browseCache';
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -598,13 +599,22 @@ window.__card.queuePlayback = async () => {
     const attr = video.getAttribute.bind(video);
     video.getAttribute = key => key === 'src' ? video.src : attr(key);
     Object.defineProperties(video,{duration:{value:120}, currentTime:{value:0,writable:true}});
+    // 边下边播共用同一浮动播放器：真实 video.buffered 呈不连续区间，空洞不补。
+    const spansOf = () => [...document.querySelectorAll('.fp-root .fp-seek-loaded')].map(el => [Number(el.dataset.start), Number(el.dataset.end)]);
+    Object.defineProperty(video,'buffered',{configurable:true, value:{length:2, start:i=>[0,70][i], end:i=>[30,85][i]}});
     video.dispatchEvent(new Event('loadedmetadata'));
+    video.dispatchEvent(new Event('progress'));
+    await wait(()=>spansOf().length===2,'queue segmented buffer');
+    eq(spansOf(),[[0,30],[70,85]],'downloading player keeps real buffered ranges');
     const seek = await wait(()=>document.querySelector('.fp-seek[max="120"]:enabled'),'seek available');
     seek.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(seek,'72');
     seek.dispatchEvent(new Event('input',{bubbles:true}));
     seek.dispatchEvent(new PointerEvent('pointerup',{bubbles:true}));
     await wait(()=>video.currentTime===72,'seek beyond downloaded progress');
+    const played = () => parseFloat(document.querySelector('.fp-root .fp-seek-played')?.style.width || 'NaN');
+    await wait(()=>Math.abs(played()-60)<.02,'played bar at 60%');
+    eq(spansOf(),[[0,30],[70,85]],'seek leaves the unloaded hole unfilled');
     seek.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(seek,'15');
     seek.dispatchEvent(new Event('input',{bubbles:true}));
@@ -629,6 +639,146 @@ window.__card.queuePlayback = async () => {
     eq(opened.length,1,'no remote reopen'); eq(mutations,[],'no queue mutation');
     return {progress:[10,50,75,100],opened:opened.length,closed:closed.length};
   } finally { await unmount(); Object.assign(desktop,previous); }
+};
+
+// 在线与边下边播共用 FloatingPlayer：真实 video.buffered 分段进度条（不连续区间、跳转不填洞、切换清空、键盘与拖动保留）。
+window.__card.bufferBar = async () => {
+  const previous = {...desktop};
+  const opened = [], closed = [];
+  let media, streamId = 9000;
+  Object.assign(desktop, {
+    available: () => true, covers: async () => [null], previewCache: async () => null,
+    mediaPage: async () => { throw Error('no library in fixture'); },
+    videoUrl: id => `fixture-media://${id}`,
+    stream: async (_, row, close) => {
+      if (close !== undefined) { closed.push(close); return 0; }
+      opened.push(row.message_id);
+      return ++streamId;
+    },
+  });
+  function Access() { media = useMedia(); return h('span', null); }
+  const rows = [1, 2].map(i => ({
+    peer: '-7', message_id: 90 + i, media_id: `document:${90 + i}`, size: 1000000 * i,
+    path: `-7/bar-${i}.mp4`, title: `bar-${i}.mp4`, duration: i === 1 ? 120 : 60, kind: 'video',
+  }));
+  const ranges = (...list) => ({length: list.length, start: i => list[i][0], end: i => list[i][1]});
+  const near = (actual, expected, label) => assert(Math.abs(actual - expected) < .02, `${label}: ${actual} != ${expected}`);
+  const spansOf = () => [...document.querySelectorAll('.fp-root .fp-seek-loaded')].map(el => ({
+    start: Number(el.dataset.start), end: Number(el.dataset.end),
+    left: parseFloat(el.style.left), width: parseFloat(el.style.width),
+  }));
+  const pairs = () => spansOf().map(s => [s.start, s.end]);
+  const played = () => parseFloat(document.querySelector('.fp-root .fp-seek-played')?.style.width || 'NaN');
+  const setValue = (input, value) => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, value);
+    input.dispatchEvent(new Event('input', {bubbles: true}));
+  };
+  const tune = (video, duration) => {
+    const attr = video.getAttribute.bind(video);
+    video.getAttribute = key => key === 'src' ? video.src : attr(key);
+    Object.defineProperties(video, {
+      duration: {value: duration, configurable: true},
+      currentTime: {value: 0, writable: true, configurable: true},
+    });
+    return video;
+  };
+  const buffer = (video, list) => {
+    Object.defineProperty(video, 'buffered', {configurable: true, value: ranges(...list)});
+    video.dispatchEvent(new Event('progress'));
+  };
+  try {
+    stage = document.createElement('div'); document.body.appendChild(stage); root = createRoot(stage);
+    root.render(h(MediaHost, {scope: '["demo","bar"]', view: 'queue', jobs: [], proxy: '', download: async () => ({status: 'added', count: 0})}, h(Access)));
+    await wait(() => media, 'media context');
+    media.open(rows[0], rows);
+    const video = tune(await wait(() => document.querySelector('.fp-root video[data-url="fixture-media://9001"]'), 'first stream'), 120);
+    video.dispatchEvent(new Event('loadedmetadata'));
+    await wait(() => document.querySelector('.fp-root .fp-seek[max="120"]:enabled'), 'seek ready');
+
+    Object.defineProperty(video, 'networkState', {configurable: true, value: 2});
+    Object.defineProperty(video, 'buffered', {configurable: true, value: ranges([0, 10], [70, 70.005])});
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    eq(pairs(), [[0, 10], [70, 70.005]], 'subpixel range painted before delayed progress event');
+    // 1. Non-contiguous real buffered ranges render as separate segments over the unloaded base.
+    buffer(video, [[0, 10], [25, 40]]);
+    await wait(() => spansOf().length === 2 && spansOf()[1].end === 40, 'two buffered segments');
+    let spans = spansOf();
+    eq(pairs(), [[0, 10], [25, 40]], 'real discontinuous ranges');
+    near(spans[0].left, 0, 'segment 1 left');
+    near(spans[0].width, 10 / 120 * 100, 'segment 1 width');
+    near(spans[1].left, 25 / 120 * 100, 'segment 2 left');
+    near(spans[1].width, 15 / 120 * 100, 'segment 2 width');
+    assert(spans[0].left + spans[0].width < spans[1].left - 1, 'gap between ranges stays unloaded');
+    const trackBox = document.querySelector('.fp-root .fp-seek-track').getBoundingClientRect();
+    const inputBox = document.querySelector('.fp-root .fp-seek').getBoundingClientRect();
+    const segBoxes = [...document.querySelectorAll('.fp-root .fp-seek-loaded')].map(el => el.getBoundingClientRect());
+    const scale = trackBox.height / 4;
+    assert(trackBox.height > 3.5 && trackBox.width > 100, `track box ${trackBox.width}x${trackBox.height}`);
+    assert(inputBox.height > 17 && Math.abs((trackBox.left - inputBox.left) - 6 * scale) < .3 && Math.abs((trackBox.right - inputBox.right) + 6 * scale) < .3, 'track inset matches thumb travel');
+    assert(Math.abs(segBoxes[0].width - trackBox.width * 10 / 120) < 1, 'segment 1 pixel width');
+    assert(Math.abs((segBoxes[1].left - trackBox.left) - trackBox.width * 25 / 120) < 1, 'segment 2 pixel left');
+    assert(segBoxes[0].right < segBoxes[1].left - 1, 'unloaded gap has real pixel width');
+    const trackColor = getComputedStyle(document.querySelector('.fp-root .fp-seek-track')).backgroundColor;
+    const loadedColor = getComputedStyle(document.querySelector('.fp-root .fp-seek-loaded')).backgroundColor;
+    const playedColor = getComputedStyle(document.querySelector('.fp-root .fp-seek-played')).backgroundColor;
+    eq([trackColor, loadedColor, playedColor],
+      ['rgba(255, 255, 255, 0.18)', 'rgba(226, 238, 247, 0.5)', 'rgb(100, 223, 204)'], 'unloaded / buffered / played contrast');
+    eq(document.querySelector('.fp-root .fp-seek').getAttribute('aria-label'), '播放进度', 'range input keeps its semantics');
+
+    // 2. Played progress is independent from buffered; seeking past data never fills the hole.
+    video.currentTime = 40;
+    video.dispatchEvent(new Event('timeupdate'));
+    await wait(() => Math.abs(played() - 40 / 120 * 100) < .02, 'played progress follows currentTime');
+    video.currentTime = 72;
+    video.dispatchEvent(new Event('seeking'));
+    video.dispatchEvent(new Event('timeupdate'));
+    await wait(() => Math.abs(played() - 60) < .02, 'played progress jumps to seek target');
+    eq(pairs(), [[0, 10], [25, 40]], 'seek alone invents no loaded range');
+    buffer(video, [[0, 10], [70, 85]]);
+    await wait(() => spansOf()[1]?.start === 70, 'post-seek ranges follow video.buffered');
+    spans = spansOf();
+    eq(pairs(), [[0, 10], [70, 85]], 'new segment starts at real data, not at the seek barrier');
+    near(spans[1].left, 70 / 120 * 100, 'post-seek segment left');
+    near(spans[1].width, 15 / 120 * 100, 'post-seek segment width');
+    assert(spans[0].left + spans[0].width < spans[1].left - 1, 'unloaded hole 10-70 stays visible');
+
+    // 3. Keyboard seek and pointer scrub still work and never rewrite buffered segments.
+    window.dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowRight', cancelable: true}));
+    await wait(() => video.currentTime === 77, 'keyboard seek');
+    await wait(() => Math.abs(played() - 77 / 120 * 100) < .02, 'played progress follows keyboard seek');
+    eq(pairs(), [[0, 10], [70, 85]], 'keyboard seek keeps real spans');
+    const input = document.querySelector('.fp-root .fp-seek');
+    input.dispatchEvent(new PointerEvent('pointerdown', {bubbles: true}));
+    setValue(input, '96');
+    await wait(() => Math.abs(played() - 80) < .02, 'drag previews played position');
+    eq(pairs(), [[0, 10], [70, 85]], 'drag keeps real spans');
+    input.dispatchEvent(new PointerEvent('pointercancel', {bubbles: true}));
+    await wait(() => Math.abs(played() - 77 / 120 * 100) < .02, 'cancel restores played position');
+    eq(video.currentTime, 77, 'cancel keeps seek position');
+    input.dispatchEvent(new PointerEvent('pointerdown', {bubbles: true}));
+    setValue(input, '96');
+    input.dispatchEvent(new PointerEvent('pointerup', {bubbles: true}));
+    await wait(() => video.currentTime === 96, 'drag commits seek');
+    await wait(() => Math.abs(played() - 80) < .02, 'played progress after drag commit');
+
+    // 4. Switching to the next item clears all loaded segments and starts from zero.
+    document.querySelector('.fp-controls button[aria-label="下一项"]').click();
+    await wait(() => spansOf().length === 0, 'switch clears loaded spans');
+    eq(played(), 0, 'switch resets played progress');
+    await wait(() => closed.includes(9001), 'switch releases the previous stream');
+    const second = tune(await wait(() => document.querySelector('.fp-root video[data-url="fixture-media://9002"]'), 'second stream'), 60);
+    eq(video.isConnected, false, 'previous decoder detached');
+    Object.defineProperty(second, 'buffered', {configurable: true, value: ranges([0, 15])});
+    second.dispatchEvent(new Event('loadedmetadata'));
+    await wait(() => spansOf().length === 1, 'second item buffer');
+    eq(pairs(), [[0, 15]], 'new item shows only its own ranges');
+    near(spansOf()[0].width, 25, 'second item segment geometry');
+    eq(played(), 0, 'second item starts unplayed');
+
+    document.querySelector('.fp-btn-close').click();
+    await wait(() => !document.querySelector('.fp-root'), 'player closed');
+    return {segments: [2, 2, 1], opened, closed: closed.length};
+  } finally { await unmount(); Object.assign(desktop, previous); }
 };
 
 window.__card.frameFallback = async () => {
