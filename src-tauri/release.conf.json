@@ -2,6 +2,8 @@
   "bundle": {
     "resources": {
       "../target/engine/release/tdl-rust.exe": "tdl-rust.exe",
+      "../target/mpv/libmpv-2.dll": "libmpv-2.dll",
+      "../target/mpv/LICENSE.LGPL": "licenses/mpv/LICENSE.LGPL",
       "../LICENSE": "LICENSE",
       "../licenses/tmd-grammers/": "licenses/tmd-grammers/",
       "../licenses/THIRD-PARTY.txt": "licenses/THIRD-PARTY.txt",

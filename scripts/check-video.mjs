@@ -48,7 +48,11 @@ try{
 function previewIPC(){
  const stats={reads:0,writes:0,plans:0,confirmed:0,invalid:0};
  const entries=()=>Object.keys(sessionStorage).filter(id=>id.startsWith('preview:'));
- window.__TAURI_INTERNALS__={invoke:async(command,{account,root,key,value,scope,token})=>{
+ window.__TAURI_INTERNALS__={invoke:async(command,{account,root,key,value,scope,token,generation,action,peer,manual})=>{
+   if(account==='84'&&generation===1){
+     if(command==='sync_center'&&root==='simultaneous'&&action==='snapshot'&&peer===null)return {account,root,generation,sequence:1,groups:[]};
+     if(command==='cadence_focus'&&manual===false&&[null,'-7','-8'].includes(peer))return;
+   }
    const invalid=()=>{stats.invalid++;(stats.invalidCommands??=[]).push(command);throw Error('invalid preview IPC')};
    const roots={'42':['test-root','other'],'43':['test-root'],'test-user':['demo-root'],'84':['simultaneous']};
    if(!roots[account]?.includes(root))return invalid();
@@ -486,6 +490,30 @@ async function fixture(install){
  await until(()=>groupReads===1&&document.querySelector('.group-open')?.innerText.includes('已跟踪')&&!document.querySelector('.cg-meta [aria-label="暂时无法核验远端状态"]'),'online permission established');
  (await wait('.candidate-play')).click();const concurrent=await wait('.fp-video[src]');
  concurrent.muted=true;await concurrent.play();await until(()=>concurrent.currentTime>.05,'before queue');
+ if(navigator.userAgent.includes('Windows')) {
+   const native=await wait('.fp-btn-native:not(:disabled)');
+   const playback=Promise.withResolvers();let args,stopped;
+   desktop.mpvPlay=options=>{args=options;return playback.promise};
+   desktop.mpvStop=async session=>{stopped=session;playback.resolve(6)};
+   native.click();await wait('.fp-native');
+   if(!concurrent.paused||!concurrent.hasAttribute('src')||args.id!==9001||args.session.length!==36||stops!==0)throw Error('native handoff lost source');
+   (await wait('.fp-native button')).click();
+   await until(()=>!document.querySelector('.fp-native')&&Math.abs(concurrent.currentTime-6)<.1,'native resume position');
+   if(!concurrent.paused||stopped!==args.session||stops!==0)throw Error('native return changed lease');
+   press(' ');await until(()=>!concurrent.paused,'resume after native');
+   let rejected=false;
+   desktop.mpvPlay=async()=>{rejected=true;throw Error('fixture missing dll')};
+   native.click();await until(()=>rejected&&!concurrent.paused&&!document.querySelector('.fp-native'),'native fallback');
+   if(starts!==1||stops!==0)throw Error('native fallback changed lease');
+   const tray=Promise.withResolvers();
+   desktop.mpvPlay=options=>{args=options;return tray.promise};
+   desktop.mpvStop=async session=>{stopped=session;tray.resolve(7)};
+   native.click();await wait('.fp-native');
+   window.dispatchEvent(new Event('media-pause'));
+   await until(()=>!document.querySelector('.fp-native')&&concurrent.paused&&Math.abs(concurrent.currentTime-7)<.1,'native tray pause');
+   if(stopped!==args.session)throw Error('wrong native session stopped');
+   press(' ');await until(()=>!concurrent.paused,'resume after tray');
+ }
  const beforeQueue=concurrent.currentTime;
  workspace('queue');(await wait('.queue-primary:not(:disabled)')).click();
  await until(()=>!!endQueue&&document.querySelector('.queue-running'),'queue pending');

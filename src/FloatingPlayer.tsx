@@ -476,6 +476,14 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
   const watch = useRef(new WatchClock());
   const bridge = useRef<ReturnType<typeof nativePlayer> | null>(null);
   const [outside, setOutside] = useState(false);
+  /* 原生播放（mpv 独立窗口）：遮罩期间暂停本地 <video> 但不拆源，流授权保留到结束。 */
+  const [native, setNativeState] = useState(false);
+  const [nativeReturning, setNativeReturningState] = useState(false);
+  const nativeRef = useRef(false);
+  const nativeReturningRef = useRef(false);
+  const nativeSessionRef = useRef<string | null>(null);
+  const nativeTokenRef = useRef(0);
+  const nativeResumeRef = useRef(false);
   const independent = useRef(false);
   const remoteEvent = useRef<(e:PlayerEvent)=>void>(()=>{});
   const media = useMedia();
@@ -680,6 +688,138 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
     }, 1700);
   }
 
+  /* ---------- 原生播放（mpv 独立窗口） ---------- */
+  function setNative(next: boolean) {
+    nativeRef.current = next;
+    setNativeState(next);
+  }
+  function setNativeReturning(next: boolean) {
+    nativeReturningRef.current = next;
+    setNativeReturningState(next);
+  }
+  function nativeSourceId(): number | null {
+    const id = streamIdRef.current ?? localIdRef.current;
+    return typeof id === 'number' && Number.isInteger(id) && id > 0 ? id : null;
+  }
+  /* 强制结束原生播放（关闭 / 切源 / 卸载）：立即作废会话，晚到的 mpv_play 结果不再生效。 */
+  function stopNative() {
+    const session = nativeSessionRef.current;
+    nativeTokenRef.current++;
+    nativeSessionRef.current = null;
+    if (session) {
+      try {
+        void desktop.mpvStop(session).catch(() => {});
+      } catch {
+        /* 忽略 */
+      }
+    }
+    if (nativeRef.current) setNative(false);
+    if (nativeReturningRef.current) setNativeReturning(false);
+  }
+  /* 返回原播放器：请求 mpv 关闭窗口，继续等待 mpv_play resolve 以取得最后进度。 */
+  function returnNative() {
+    const session = nativeSessionRef.current;
+    if (!session || nativeReturningRef.current) return;
+    setNativeReturning(true);
+    const fail = () => {
+      if (nativeSessionRef.current !== session) return;
+      setNativeReturning(false);
+      flash('无法结束原生播放，请稍后重试');
+    };
+    try {
+      void desktop.mpvStop(session).catch(fail);
+    } catch {
+      fail();
+    }
+  }
+  function restoreNativeProgress(pos: number) {
+    const el = videoRef.current;
+    const dur = durationRef.current;
+    let target = Math.max(0, pos);
+    if (dur > 0) target = Math.min(target, Math.max(0, dur - 0.05));
+    setPaused(true);
+    setBuffering(false);
+    setTime(target);
+    if (el && el.getAttribute('src') && !detachedRef.current) {
+      try {
+        el.currentTime = target;
+      } catch {
+        /* 忽略 */
+      }
+      try {
+        el.pause();
+      } catch {
+        /* 忽略 */
+      }
+    }
+    if (kindRef.current === 'video' || kindRef.current === 'audio') saveProgress(rowRef.current, target, dur);
+    flash(`已返回原播放器 · ${fmtTime(target)}`);
+  }
+  async function startNative() {
+    if (nativeRef.current) return;
+    if (kindRef.current !== 'video' || phaseRef.current !== 'ready' || independent.current || outside) return;
+    const id = nativeSourceId();
+    if (id === null) {
+      flash('当前没有可用的播放源');
+      return;
+    }
+    const el = videoRef.current;
+    const wasPlaying = !!el && !el.paused && !pausedRef.current;
+    let start = timeRef.current;
+    try {
+      if (el && Number.isFinite(el.currentTime)) start = el.currentTime;
+    } catch {
+      /* 忽略 */
+    }
+    if (!Number.isFinite(start) || start < 0) start = 0;
+    const session = crypto.randomUUID();
+    const token = ++nativeTokenRef.current;
+    nativeSessionRef.current = session;
+    nativeResumeRef.current = wasPlaying;
+    setNative(true);
+    setNativeReturning(false);
+    setOpenMenu(null);
+    setBuffering(false);
+    setPaused(true);
+    signal.current?.end();
+    watch.current.break();
+    // 只暂停本地 <video> 避免双播；不调用拆源逻辑，流授权保留到原生播放结束。
+    if (el) {
+      try {
+        el.pause();
+      } catch {
+        /* 忽略 */
+      }
+    }
+    let result: number;
+    try {
+      result = await desktop.mpvPlay({
+        id,
+        session,
+        start,
+        volume: clamp01(volumeRef.current),
+        muted: mutedRef.current,
+        speed: rateRef.current,
+      });
+    } catch (reason) {
+      if (nativeTokenRef.current !== token || nativeSessionRef.current !== session) return;
+      nativeSessionRef.current = null;
+      setNative(false);
+      setNativeReturning(false);
+      flash('原生播放失败：' + errorText(reason));
+      if (nativeResumeRef.current) startPlayback();
+      nativeResumeRef.current = false;
+      return;
+    }
+    if (nativeTokenRef.current !== token || nativeSessionRef.current !== session) return;
+    nativeSessionRef.current = null;
+    setNative(false);
+    setNativeReturning(false);
+    const pos = typeof result === 'number' && Number.isFinite(result) && result >= 0 ? result : start;
+    restoreNativeProgress(pos);
+    nativeResumeRef.current = false;
+  }
+
   /* ---------- 窗口几何 ---------- */
   const toggleList = (next?: boolean) => {
     const value = next ?? !listOpen;
@@ -856,6 +996,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
   }
   /* 拆源：暂停、断开读取并释放流占用（暂停断读 / 切换 / 关闭）。 */
   function teardownSource(recordIt: boolean) {
+    stopNative();
     pendingSignal.current?.end();
     const el = videoRef.current;
     const target = rowRef.current;
@@ -933,8 +1074,13 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
     const next = bufferedSpans(el, dur);
     setSpans(current => (sameSpans(current, next) ? current : next));
   }
-
   function pausePlayback(record = true) {
+    if (nativeRef.current) {
+      // 托盘暂停或队列交接：等待原生窗口返回进度，不让失败回退重新出声。
+      nativeResumeRef.current = false;
+      returnNative();
+      return;
+    }
     pendingSignal.current?.end();
     signal.current?.end();
     watch.current.break();
@@ -975,6 +1121,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
   }
 
   function startPlayback() {
+    if (nativeRef.current) return;
     const k = kindRef.current;
     if (k === 'image') {
       if (pausedRef.current) setPaused(false);
@@ -1020,6 +1167,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
   }
 
   function togglePlayback() {
+    if (nativeRef.current) return;
     if (kindRef.current === 'other') return;
     if (pausedRef.current) startPlayback();
     else pausePlayback(true);
@@ -1053,6 +1201,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
   }
 
   function goTo(target: number, opts: {play: boolean; auto?: boolean}) {
+    stopNative();
     const items = rowsRef.current;
     if (target < 0 || target >= items.length) return;
     const current = rowRef.current;
@@ -1221,6 +1370,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
     const prevId = variantRef.current?.media_id ?? '';
     const nextId = resolved?.media_id ?? '';
     if (nextId !== prevId && kindRef.current === 'video') {
+      stopNative();
       // A failed source also sets paused, but explicitly picking a different
       // source is a retry. A deliberate pause must still defer all reads.
       if (phaseRef.current === 'error') retryLoad();
@@ -1547,6 +1697,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
 
   /* ---------- 关闭 ---------- */
   function requestClose() {
+    stopNative();
     bridge.current?.dispose();
     bridge.current = null;
     setOpenMenu(null);
@@ -1575,6 +1726,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
     requestClose();
   }
   function seekTo(target: number) {
+    if (nativeRef.current) return;
     if (kindRef.current !== 'video' && kindRef.current !== 'audio') return;
     const dur = durationRef.current;
     let value = Math.max(0, target);
@@ -1611,6 +1763,13 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
 
   const keyHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {});
   keyHandlerRef.current = (e: KeyboardEvent) => {
+    if (nativeRef.current) {
+      if (e.key === 'Escape' && !e.repeat) {
+        e.preventDefault();
+        returnNative();
+      }
+      return;
+    }
     if (independent.current) return;
     if (e.defaultPrevented || e.isComposing) return;
     const target = e.target as Element | null;
@@ -1816,6 +1975,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
   }, [outside, activeKey, title, paused, time, duration, volume, muted, speed, kind, phase, row.imageUrl, error, info.note, imgState, networkNote, localId]);
   useLayoutEffect(() => {
     const dispose = () => {
+      stopNative();
       bridge.current?.dispose();
       bridge.current = null;
       teardownSource(true);
@@ -2056,6 +2216,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
       }
     }
     return () => {
+      stopNative();
       genRef.current++;
       if (timerRef.current !== undefined) {
         window.clearTimeout(timerRef.current);
@@ -2191,6 +2352,9 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
   })) : [];
   const showPoster = kind === 'video' && phase !== 'ready';
   const showBigPlay = isTimeMedia && paused && !error && phase !== 'opening' && phase !== 'error';
+  const nativeId = streamIdRef.current ?? localIdRef.current;
+  const nativeReady =
+    desktop.available() && kind === 'video' && phase === 'ready' && !outside && !native && typeof nativeId === 'number' && Number.isInteger(nativeId) && nativeId > 0;
   const isFav = favHint && favHint.key === activeKey ? favHint.value : readFavorite(row);
   const wrapMode = playMode === 'loop' || playMode === 'shuffle';
   const canPrev = list.length > 1 && (wrapMode || (index >= 0 && index > 0));
@@ -2230,6 +2394,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
       data-dragging={dragging ? 'true' : undefined}
       data-list={listOpen ? 'open' : 'closed'}
       data-kind={kind}
+      data-native={native ? 'true' : undefined}
       data-paused={paused ? 'true' : undefined}
       data-narrow={narrow ? 'true' : undefined}
     >
@@ -2339,6 +2504,22 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
             >
               <Icon name="list" />
             </button>
+            {desktop.available() && navigator.userAgent.includes('Windows') && kind === 'video' ? (
+              <button
+                className="fp-btn fp-btn-text fp-btn-native fp-hide-mini"
+                type="button"
+                data-act="native"
+                disabled={!nativeReady}
+                aria-label="原生播放（mpv 独立窗口）"
+                title={nativeReady ? '原生播放（mpv 独立窗口）' : '视频就绪后可原生播放（mpv 独立窗口）'}
+                onClick={() => {
+                  void startNative();
+                }}
+              >
+                <Icon name="video" size={15} />
+                <span className="fp-btn-label">原生播放</span>
+              </button>
+            ) : null}
             {desktop.available() && <button className="fp-btn fp-hide-mini" type="button" title="独立窗口" aria-label="独立窗口" onClick={() => {
               if (!bridge.current) bridge.current = nativePlayer(event => remoteEvent.current(event));
             }}><Icon name="expand"/></button>}
@@ -2562,6 +2743,22 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
             </button>
           ) : null}
         </div>
+
+        {native ? (
+          <div className="fp-native" role="status" aria-live="polite">
+            <span className="fp-native-icon" aria-hidden="true">
+              <Icon name="video" size={24} />
+            </span>
+            <b>原生播放中</b>
+            <p>{nativeReturning ? '正在结束 mpv 独立窗口…' : '正在 mpv 独立窗口中播放，原播放器已暂停并保留进度。'}</p>
+            <div className="fp-native-actions">
+              <button className="fp-cta" type="button" disabled={nativeReturning} onClick={returnNative}>
+                {nativeReturning ? <span className="fp-spinner fp-spinner-sm" aria-hidden="true" /> : <Icon name="expand" size={15} />}
+                返回播放器
+              </button>
+            </div>
+          </div>
+        ) : null}
 
         <p className="fp-toast" role="status" aria-live="polite">
           {feedback}

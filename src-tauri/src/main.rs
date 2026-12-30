@@ -5,6 +5,7 @@ fn desktop_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
+mod mpv;
 mod shell;
 
 fn main() {
@@ -56,6 +57,8 @@ fn main() {
         .manage(tg_downloader::login::Login::default())
         .invoke_handler(tauri::generate_handler![
             desktop_version,
+            mpv::mpv_play,
+            mpv::mpv_stop,
             tg_downloader::network::network_totals,
             tg_downloader::web::web_control,
             tg_downloader::media::duration::index_duration,

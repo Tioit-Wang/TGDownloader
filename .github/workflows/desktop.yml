@@ -149,7 +149,10 @@ jobs:
           cargo fetch --locked --manifest-path "$UPSTREAM_DIR/Cargo.toml" --target "$HOST_TRIPLE"
           node scripts/notices.mjs "$UPSTREAM_DIR"
           config=src-tauri/release.unix.conf.json
-          if [[ "$RUNNER_OS" == Windows ]]; then config=src-tauri/release.conf.json; fi
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            pwsh -NoProfile -File scripts/prepare-mpv.ps1
+            config=src-tauri/release.conf.json
+          fi
           npm run tauri -- build --config "$config" --bundles "$BUNDLE" -- --locked
           if [[ "$RUNNER_OS" == Windows ]]; then node scripts/check-release.mjs "$UPSTREAM_DIR"; fi
           bash scripts/verify-bundle.sh

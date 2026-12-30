@@ -1054,3 +1054,48 @@
   padding:3px 8px;border-radius:8px;font-size:11px;flex-direction:row;gap:5px;background:#08121bd9;
 }
 .fp-root[data-mode="mini"] .fp-loading .fp-spinner {width:12px;height:12px;}
+
+/* 原生播放（mpv 独立窗口）遮罩：弹出期间覆盖整个窗口，禁用原播放器交互 */
+.fp-native {
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 56px 22px 88px;
+  color: var(--fp-ink);
+  text-align: center;
+  background: rgba(5, 12, 18, .88);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+  animation: fp-fade-in 160ms var(--fp-ease) both;
+}
+.fp-native-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 46px;
+  height: 46px;
+  margin-bottom: 2px;
+  border: 1px solid var(--fp-line);
+  border-radius: 50%;
+  background: var(--fp-accent-soft);
+  color: var(--fp-accent);
+}
+.fp-native b { color: #fff; font-size: 15px; font-weight: 650; line-height: 1.4; }
+.fp-native p { margin: 0; max-width: 40ch; color: var(--fp-muted); font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
+.fp-native-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 6px; }
+.fp-root[data-native="true"] .fp-list { opacity: .35; pointer-events: none; }
+.fp-root[data-native="true"] .fp-handles { pointer-events: none; }
+.fp-root[data-native="true"] .fp-toast { z-index: 60; }
+.fp-root .fp-btn-native { gap: 5px; padding: 0 8px; font-size: 11.5px; }
+.fp-root[data-mode="mini"] .fp-native { padding: 6px; gap: 4px; }
+.fp-root[data-mode="mini"] .fp-native-icon,
+.fp-root[data-mode="mini"] .fp-native p { display: none; }
+.fp-root[data-mode="mini"] .fp-native b { font-size: 12px; }
+.fp-root[data-mode="mini"] .fp-native-actions { margin-top: 0; }
+.fp-root[data-mode="mini"] .fp-native .fp-cta { height: 28px; padding: 0 10px; font-size: 11.5px; }
