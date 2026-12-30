@@ -492,4 +492,39 @@ function pointerVideoEvent(type) {
   return true;
 }
 
-window.__card = {runMain, runReduced, pointerSetup, pointerState, pointerResolve, pointerPart, pointerVideoEvent, pointerResetStreams};
+async function coverRecovery() {
+  const original = {covers: desktop.covers, previewCache: desktop.previewCache};
+  const canvas = document.createElement('canvas');
+  const jpeg = width => { canvas.width = width; return canvas.toDataURL('image/jpeg').split(',')[1]; };
+  const poster = jpeg(32), full = jpeg(320), calls = [0, 0, 0, 0, 0];
+  const saved = [];
+  desktop.previewCache = async (_, key, value) => {
+    if (value) saved.push(value.split(',')[1] === full);
+    return value || null;
+  };
+  desktop.covers = async (_, peer, rows) => {
+    const result = rows.map(row => {
+      const i = row.message_id - 100;
+      calls[i]++;
+      return i === 2 || (i === 1 && calls[i] === 1) ? null : full;
+    });
+    if (rows.some(row => row.message_id === 104) && calls[4] === 1) throw Error('temporary');
+    return result;
+  };
+  try {
+    const slots = await mount({rows: makeRows().map(row => ({...row, imageUrl: undefined, poster}))});
+    const widths = () => [...slots].map(slot => slot.querySelector('.cg-face img')?.naturalWidth || 0);
+    await wait(() => calls.every(Boolean), 'initial cover requests');
+    await sleep(4700);
+    eq(calls, [1, 2, 3, 1, 2], 'only transient or missing covers retry');
+    const result = {widths: widths(), calls, saved};
+    console.log('cover recovery', JSON.stringify(result));
+    eq(result.widths, [320, 320, 32, 320, 320], 'cover fallback and recovery ' + JSON.stringify(calls));
+    assert(calls[0] === 1 && calls[2] <= 3 && saved.length === 4 && saved.every(Boolean), 'bounded retry; save only full covers');
+    return result;
+  } finally {
+    await unmount();
+    Object.assign(desktop, original);
+  }
+}
+window.__card = {coverRecovery, runMain, runReduced, pointerSetup, pointerState, pointerResolve, pointerPart, pointerVideoEvent, pointerResetStreams};

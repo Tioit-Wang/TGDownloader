@@ -116,6 +116,8 @@ try {
   await waitFor('window.__card && typeof window.__card.runMain === "function"', 'fixture module');
   await evaluate('document.getElementById("root").remove()');
 
+  console.log('PASS cover recovery', await evaluate('window.__card.coverRecovery()'));
+
   // 1. reduced motion variant (isolated synthetic events)
   await send('Emulation.setEmulatedMedia', {features: [
     {name: 'prefers-color-scheme', value: 'light'},

@@ -9,7 +9,7 @@ import {previewSession,usePreviewWorkspace,type PreviewKey,type PreviewWorkspace
 import {photoPolicy,usePhotoPolicy,type PhotoRequest} from './photoPolicy';
 export {cache} from './previewStore';
 
-type Job={row:Row;photo:PhotoRequest|null;proxy:string;scope:string;visit?:string;live:()=>boolean;done:(url:string,save?:boolean)=>void;warn:(message:string)=>void};
+type Job={row:Row;photo:PhotoRequest|null;proxy:string;scope:string;visit?:string;live:()=>boolean;retry:()=>void;done:(url:string,save?:boolean)=>void;warn:(message:string)=>void};
 const waiting=new Set<Job>();let running=false;
 export function coverKey(scope:string,row:Row){
  return JSON.stringify([scopeKeyOf(scope),row.peer,row.message_id,row.catalog?.item??0,
@@ -59,9 +59,15 @@ async function pump(){
    // Keep the IPC batch bounded to two. Rust admits each fork against
    // the same physical budget as page reads and playback.
    await Promise.allSettled([jobs.slice(0,2),jobs.slice(2)].filter(batch=>batch.length).map(async batch=>{
-    const images=await desktop.covers(first.proxy,first.row.peer!,batch.map(j=>j.row),false,first.visit,batch.map(j=>j.photo));
+    const images=await desktop.covers(first.proxy,first.row.peer!,batch.map(j=>j.row),false,first.visit,batch.map(j=>j.photo)).catch(error=>{
+     // Native policy/permission failures are strings. Only retry transient reads.
+     if(error instanceof Error||error==='读取失败，请稍后重试')batch.forEach(j=>j.retry());
+     return undefined;
+    });
+    if(!images)return;
     batch.forEach((j,i)=>{
-     const image=images[i];if(!image||!j.live())return;
+     if(!j.live())return;
+     const image=images[i];if(!image){j.retry();return}
      if(typeof image==='string')j.done(`data:image/jpeg;base64,${image}`,true);
      else {
       j.done(`data:image/jpeg;base64,${image.temporary}`);
@@ -92,11 +98,13 @@ export default function Cover({row,localOnly=false,ahead}:{row:Row;localOnly?:bo
   const el=ref.current,session=previewSession(scope,registration);
   if(!el||inline||!session)return;
   let current:Job|undefined,frame:CoverJob|undefined,disposed=false;
+  let retryTimer:number|undefined;
   let visible=false;
   const load=()=>{
    if(disposed||!session.current())return;
    const photo=policy?{...policy,width:el.clientWidth,height:el.clientHeight,dpr:window.devicePixelRatio}:null;
    if(visible&&photo&&current?.photo&&current.photo.width===photo.width&&current.photo.height===photo.height&&current.photo.dpr===photo.dpr)return;
+   window.clearTimeout(retryTimer);
    if(current)waiting.delete(current);current=undefined;
    frame?.cancel();frame=undefined;
    if(localVideo)set(undefined);
@@ -105,7 +113,15 @@ export default function Cover({row,localOnly=false,ahead}:{row:Row;localOnly?:bo
    const live=()=>current===job&&session.current()&&(!policy||policy===photoPolicy());
    const update=(patch:Partial<Result>)=>set(old=>({...(old?.key===key&&old.registration===registration?old:{}),key,registration,...patch}));
    const warn=(warning:string)=>{update({warning});registration?.onWarning?.(warning)};
-   const job:Job={scope,proxy,row,photo,visit:registration?.visit,live,warn,done:(url,save)=>{
+   let retries=0;
+   const retry=()=>{
+    if(!live()||retries>=2)return;
+    retryTimer=window.setTimeout(()=>{
+     if(!live())return;
+     waiting.add(job);void pump();
+    },retries++===0?800:3200);
+   };
+   const job:Job={scope,proxy,row,photo,visit:registration?.visit,live,warn,retry,done:(url,save)=>{
     if(!live())return;
     update({url});if(!localVideo&&!photo)obs.disconnect();
     if(save)void session.cache(identity,url,live,warn);
@@ -149,10 +165,14 @@ export default function Cover({row,localOnly=false,ahead}:{row:Row;localOnly?:bo
   }
   if(policy)watchDpr();
   return ()=>{disposed=true;obs.disconnect();resize?.disconnect();resolution?.removeEventListener('change',watchDpr);
+   window.clearTimeout(retryTimer);
    frame?.cancel();if(current)waiting.delete(current);current=undefined};
  },[key,scope,proxy,inline,localVideo,remote,registration,ahead,policy]);
  const shown=src?.key===key&&src.registration===registration?src:undefined;
- const url=inline||shown?.url;
+ // A stripped JPEG is only a placeholder: never cache it or skip the full request.
+ const poster=!localVideo&&row.poster&&row.poster.length<=12288&&/^\/9j\/[A-Za-z0-9+/]+={0,2}$/.test(row.poster)
+  ?`data:image/jpeg;base64,${row.poster}`:undefined;
+ const url=inline||shown?.url||poster;
  const style=policy?{objectFit:'contain' as const,transform:'none',width:'100%',height:'100%'}:undefined;
  return <img ref={ref} alt="" src={url} title={shown?.warning} style={url?style:{...style,visibility:'hidden',width:'100%',height:'100%'}} decoding="async" draggable={false}/>;
 }
