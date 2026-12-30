@@ -82,6 +82,10 @@ pub(super) async fn read(
     // A sealed part is not an access grant. Keep the live source checks above
     // and serialize lookup/fill with the same per-service video lock.
     let media = Media::new(service.user.id, peer, message_id, media_id, size);
+    if let Some(data) = media.and_then(|key| service.download_window.get(key, offset)) {
+        service.user.pool.check_session()?;
+        return Ok(json!({"data": STANDARD.encode(data), "fetchedBytes": 0}));
+    }
     let (data, fetched) = part(media, &service.preview_dir, offset, len, async || {
         let input = service.backend.open(id, source).await?;
         service.backend.admit_preview(len).await;

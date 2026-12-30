@@ -50,10 +50,13 @@ function syncStatus(page:IndexedPage){
  return historyEnd(page)?`已同步 ${new Date().toLocaleTimeString()}`:
   page.gaps?.length?'历史仍有缺口，可继续补充':page.next?'索引已更新，历史未收全':'尚未确认历史范围';
 }
-function offlineRow(row:Row,denied=false):Row{
+function offlineRow(row:Row,denied=false,error=''):Row{
  if(!row.catalog)return row;
  const remote=row.catalog.remote==='deleted'?'deleted':denied||row.catalog.remote==='denied'?'denied':'unknown';
- return {...row,downloadBlocked:row.downloadBlocked??(remote==='unknown'?undefined:'远端不可用'),catalog:{...row.catalog,remote}};
+ // Only a transient head failure may retry an independently guarded JPEG.
+ const retryCover=error==='网络或引擎连接中断'&&row.kind==='video'&&!row.downloadBlocked&&
+  !row.catalog.historical&&remote==='unknown'&&(['normal','replaced'].includes(row.catalog.remote)||row.retryCover===true);
+ return {...row,retryCover,downloadBlocked:row.downloadBlocked??(remote==='unknown'?undefined:'远端不可用'),catalog:{...row.catalog,remote}};
 }
 export default function GroupFeed({verificationScope,visit,account,localOnly,target,scope,args,active,busy,queueRunning=false,enqueue}:Props){
  const [preparing,prepare]=useState(false);
@@ -235,6 +238,11 @@ export default function GroupFeed({verificationScope,visit,account,localOnly,tar
    setStatus(syncStatus(durable));
   }catch(e){
    if(!s.live)return;
+   if(before==null&&/^(?:Error: )?窗口处于后台$/.test(String(e))){
+    // A minimized WebView can still be visible to the renderer. Keep the
+    // catalog intact and retry on restore, not as a failed access check.
+    s.at=0;setStatus('窗口恢复后更新');return;
+   }
    s.failed=before;s.at=Date.now();enter();
    if(/平台等待|冷却/.test(String(e))){cool(true);return}
    setError(String(e));
@@ -242,7 +250,7 @@ export default function GroupFeed({verificationScope,visit,account,localOnly,tar
     s.failed=undefined;current.current=undefined;setData(undefined);
    }else if(current.current){
     const denied=/禁止保存|无权限|未获访问许可/.test(String(e));
-    publish({...current.current,rows:current.current.rows.map(r=>offlineRow(r,denied))});
+    publish({...current.current,rows:current.current.rows.map(r=>offlineRow(r,denied,String(e)))});
    }
    setStatus(current.current?'显示上次同步内容':'同步未完成');
   }finally{s.pending=false;if(s.live)setLoading(false)}
@@ -265,11 +273,13 @@ export default function GroupFeed({verificationScope,visit,account,localOnly,tar
   const first=cooling?undefined:setTimeout(refresh,100);
   const timer=setInterval(refresh,cooling?5000:15000);
   document.addEventListener('visibilitychange',resume);
+  window.addEventListener('focus',resume);
   window.addEventListener('media-activity',resume);
   document.addEventListener('close',resume,true);
   return ()=>{
    live=false;clearTimeout(first);clearInterval(timer);
    document.removeEventListener('visibilitychange',resume);
+   window.removeEventListener('focus',resume);
    window.removeEventListener('media-activity',resume);
    document.removeEventListener('close',resume,true);
   };
@@ -304,7 +314,7 @@ export default function GroupFeed({verificationScope,visit,account,localOnly,tar
   return ()=>clearTimeout(timer);
  },[shown,loading,error,busy,active,query,sorted,waterKey,localError,localOnly,ready,gap,water,cooling,awake,checked,reading.pending,reading.failure,paused]);
  const types={media:'全部媒体',video:'视频',image:'图片',gif:'GIF',files:'全部文件',audio:'音频',archive:'压缩包',document:'文档',other:'其他',all:'全部'};
- const rows=indexed?(shown?.rows??[]).map(raw=>{const row=videoVersions(raw);return localOnly||error?offlineRow(row,/禁止保存|无权限|未获访问许可/.test(error)):row}):data?.rows.filter(row=>{
+ const rows=indexed?(shown?.rows??[]).map(raw=>{const row=videoVersions(raw);return localOnly||error?offlineRow(row,/禁止保存|无权限|未获访问许可/.test(error),localOnly?'':error):row}):data?.rows.filter(row=>{
   let kind=row.catalog?.category??(row.kind==='photo'?'image':row.kind??'other');
   // Before the intake classifier was added, file rows were stored as other.
   if(kind==='other'||kind==='file'){

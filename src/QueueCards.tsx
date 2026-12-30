@@ -41,6 +41,7 @@ import QueueSourceFilter, {
   type QueueOrigin,
   type QueueOriginFilter,
 } from './QueueSourceFilter';
+import QueueMedia from './QueueMedia';
 import './QueueCards.css';
 
 type QueueJob = Omit<Job, 'dedupMark' | 'origin'> & {
@@ -113,6 +114,26 @@ export type QueueCardsProps = {
 type MenuState = {ids: Set<number>; x: number; y: number; trigger: HTMLElement | null; anchorId: number};
 type DeleteState = {job: Job; trigger: HTMLElement | null};
 
+type QueueLayout = 'grid' | 'list';
+const LAYOUT_KEY = 'tg-queue-layout-v1';
+
+/** 仅记住布局偏好：默认网格；存储不可用或写入异常值一律回落到网格。 */
+function readQueueLayout(): QueueLayout {
+  try {
+    return localStorage.getItem(LAYOUT_KEY) === 'list' ? 'list' : 'grid';
+  } catch {
+    return 'grid';
+  }
+}
+
+function rememberQueueLayout(layout: QueueLayout) {
+  try {
+    localStorage.setItem(LAYOUT_KEY, layout);
+  } catch {
+    /* 无可用本地存储时仅当前会话生效 */
+  }
+}
+
 function focusIfConnected(element: HTMLElement | null | undefined) {
   if (!element || !element.isConnected) return;
   try {
@@ -140,6 +161,26 @@ function IconMore() {
     <circle cx="3.2" cy="8" r="1.35" fill="currentColor" />
     <circle cx="8" cy="8" r="1.35" fill="currentColor" />
     <circle cx="12.8" cy="8" r="1.35" fill="currentColor" />
+  </svg>;
+}
+
+function IconLayoutGrid() {
+  return <svg className="qc-layout-icon" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+    <rect x="2" y="2" width="5" height="5" rx="1.4" fill="currentColor" />
+    <rect x="9" y="2" width="5" height="5" rx="1.4" fill="currentColor" />
+    <rect x="2" y="9" width="5" height="5" rx="1.4" fill="currentColor" />
+    <rect x="9" y="9" width="5" height="5" rx="1.4" fill="currentColor" />
+  </svg>;
+}
+
+function IconLayoutList() {
+  return <svg className="qc-layout-icon" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+    <circle cx="2.8" cy="4" r="1.3" fill="currentColor" />
+    <rect x="5.6" y="3" width="8.4" height="2" rx="1" fill="currentColor" />
+    <circle cx="2.8" cy="8" r="1.3" fill="currentColor" />
+    <rect x="5.6" y="7" width="8.4" height="2" rx="1" fill="currentColor" />
+    <circle cx="2.8" cy="12" r="1.3" fill="currentColor" />
+    <rect x="5.6" y="11" width="8.4" height="2" rx="1" fill="currentColor" />
   </svg>;
 }
 
@@ -189,6 +230,7 @@ export default function QueueCards({jobs, selected, select, locked, running, act
   const [tab, setTab] = useState<QueueTab>('all');
   const [originFilter, setOriginFilter] = useState<QueueOriginFilter>('all');
   const [query, setQuery] = useState('');
+  const [layout, setLayout] = useState<QueueLayout>(readQueueLayout);
   const [menu, setMenu] = useState<MenuState | null>(null);
   const [deleting, setDeleting] = useState<DeleteState | null>(null);
   const [opening, setOpening] = useState<number | null>(null);
@@ -358,6 +400,13 @@ export default function QueueCards({jobs, selected, select, locked, running, act
     setTab('all');
     setOriginFilter('all');
     setQuery('');
+  }
+
+  // 布局切换只改 ul.qc-list[data-layout]：筛选、选择、卡片 DOM 与封面播放都原地保留。
+  function chooseLayout(next: QueueLayout) {
+    if (next === layout) return;
+    setLayout(next);
+    rememberQueueLayout(next);
   }
 
   function runAction(action: MutateAction, ids: number[], event?: ReactMouseEvent<HTMLButtonElement>) {
@@ -557,6 +606,26 @@ export default function QueueCards({jobs, selected, select, locked, running, act
             <IconClose />
           </button>}
         </div>
+        <div className="qc-layout" role="group" aria-label="队列布局" title="切换下载队列显示方式">
+          <button
+            type="button"
+            className="qc-layout-btn"
+            aria-label="下载网格视图"
+            aria-pressed={layout === 'grid'}
+            title="网格视图：工作台风格卡片，便于浏览封面"
+            onClick={() => chooseLayout('grid')}>
+            <IconLayoutGrid /><span>网格</span>
+          </button>
+          <button
+            type="button"
+            className="qc-layout-btn"
+            aria-label="下载列表视图"
+            aria-pressed={layout === 'list'}
+            title="列表视图：紧凑单列横排，便于逐条核对"
+            onClick={() => chooseLayout('list')}>
+            <IconLayoutList /><span>列表</span>
+          </button>
+        </div>
       </div>
 
       <QueueSourceFilter value={originFilter} counts={originCounts} onChange={setOriginFilter} />
@@ -622,7 +691,7 @@ export default function QueueCards({jobs, selected, select, locked, running, act
                 : `其他状态中还有 ${visible.length} 项任务。`}
           </p>
           {(tab !== 'all' || originFilter !== 'all' || query) && <button type="button" className="qc-btn" onClick={resetFilters}>查看全部任务</button>}
-        </div> : <ul className="queue-list qc-list" aria-label="本机下载任务">
+        </div> : <ul className="queue-list qc-list" data-layout={layout} aria-label="本机下载任务">
           {results.map((job, index) => {
             const active = progressById.get(job.id);
             const receipt = receiptById.get(job.id);
@@ -678,69 +747,73 @@ export default function QueueCards({jobs, selected, select, locked, running, act
                 const trigger = event.currentTarget.querySelector<HTMLInputElement>('input[type="checkbox"]');
                 openMenuForJob(job, trigger, event.clientX, event.clientY);
               }}>
-              <div className="qc-top">
-                <label className="queue-check qc-check" title={`选择任务 #${job.id}`}>
-                  <input type="checkbox" checked={checked} onChange={event => toggleOne(job.id, event.target.checked)} aria-label={`选择任务 #${job.id}`} />
-                </label>
-                <span className="queue-id qc-id">#{job.id}</span>
-                <span className={`queue-state qc-state queue-state-${stateClass}`}>{stateLabelOf(display)}</span>
-                {job.attempt > 0 && <span className="queue-attempt qc-attempt" title={`已尝试 ${job.attempt} 次`}>尝试 {job.attempt} 次</span>}
-                <button
-                  type="button"
-                  className="qc-more"
-                  aria-label={`任务 #${job.id} 的更多操作`}
-                  aria-haspopup="dialog"
-                  title="更多操作（右键或 Shift+F10）"
-                  onClick={event => {
-                    const trigger = event.currentTarget;
-                    const rect = trigger.getBoundingClientRect();
-                    openMenuForJob(job, trigger, rect.right - 232, rect.bottom + 4);
-                  }}>
-                  <IconMore />
-                </button>
+              <div className="qc-media-wrap" onClick={event => event.stopPropagation()}>
+                <QueueMedia job={job} display={display} />
+                <div className="qc-top">
+                  <label className="queue-check qc-check" title={`选择任务 #${job.id}`}>
+                    <input type="checkbox" checked={checked} onChange={event => toggleOne(job.id, event.target.checked)} aria-label={`选择任务 #${job.id}`} />
+                    <span className="qc-box" aria-hidden="true"><IconCheck /></span>
+                  </label>
+                  <span className={`queue-state qc-state queue-state-${stateClass}`}>{stateLabelOf(display)}</span>
+                  <button
+                    type="button"
+                    className="qc-more"
+                    aria-label={`任务 #${job.id} 的更多操作`}
+                    aria-haspopup="dialog"
+                    title="更多操作（右键或 Shift+F10）"
+                    onClick={event => {
+                      const trigger = event.currentTarget;
+                      const rect = trigger.getBoundingClientRect();
+                      openMenuForJob(job, trigger, rect.right - 232, rect.bottom + 4);
+                    }}>
+                    <IconMore />
+                  </button>
+                </div>
               </div>
-              <div className="qc-sourcebar">
-                <span className="qc-origin" data-origin={origin} title={originInfo.description}>
-                  <span className="qc-origin-dot" aria-hidden="true" />
-                  <span className="qc-origin-key">来源</span>
-                  <span className="qc-origin-name">{originInfo.label}</span>
-                </span>
-                {showStarted && <span
-                  className={`qc-flag ${started ? 'qc-flag-started' : 'qc-flag-unstarted'}`}
-                  data-started={started ? 'true' : 'false'}
-                  title={started ? '已开始过传输；之后重试或恢复仍保留起传标记' : '尚未开始传输；授权撤销、暂停、低空间或冷却会阻止起传'}>
-                  {started ? '已起传' : '未起传'}
-                </span>}
-                {dedupMark && <span className="qc-flag qc-flag-dedup" title="多特征疑似重复：只标记提示，不代表正文相同，也不会自动合并或删除文件">疑似重复</span>}
-              </div>
-              <div className="qc-file">
+              <div className="qc-body">
                 <b className="qc-name" title={job.path}>{fileNameOf(job.path)}</b>
                 <p className="queue-path qc-path" title={job.path}>{job.path}</p>
-              </div>
-              {showProgress && <div className="qc-progress">
-                <progress
-                  max={indeterminate ? 1 : total}
-                  value={indeterminate ? undefined : value}
-                  className={indeterminate ? 'is-indeterminate' : undefined}
-                  aria-label={`任务 #${job.id} ${cooldown ? '等待' : '下载'}进度`}
-                />
-                <div className="qc-progress-line">
-                  <span className="qc-progress-text" title={active && !indeterminate ? `${value.toLocaleString()} / ${total.toLocaleString()} 字节` : undefined}>{progressText}</span>
-                  <span className="qc-progress-speed">{speedText}</span>
+                <div className="qc-sourcebar">
+                  <span className="qc-origin" data-origin={origin} title={originInfo.description}>
+                    <span className="qc-origin-dot" aria-hidden="true" />
+                    <span className="qc-origin-key">来源</span>
+                    <span className="qc-origin-name">{originInfo.label}</span>
+                  </span>
+                  {showStarted && <span
+                    className={`qc-flag ${started ? 'qc-flag-started' : 'qc-flag-unstarted'}`}
+                    data-started={started ? 'true' : 'false'}
+                    title={started ? '已开始过传输；之后重试或恢复仍保留起传标记' : '尚未开始传输；授权撤销、暂停、低空间或冷却会阻止起传'}>
+                    {started ? '已起传' : '未起传'}
+                  </span>}
+                  {dedupMark && <span className="qc-flag qc-flag-dedup" title="多特征疑似重复：只标记提示，不代表正文相同，也不会自动合并或删除文件">疑似重复</span>}
                 </div>
-              </div>}
-              {reason && <p className="queue-reason qc-reason" data-tone={reasonTone}>{reason}</p>}
-              {!reason && dispatchNote && <p className="qc-dispatch">{dispatchNote}</p>}
-              {display === 'skipped' && <p className="queue-hint qc-skipped-hint">{job.reason === '远端已删除' ? '远端已删除，无法重试。可取消此任务，已有本地文件不受影响。' : SKIPPED_HINT}</p>}
-              {receipt && <p className="queue-row-receipt qc-receipt">
-                <IconCheck /> 本次运行已校验{receipt.sha256 ? ` · SHA-256 ${receipt.sha256.slice(0, 12)}…` : ''}
-              </p>}
-              <p className="queue-meta qc-meta">
-                {bytesExact && <span title={bytesExact}>{formatBytes(job.bytes)}</span>}
-                <span>会话 {job.peer}</span>
-                <span>消息 {job.message}</span>
-                {cooldownText && <span className="queue-available qc-available">{cooldownText}</span>}
-              </p>
+                {showProgress && <div className="qc-progress">
+                  <progress
+                    max={indeterminate ? 1 : total}
+                    value={indeterminate ? undefined : value}
+                    className={indeterminate ? 'is-indeterminate' : undefined}
+                    aria-label={`任务 #${job.id} ${cooldown ? '等待' : '下载'}进度`}
+                  />
+                  <div className="qc-progress-line">
+                    <span className="qc-progress-text" title={active && !indeterminate ? `${value.toLocaleString()} / ${total.toLocaleString()} 字节` : undefined}>{progressText}</span>
+                    <span className="qc-progress-speed">{speedText}</span>
+                  </div>
+                </div>}
+                {reason && <p className="queue-reason qc-reason" data-tone={reasonTone}>{reason}</p>}
+                {!reason && dispatchNote && <p className="qc-dispatch" title={dispatchNote}><span className="qc-dispatch-text">{dispatchNote}</span></p>}
+                {display === 'skipped' && <p className="queue-hint qc-skipped-hint">{job.reason === '远端已删除' ? '远端已删除，无法重试。可取消此任务，已有本地文件不受影响。' : SKIPPED_HINT}</p>}
+                {receipt && <p className="queue-row-receipt qc-receipt">
+                  <IconCheck /> 本次运行已校验{receipt.sha256 ? ` · SHA-256 ${receipt.sha256.slice(0, 12)}…` : ''}
+                </p>}
+                <p className="queue-meta qc-meta">
+                  <span className="queue-id qc-id">#{job.id}</span>
+                  {bytesExact && <span title={bytesExact}>{formatBytes(job.bytes)}</span>}
+                  <span>会话 {job.peer}</span>
+                  <span>消息 {job.message}</span>
+                  {job.attempt > 0 && <span className="queue-attempt qc-attempt" title={`已尝试 ${job.attempt} 次`}>尝试 {job.attempt} 次</span>}
+                  {cooldownText && <span className="queue-available qc-available">{cooldownText}</span>}
+                </p>
+              </div>
               <div className="qc-actions">
                 <div className="qc-actions-primary">
                   {quick.map(key => {

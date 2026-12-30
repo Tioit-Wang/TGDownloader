@@ -508,18 +508,21 @@ async function coverRecovery() {
       calls[i]++;
       return i === 2 || (i === 1 && calls[i] === 1) ? null : full;
     });
-    if (rows.some(row => row.message_id === 104) && calls[4] === 1) throw Error('temporary');
+    if (rows.some(row => row.message_id === 104) && calls[4] === 1) throw '网络或引擎连接中断';
     return result;
   };
   try {
-    const slots = await mount({rows: makeRows().map(row => ({...row, imageUrl: undefined, poster}))});
+    // Keep the batch-level transport failure isolated even if viewport priority reorders cards.
+    const slots = await mount({rows: makeRows().map((row,i) => ({...row, peer:i===4?'-8':row.peer, imageUrl: undefined, poster,
+      ...(i===4?{retryCover:true,catalog:{remote:'unknown',local:'none',item:0,version:row.media_id}}:{})}))});
     const widths = () => [...slots].map(slot => slot.querySelector('.cg-face img')?.naturalWidth || 0);
     await wait(() => calls.every(Boolean), 'initial cover requests');
     await sleep(4700);
     eq(calls, [1, 2, 3, 1, 2], 'only transient or missing covers retry');
     const result = {widths: widths(), calls, saved};
     console.log('cover recovery', JSON.stringify(result));
-    eq(result.widths, [320, 320, 32, 320, 320], 'cover fallback and recovery ' + JSON.stringify(calls));
+    eq(result.widths, [320, 320, 0, 320, 320], 'no blurred poster on failed cover ' + JSON.stringify(calls));
+    assert(!slots[2].querySelector('.cg-face img').hasAttribute('src') && slots[2].querySelector('.cg-fallback svg'), 'type icon replaces stripped JPEG');
     assert(calls[0] === 1 && calls[2] <= 3 && saved.length === 4 && saved.every(Boolean), 'bounded retry; save only full covers');
     return result;
   } finally {
@@ -528,3 +531,134 @@ async function coverRecovery() {
   }
 }
 window.__card = {coverRecovery, runMain, runReduced, pointerSetup, pointerState, pointerResolve, pointerPart, pointerVideoEvent, pointerResetStreams};
+
+window.__card.groupSelection = async () => {
+  const rows = makeRows(5);
+  rows[2].downloadBlocked = 'unavailable';
+  try {
+    await mount({rows});
+    const pick = () => [...stage.querySelectorAll('.candidate-slot[data-selected=true]')].map(e=>Number(e.dataset.message)).sort();
+    const click = async selector => {stage.querySelector(selector).click();await frame();};
+    const key = async value => {
+      stage.querySelector('.cg-invert').dispatchEvent(new KeyboardEvent('keydown',{key:value,ctrlKey:true,bubbles:true,cancelable:true}));
+      await frame();
+    };
+    await click('.cg-select-all');
+    eq(pick(),[100,101,103,104],'skip blocked rows');
+    await key('a');eq(pick().length,4,'repeat select all is idempotent');
+    await click('.cg-invert');eq(pick(),[],'invert all');
+    await click('[data-message="100"] .candidate-pick input');
+    await key('i');eq(pick(),[101,103,104],'invert partial selection');
+    const query = stage.querySelector('.cg-search-input');
+    const filter = async (text,count) => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(query,text);
+      query.dispatchEvent(new Event('input',{bubbles:true}));
+      await wait(()=>stage.querySelectorAll('.candidate-slot').length===count,'filtered selection');
+    };
+    await filter('#101',1);await click('.cg-invert');await filter('',5);
+    eq(pick(),[103,104],'filtered inversion preserves hidden selection');
+    await click('.cg-clear');eq(pick(),[],'clear all');
+    return {selectable:4,blocked:1};
+  } finally {await unmount();}
+};
+
+window.__card.queuePlayback = async () => {
+  const {default: QueueCards} = await import('../src/QueueCards');
+  const previous = {...desktop};
+  const opened = [], closed = [], mutations = [];
+  Object.assign(desktop, {
+    available: () => true, covers: async () => [null], previewCache: async () => null,
+    mediaPage: async () => { throw Error('no library in fixture'); },
+    stream: async (_, row, close) => {
+      if (close !== undefined) { closed.push(close); return 0; }
+      opened.push([row.message_id, row.media_id, row.size]); return 811;
+    },
+  });
+  const job = {id:31, peer:'-7', message:81, media_id:'document:12', path:'sample.mp4', bytes:8000000, state:'downloading', attempt:1, available:0};
+  const render = (bytes, completed=false, paused=false) => {
+    const jobs = [{...job, state:completed?'completed':paused?'paused':'downloading'}, {...job,id:32,path:'notes.pdf'}, {...job,id:33,state:'paused'}];
+    root.render(h(MediaHost, {scope:'["demo","root"]',view:'queue',jobs,proxy:'',download:async()=>{}},
+      h(QueueCards,{jobs, selected:new Set(), select:ids=>{if(ids.size)mutations.push('select');}, locked:false,
+        running:!completed, act:()=>mutations.push('act'),remove:()=>mutations.push('remove'),
+        progress:completed?[]:[{at:31,bytes,total:job.bytes,bps:100000}], receipts:[], now:1})));
+  };
+  try {
+    stage = document.createElement('div'); document.body.appendChild(stage); root=createRoot(stage);
+    render(800000);
+    const button = await wait(()=>stage.querySelector('.qc-media-play'), 'active task play button');
+    eq(stage.querySelectorAll('.qc-media-play').length,1,'exclude paused/non-video');
+    stage.querySelector('[aria-label="下载列表视图"]').click();
+    await wait(()=>stage.querySelector('.qc-list[data-layout=list]'),'list layout');
+    eq(button.isConnected,true,'list reuses active task');
+    button.click();
+    await wait(()=>opened.length && document.querySelector('.fp-btn-close'),'open while downloading');
+    eq(opened,[[81,'document:12',8000000]],'exact queue source');
+    const video = await wait(()=>document.querySelector('.fp-root video[data-url="fixture-media://811"]'),'queue stream attached');
+    // The fixture stores src in data-url to prevent real network requests.
+    const attr = video.getAttribute.bind(video);
+    video.getAttribute = key => key === 'src' ? video.src : attr(key);
+    Object.defineProperties(video,{duration:{value:120}, currentTime:{value:0,writable:true}});
+    video.dispatchEvent(new Event('loadedmetadata'));
+    const seek = await wait(()=>document.querySelector('.fp-seek[max="120"]:enabled'),'seek available');
+    seek.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(seek,'72');
+    seek.dispatchEvent(new Event('input',{bubbles:true}));
+    seek.dispatchEvent(new PointerEvent('pointerup',{bubbles:true}));
+    await wait(()=>video.currentTime===72,'seek beyond downloaded progress');
+    seek.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(seek,'15');
+    seek.dispatchEvent(new Event('input',{bubbles:true}));
+    seek.dispatchEvent(new PointerEvent('pointercancel',{bubbles:true}));
+    await frame();eq(video.currentTime,72,'cancel scrub keeps previous position');
+    stage.querySelector('[aria-label="下载网格视图"]').click();
+    await wait(()=>stage.querySelector('.qc-list[data-layout=grid]'),'grid layout');
+    eq(video.isConnected,true,'layout switch keeps decoder');
+    eq(closed,[],'seek keeps stream open');
+    render(4000000);
+    await wait(()=>stage.querySelector('.qc-progress-text')?.textContent.includes('50%'),'progress while player open');
+    document.querySelector('.fp-btn-close').click();
+    await wait(()=>closed.includes(811),'release player only');
+    render(6000000);
+    await wait(()=>stage.querySelector('.qc-progress-text')?.textContent.includes('75%'),'progress after close');
+    render(6000000,false,true);
+    await wait(()=>!stage.querySelector('.qc-media-play'),'paused row ignores late progress');
+    render(8000000,true);
+    const local=await wait(()=>stage.querySelector('[title="本地播放"]'),'switch to local');
+    local.click();
+    await wait(()=>document.querySelector('.fp-root video')?.src==='fixture-media://31','completed source');
+    eq(opened.length,1,'no remote reopen'); eq(mutations,[],'no queue mutation');
+    return {progress:[10,50,75,100],opened:opened.length,closed:closed.length};
+  } finally { await unmount(); Object.assign(desktop,previous); }
+};
+
+window.__card.frameFallback = async () => {
+  const previous = {...desktop};
+  const calls = [], saved = [], closed = [];
+  let finish;
+  const canvas = document.createElement('canvas'); canvas.width=320; canvas.height=180;
+  const rows = makeRows(1).map(row=>({...row,imageUrl:undefined,size:8000000}));
+  Object.assign(desktop,{
+    covers:async()=>[{frame:true}], previewCache:async(_,key,value)=>{if(value)saved.push(value);return saved[0]||null;},
+    previewFrame:async(_,row,visit,id)=>{
+      if(id!==undefined){closed.push(id);return 0;}
+      calls.push(row.message_id);return new Promise(resolve=>{finish=resolve});
+    },
+  });
+  try {
+    await mount({rows}); await wait(()=>finish,'missing cover opens a bounded frame');
+    await unmount(); finish(615); await wait(()=>closed.includes(615),'close stale frame');
+    eq(saved,[],'late open cannot overwrite another poster');
+    finish=undefined;
+    const slots=await mount({rows});await wait(()=>finish,'second open');finish(616);
+    const v=await wait(()=>document.querySelector('video[data-url="fixture-media://616"]'),'dedicated frame video');
+    Object.defineProperties(v,{videoWidth:{value:320},videoHeight:{value:180}});
+    const proto=CanvasRenderingContext2D.prototype, draw=proto.drawImage;
+    try { proto.drawImage=function(){draw.call(this,canvas,0,0)};v.dispatchEvent(new Event('loadeddata')); }
+    finally {proto.drawImage=draw;}
+    await wait(()=>saved.length===1&&closed.includes(616)&&slots[0].querySelector('img')?.naturalWidth===320,'persist clear frame');
+    await unmount();const again=await mount({rows});
+    await wait(()=>again[0].querySelector('img')?.naturalWidth===320,'cached frame restored');
+    eq(calls,[100,100],'cache hit never reopens video');
+    return {frames:closed.length,cached:saved.length};
+  } finally {await unmount();Object.assign(desktop,previous);}
+};

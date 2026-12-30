@@ -37,10 +37,11 @@ style.textContent=`main.desk-pane{display:block!important;height:400px!important
 // One card per row lets a real one-row scroll cross 60 -> 59 without changing the dataset.
 if(mixed)style.textContent+=`main.desk-pane{height:900px!important}.candidate-slot{height:75px!important}.candidate{height:74px!important}`;
 document.head.append(style);
-const cv=document.createElement('canvas');cv.width=cv.height=2;
+// Model a usable server cover, not an inline stripped placeholder.
+const cv=document.createElement('canvas');cv.width=320;cv.height=180;
 const pixel=cv.toDataURL('image/jpeg').split(',')[1];
 const paged=['water','speed'].includes(mode);
-let cooling=mode==='cool',count=paged?112:mode==='cool'||mode==='visit'?16:0;
+let cooling=mode==='cool',count=paged?112:['cool','visit','restore'].includes(mode)?16:0;
 let next=paged?889:null,head=1000,serial=0,reads=0;
 if(mixed){count=96;next=head-count+1} // cached 24 videos + 72 photos, ready to measure before head refresh
 const page=()=>({root,cooling,next,count,bytes:count*4096,anchor:null,newest:count?head:null,
@@ -75,6 +76,7 @@ window.__TAURI_INTERNALS__={async invoke(cmd,args={}){
   if(cooling)failures.push('cool-preview');
   trace.push({cursor:args.before??null,visible:cards().length,screen:$('.candidate-shell')?.dataset.screen});
   requests.push(args.before??null);times.push(performance.now());
+  if(mode==='restore'&&requests.length===1)throw '窗口处于后台';
   if(mixed){
    const {screen,first,fast}=$('.candidate-shell').dataset;
    const ahead=cards().length-first-screen;
@@ -186,6 +188,12 @@ window.exerciseWater=async()=>{
    eq('entry ms',mode==='timeout'?5000:mode==='skip'?120:0,ms);
    gate.resolve();await wait(()=>requests.length===2,'continuation');nextGate.resolve();
    await wait(()=>cards().length===40,'continued');eq('continued pages',[null,977],requests);
+  }else if(mode==='restore'){
+   await wait(()=>requests.length===1&&!refresh().disabled,'background head settled');
+   eq('keep cached grid without stale warning',[16,false],[cards().length,!!$('[role=alert]')]);
+   window.dispatchEvent(new Event('focus'));
+   await wait(()=>requests.length===2,'retry on restore');
+   eq('only head retried',[null,null],requests);
   }else if(mode==='cool'){
    await wait(()=>cards().length===16,'cached');refresh().click();await sleep(300);open();
    await wait(()=>reads>=2&&cards().length===16,'reopened');refresh().click();await sleep(300);

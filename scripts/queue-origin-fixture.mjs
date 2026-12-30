@@ -65,6 +65,32 @@ window.__t4aInvoke = async (cmd, args = {}) => {
     return {daily: 1_000_000_000, monthly: 10_000_000_000, start: 0, end: 0, today: 0, month: 0, confirmed: 0, day: '合成日', open: true};
   }
   if (cmd === 'preview_cache') return null;
+  if (cmd === 'media_covers') {
+    const row = mixedRows().find(item => item.state === 'downloading');
+    const choice = args.choices?.[0];
+    if (args.peer !== row.peer || args.choices?.length !== 1 || choice.message_id !== row.message ||
+        choice.media_id !== row.media_id || choice.size !== row.bytes) {
+      probe.errors.push('media_covers:invalid');
+      throw Error('unexpected synthetic queue cover');
+    }
+    return [null];
+  }
+  if (cmd === 'media_page') {
+    const filter = args.filter;
+    const scope = JSON.stringify(['demo-user', 'demo-root']);
+    if (!filter || filter.workspaceScope !== scope || !Number.isSafeInteger(filter.coverId) || filter.coverId <= 0) {
+      probe.errors.push('media_page:invalid');
+      throw Error('invalid synthetic media_page filter');
+    }
+    const row = probe.rows.find(item => item.id === filter.coverId && item.state === 'completed' && /\.(mp4|webm|mkv)$/i.test(item.path));
+    if (!row) return {rows: [], more: false};
+    return {rows: [{
+      id: row.id, peer: row.peer, message: row.message, media_id: row.media_id,
+      name: row.path.split('/').pop(), format: row.path.split('.').pop().toLowerCase(),
+      bytes: row.bytes, finished: 0, favorite: false, durationMs: null,
+      coverKey: row.id.toString(16).padStart(64, '0'),
+    }], more: false};
+  }
   if (cmd === 'transfer_policy') {
     probe.transfers.push(structuredClone(args));
     return null;
@@ -246,6 +272,17 @@ async function phaseQueueMixed() {
   await wait(() => selectedCount() === 0, 'clear selection');
   sourceChip('all').click();
   await wait(() => resultCount() === 9, 'back to all sources');
+  check(qa('.qc-card').every(node => node.querySelector('.qc-media .qc-media-type') && node.querySelector('.qc-check input[type="checkbox"]')), 'cards keep media face and selection control');
+  const box = id => card(id).querySelector('.qc-check input[type="checkbox"]');
+  box(101).click();
+  await wait(() => selectedCount() === 1, 'first card checkbox selected');
+  box(103).click();
+  await wait(() => selectedCount() === 2 && card(101).classList.contains('is-selected') && card(103).classList.contains('is-selected'), 'card checkbox multi-select');
+  check(text(batchButton('暂停')) === '暂停 · 2' && text(batchButton('取消')) === '取消 · 2', 'multi-select batch scope ' + text(batchButton('暂停')) + ' ' + text(batchButton('取消')));
+  box(101).click();
+  await wait(() => selectedCount() === 1, 'first card checkbox cleared');
+  box(103).click();
+  await wait(() => selectedCount() === 0, 'card checkbox multi-select cleared');
   check(probe.errors.length === 0, 'unexpected IPC mixed ' + probe.errors.join(','));
   return 'mixed sources, origin labels, started/dedup badges, derived reasons, search/filter counts';
 }
@@ -337,7 +374,8 @@ async function phaseQueueBatch() {
   await wait(() => resultCount() === 3 && idsOf() === '303,306,307', 'subscription rows after retry ' + idsOf());
   q('.qc-check-all input').click();
   await wait(() => selectedCount() === 3, 'select subscription rows');
-  card(303).dispatchEvent(new MouseEvent('contextmenu', {bubbles: true, cancelable: true, clientX: 320, clientY: 260}));
+  check(!!card(303).querySelector('.qc-media'), 'card media face present before menu');
+  card(303).querySelector('.qc-media').dispatchEvent(new MouseEvent('contextmenu', {bubbles: true, cancelable: true, clientX: 320, clientY: 260}));
   await wait(() => !!q('.task-popup[open]'), 'menu open');
   check(text(q('.task-popup[open] .qc-menu-title')) === '已选 3 项', 'menu uses selected visible intersection ' + text(q('.task-popup[open] .qc-menu-title')));
   const pauseItem = qa('.task-popup[open] .qc-menu-item').find(button => text(button).startsWith('暂停'));
@@ -353,6 +391,12 @@ async function phaseQueueBatch() {
   await wait(() => resultCount() === 3, 'leave batch view on subscription filter');
   q('.qc-check-all input').click();
   await wait(() => selectedCount() === 3, 'leave selected subscription for screenshot');
+  const more = card(303).querySelector('.qc-more');
+  check(!!more && !more.disabled, 'card more button reachable');
+  more.click();
+  await wait(() => !!q('.task-popup[open]') && text(q('.task-popup[open] .qc-menu-title')) === '已选 3 项', 'more button menu scope');
+  q('.task-popup[open]').dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true, cancelable: true}));
+  await wait(() => !q('.task-popup[open]') && document.activeElement === more, 'more button menu closes and restores focus');
   check(probe.errors.length === 0, 'unexpected IPC batch ' + probe.errors.join(','));
   return 'batch/menu IDs are restricted to selected rows inside combined filters';
 }
@@ -378,6 +422,18 @@ async function phaseQueueNarrow() {
   check(metrics.doc <= metrics.view && metrics.cards <= metrics.cardsClient && metrics.sources <= metrics.sourcesClient && metrics.cardRight <= metrics.view, 'narrow overflow ' + JSON.stringify(metrics));
   check(qa('.qc-source-chip').every(button => button.getBoundingClientRect().width > 0), 'source chips visible at 360px');
   check(q('.qc-sourcebar .qc-origin') && q('.qc-dispatch'), 'narrow keeps source row and dispatch note');
+  const narrowBox = card(101).querySelector('.qc-check input[type="checkbox"]');
+  narrowBox.click();
+  await wait(() => selectedCount() === 1 && card(101).classList.contains('is-selected'), 'narrow checkbox selects card');
+  const narrowMore = card(101).querySelector('.qc-more');
+  narrowMore.click();
+  await wait(() => !!q('.task-popup[open]'), 'narrow more opens menu');
+  const menuRect = q('.task-popup[open]').getBoundingClientRect();
+  check(menuRect.left >= 0 && menuRect.top >= 0 && menuRect.right <= window.innerWidth && menuRect.bottom <= window.innerHeight, 'narrow menu stays inside viewport ' + JSON.stringify(menuRect));
+  q('.task-popup[open]').dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true, cancelable: true}));
+  await wait(() => !q('.task-popup[open]'), 'narrow menu closes');
+  narrowBox.click();
+  await wait(() => selectedCount() === 0, 'narrow selection clears');
   check(probe.errors.length === 0, 'unexpected IPC narrow ' + probe.errors.join(','));
   return '360px layout keeps source controls and cards within the viewport';
 }

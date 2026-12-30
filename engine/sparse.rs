@@ -207,9 +207,66 @@ where
     Ok(result)
 }
 
+// Per-engine download -> playback handoff, after live source validation.
+// Keep up to 4 head blocks per media and a rolling window of recent data.
+type WindowBlock = ([u8; 32], u64, Vec<u8>);
+#[derive(Default)]
+pub(super) struct DownloadWindow {
+    blocks: std::sync::Mutex<std::collections::VecDeque<WindowBlock>>,
+}
+
+impl DownloadWindow {
+    pub fn publish(&self, media: Media, offset: u64, data: &[u8]) {
+        if !offset.is_multiple_of(PART)
+            || offset >= media.size
+            || data.len() as u64 > media.size - offset
+        {
+            return;
+        }
+        let Ok(mut blocks) = self.blocks.lock() else { return };
+        for (index, chunk) in data.chunks(PART as usize).enumerate() {
+            let at = offset + index as u64 * PART;
+            if chunk.len() as u64 != PART.min(media.size - at) {
+                continue;
+            }
+            blocks.retain(|(key, pos, _)| *key != media.key || *pos != at);
+            if blocks.len() >= 128 {
+                let heads = blocks.iter().filter(|(_, pos, _)| *pos < 4 * PART).count();
+                let evict = blocks.iter().position(|(_, pos, _)| {
+                    (*pos < 4 * PART) == (at < 4 * PART && heads >= 32)
+                });
+                blocks.remove(evict.unwrap_or(0));
+            }
+            blocks.push_back((media.key, at, chunk.to_vec()));
+        }
+    }
+
+    pub fn get(&self, media: Media, offset: u64) -> Option<Vec<u8>> {
+        self.blocks.lock().ok()?.iter()
+            .find(|(key, at, _)| *key == media.key && *at == offset)
+            .map(|(_, _, bytes)| bytes.clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_download_window_is_bounded_and_version_scoped() {
+        let window = DownloadWindow::default();
+        let media = sample(140 * PART + 3);
+        window.publish(media, 0, &[1, 2]);
+        assert!(window.get(media, 0).is_none());
+        window.publish(media, 0, &vec![7; 140 * PART as usize + 3]);
+        assert_eq!(window.blocks.lock().unwrap().len(), 128);
+        assert_eq!(window.get(media, 0).unwrap().len(), PART as usize);
+        assert!(window.get(media, 4 * PART).is_none());
+        assert_eq!(window.get(media, 140 * PART).unwrap(), [7, 7, 7]);
+        assert!(window.get(sample(140 * PART), 0).is_none());
+        let other = Media::new(1, "-2", 3, "document:5", media.size).unwrap();
+        assert!(window.get(other, 0).is_none());
+    }
 
     fn sample(size: u64) -> Media {
         Media::new(1, "-2", 3, "document:4", size).unwrap()

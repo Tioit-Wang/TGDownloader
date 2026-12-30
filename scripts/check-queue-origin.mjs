@@ -138,6 +138,11 @@ try {
   await delay(80);
 
   check(await run(`window.t4a.focusSearch()`),'聚焦队列搜索框');
+  for (const label of ['下载网格视图','下载列表视图']) {
+    await key('Tab');
+    const focused=await run(`document.activeElement.getAttribute('aria-label')===${JSON.stringify(label)}&&getComputedStyle(document.activeElement).outlineStyle!=='none'`);
+    check(focused,`${label}键盘焦点可见`);
+  }
   await key('Tab');
   const focusState=await run(`window.t4a.keyboardState()`);
   check(focusState.cls.includes('qc-source-chip')&&focusState.outlineStyle!=='none'&&focusState.outlineWidth==='3px','来源筛选键盘焦点可见',JSON.stringify(focusState));

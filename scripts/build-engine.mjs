@@ -226,7 +226,11 @@ fn retryable(error: &str) -> bool {`],
                     let Some(media) = sparse else { return remote(offset, len).await; };
                     let parts = media.lookup(&self.preview_dir, offset, len).await;
                     self.user.pool.check_session()?;
-                    super::sparse::assemble(parts, offset, len, remote).await
+                    let bytes = super::sparse::assemble(parts, offset, len, remote).await?;
+                    if bytes.len() == len {
+                        self.download_window.publish(media, offset, &bytes);
+                    }
+                    Ok(bytes)
                 }
             },`]]);
   modify('src/ipc/download.rs', [
@@ -367,8 +371,8 @@ mod poster;`],
   ]);
   modify('src/ipc/mod.rs', [
     ['mod download;', 'mod download;\nmod sparse;'],
-    ['    root: paths::Root,', '    root: paths::Root,\n    preview_dir: std::path::PathBuf,'],
-    ['        root: setup.root,', '        root: setup.root,\n        preview_dir: req.workdir.clone(),'],
+    ['    root: paths::Root,', '    root: paths::Root,\n    preview_dir: std::path::PathBuf,\n    download_window: sparse::DownloadWindow,'],
+    ['        root: setup.root,', '        root: setup.root,\n        preview_dir: req.workdir.clone(),\n        download_window: Default::default(),'],
     ['    cleanup_pending: std::cell::Cell<u64>,', `    cleanup_pending: std::cell::Cell<u64>,\n    video: tokio::sync::Mutex<Option<video_part::Cached<'a>>>,`],
     ['        cleanup_pending: Default::default(),', `        cleanup_pending: Default::default(),\n        video: Default::default(),`],
     ['mod engine;', `mod engine;\nmod media_cover;\nmod video_part;`]]);

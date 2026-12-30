@@ -310,6 +310,14 @@
   color:var(--empty-icon-ink,#5c7b92);pointer-events:none;
 }
 .candidate-shell .cg-fallback em{font:650 9.5px/1 var(--cg-mono);font-style:normal;letter-spacing:.06em}
+@media (prefers-reduced-motion:no-preference){
+  .candidate-shell .cg-face:has(> img:not([src])) .cg-fallback::after{
+    content:"";position:absolute;inset:0;pointer-events:none;
+    background:linear-gradient(105deg,transparent 30%,#ffffff20 50%,transparent 70%);
+    animation:cg-cover-wait 1.5s ease-in-out 3;animation-fill-mode:both;
+  }
+  @keyframes cg-cover-wait{from{transform:translateX(-100%)}to{transform:translateX(100%)}}
+}
 .candidate-shell .cg-face > img{
   position:absolute;inset:0;display:block;width:100%;height:100%;object-fit:cover;z-index:1;
   transition:transform 280ms var(--cg-ease);background:transparent;

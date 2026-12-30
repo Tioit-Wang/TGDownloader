@@ -365,7 +365,22 @@ pub async fn cadence_head(
     visit: Option<String>,
     force: bool,
 ) -> Result<serde_json::Value> {
-    tauri::async_runtime::spawn_blocking(move || page::head(app, peer, proxy, visit, force))
-        .await
-        .map_err(|_| STALE)?
+    use tauri::Manager;
+    // WebView2 can resume before a resize/focus notification reaches the shell.
+    // Reconcile native visibility, but never synthesize a group focus or grant.
+    let window = app.get_webview_window("main").ok_or(STALE)?;
+    let hidden =
+        !window.is_visible().map_err(|_| STALE)? || window.is_minimized().map_err(|_| STALE)?;
+    set_background(hidden);
+    if hidden {
+        return Err("窗口处于后台");
+    }
+    let result =
+        tauri::async_runtime::spawn_blocking(move || page::head(app, peer, proxy, visit, force))
+            .await
+            .map_err(|_| STALE)?;
+    match result {
+        Err(STALE) if background() => Err("窗口处于后台"),
+        other => other,
+    }
 }

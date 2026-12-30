@@ -19,6 +19,7 @@ type Result<T> = std::result::Result<T, &'static str>;
 // Internal signal shared across the legacy Result boundary. Never branch on UI wording.
 pub(crate) const PLATFORM_WAIT: &str = "flood_wait";
 
+pub(crate) const NO_COVER: &str = "no_usable_cover";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RequestFailure {
     PlatformWait,
@@ -27,6 +28,7 @@ pub(crate) enum RequestFailure {
     Transient,
     Album,
     Other,
+    NoCover,
 }
 impl RequestFailure {
     pub(crate) fn from_wire(code: &str) -> Self {
@@ -34,6 +36,7 @@ impl RequestFailure {
             PLATFORM_WAIT => Self::PlatformWait,
             "channel_private" | "peer_not_resolved" | "chat_admin_required" => Self::Access,
             "no_album" => Self::Album,
+            "no_cover" | "cover_too_large" => Self::NoCover,
             c if crate::workspace::expired(c) => Self::Expired,
             c if transient(c) => Self::Transient,
             _ => Self::Other,
@@ -46,6 +49,7 @@ impl RequestFailure {
             Self::Expired => crate::workspace::EXPIRED,
             Self::Transient => NETWORK,
             Self::Album => "相册已变更",
+            Self::NoCover => NO_COVER,
             Self::Other => "读取失败，请稍后重试",
         }
     }

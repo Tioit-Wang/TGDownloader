@@ -76,7 +76,7 @@ const MODES: {id: PlayMode; label: string; hint: string}[] = [
 ];
 const MODE_LABEL: Record<PlayMode, string> = {single: '单播', order: '顺序', 'repeat-one': '单循环', loop: '列表循环', shuffle: '随机'};
 const KIND_LABEL: Record<MediaKind, string> = {video: '视频', image: '图片', audio: '音频', other: '文件'};
-const STREAM_EXT = new Set(['mp4', 'webm', 'mkv']);
+const STREAM_EXT = new Set(['mp4', 'webm', 'mkv', 'mov']);
 const VIDEO_EXT = new Set(['mp4', 'webm', 'mkv', 'm4v', 'mov', 'avi', 'ts', 'flv', 'wmv', 'mpg', 'mpeg', '3gp', 'ogv', 'm2ts']);
 const IMAGE_EXT = new Set(['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'avif', 'heic', 'heif', 'tif', 'tiff']);
 const AUDIO_EXT = new Set(['mp3', 'm4a', 'ogg', 'oga', 'wav', 'flac', 'aac', 'opus', 'wma']);
@@ -133,7 +133,7 @@ function mediaSizeLabel(row: PlayerRow) {
   return parts.join(' · ');
 }
 
-/* 媒体类型判定：先看显式 kind，再看扩展名，最后按可用线索推断。远程在线播放仅 MP4 / WebM / MKV。 */
+/* 媒体类型判定：先看显式 kind，再看扩展名，最后按可用线索推断。 */
 function classify(row: PlayerRow, localAvailable?: boolean): MediaInfo {
   const k = String(row.kind || '').toLowerCase();
   const ext = extOf(row);
@@ -144,7 +144,7 @@ function classify(row: PlayerRow, localAvailable?: boolean): MediaInfo {
   }
   if (/video|round|animation/.test(k)) {
     if (!local && VIDEO_EXT.has(ext) && !STREAM_EXT.has(ext)) {
-      return {kind: 'other', note: `在线播放仅支持 MP4 / WebM / MKV，${ext.toUpperCase()} 可下载后用系统播放器打开。`};
+      return {kind: 'other', note: `暂不支持 ${ext.toUpperCase()} 在线播放。支持 MP4 / WebM / MKV 及兼容编码的 MOV。`};
     }
     return {kind: 'video'};
   }
@@ -155,7 +155,7 @@ function classify(row: PlayerRow, localAvailable?: boolean): MediaInfo {
   }
   if (VIDEO_EXT.has(ext) || hasVariants) {
     if (!local && VIDEO_EXT.has(ext) && !STREAM_EXT.has(ext)) {
-      return {kind: 'other', note: `在线播放仅支持 MP4 / WebM / MKV，${ext.toUpperCase()} 可下载后用系统播放器打开。`};
+      return {kind: 'other', note: `暂不支持 ${ext.toUpperCase()} 在线播放。支持 MP4 / WebM / MKV 及兼容编码的 MOV。`};
     }
     return {kind: 'video'};
   }
@@ -2781,7 +2781,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
                 const active = i === index;
                 const itemInfo = classify(item);
                 const itemTitle = titleOf(item);
-                const poster = item.imageUrl ? item.imageUrl : item.poster ? `data:image/jpeg;base64,${item.poster}` : '';
+                const poster = item.imageUrl || '';
                 const meta: string[] = [];
                 const itemDur = durationOfRow(item);
                 if (itemDur > 0) meta.push(fmtTime(itemDur));

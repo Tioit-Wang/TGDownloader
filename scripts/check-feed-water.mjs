@@ -70,7 +70,7 @@ try {
   await send('Page.enable');
   await send('Runtime.enable');
   await send('Fetch.enable', {patterns: [{urlPattern: 'http*'}]});
-  for (const mode of ['switch12','exact200','mixed12','skip','timeout','ready','cool','water','speed','visit']) {
+  for (const mode of ['restore','switch12','exact200','mixed12','skip','timeout','ready','cool','water','speed','visit']) {
     // Isolate scenarios. The same-library reopen occurs inside exact200, before this reset.
     loaded = false;
     await send('Page.navigate', {url: 'about:blank'});

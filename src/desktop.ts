@@ -26,7 +26,7 @@ export type CatalogMark = {remote:import('./CatalogStatus').CatalogRemote;local:
  category?:string;
  history?:{version:string;created:number;row:Row;qualities:{source:string;quality:string;local:import('./CatalogStatus').CatalogLocal;localId?:number|null}[]}[]};
 export type CatalogAnchor = {published:number;key:{message:number;item:number}};
-export type Row = {catalog?:CatalogMark;name?:string;downloadBlocked?:string;localId?:number;imageUrl?:string;variants?:Variant[];width?:number;height?:number;duration?:number;date?:number;kind?:string;peer?:string; media_id?:string; poster?:string|null; line:number; reason?:string; message_id?:number; title?:string; album?:string; size?:number; caption?:string; path?:string};
+export type Row = {retryCover?:boolean;catalog?:CatalogMark;name?:string;downloadBlocked?:string;localId?:number;imageUrl?:string;variants?:Variant[];width?:number;height?:number;duration?:number;date?:number;kind?:string;peer?:string; media_id?:string; poster?:string|null; line:number; reason?:string; message_id?:number; title?:string; album?:string; size?:number; caption?:string; path?:string};
 export type EnqueueResult = {status:'added'|'duplicate'|'busy'|'failed';count:number;message:string};
 export type Preview = {newest?:number|null; ticket?:string; root?:string; rows:Row[]; bytes:number; count:number; next?:number|null; skipped?:number};
 export type Job = {origin?:'manual'|'subscription'|'history'|'bot'|'legacy';dedupMark?:boolean;media_id?:string;id:number;peer:string;message:number;state:string;path:string;bytes:number;reason?:string|null;attempt:number;available:number};
@@ -75,7 +75,10 @@ export const desktop = {
   latest: (account:string,root:string,row:MediaRow) => invoke<import('./ResourceSearch').SearchRow>('catalog_latest',{account,root,peer:row.peer,id:row.id,message:row.message,source:row.media_id}),
   releaseLocal: (id:number) => invoke<void>('catalog_release',{id}),
   enqueueGroup: (args:Filter & {group:string;root:string;proxy:string},rows:Row[]) => invoke<number>('enqueue_group',{...args,choices:rows.map(({message_id,media_id,size})=>({message_id,media_id,size}))}),
-  covers:(proxy:string,peer:string,rows:Row[],idle=false,visit?:string,photos?:(import('./photoPolicy').PhotoRequest|null)[])=>invoke<(string|{temporary:string;warning:string|null}|null)[]>('media_covers',{proxy,peer,...(idle?{idle:true}:{}),...(visit?{visit}:{}),choices:rows.map(({message_id,media_id,size,catalog},i)=>({message_id,media_id,size,...(photos?.[i]&&media_id?.startsWith('photo:')?{photo:photos[i],...(catalog?{identity:{item:catalog.item,version:catalog.version}}:{})}:{})}))}),
+  covers:(proxy:string,peer:string,rows:Row[],idle=false,visit?:string,photos?:(import('./photoPolicy').PhotoRequest|null)[])=>invoke<(string|{temporary:string;warning:string|null}|{frame:true}|null)[]>('media_covers',{proxy,peer,...(idle?{idle:true}:{}),...(visit?{visit}:{}),choices:rows.map(({message_id,media_id,size,catalog},i)=>({message_id,media_id,size,...(photos?.[i]&&media_id?.startsWith('photo:')?{photo:photos[i],...(catalog?{identity:{item:catalog.item,version:catalog.version}}:{})}:{})}))}),
+  previewFrame: (proxy:string,row?:Row,visit?:string,close?:number) => invoke<number>('preview_frame',{
+    proxy,peer:row?.peer,message:row?.message_id,media:row?.media_id,size:row?.size,visit,close,
+  }),
   stream: (proxy:string,row?:Row,close?:number,part?:(sample:[number,number])=>void) => invoke<number>('preview_video',{proxy,peer:row?.peer,message:row?.message_id,media:row?.media_id,close,tuning:close===undefined?previewTuning():undefined,meter:stream(part??(()=>{}))}),
   testProxy: (proxy:string) => invoke<number>('test_proxy',{proxy}),
   async startup() {

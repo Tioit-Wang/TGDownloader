@@ -117,6 +117,9 @@ try {
   await evaluate('document.getElementById("root").remove()');
 
   console.log('PASS cover recovery', await evaluate('window.__card.coverRecovery()'));
+  console.log('PASS frame fallback', await evaluate('window.__card.frameFallback()'));
+  console.log('PASS group selection', await evaluate('window.__card.groupSelection()'));
+  console.log('PASS queue playback', await evaluate('window.__card.queuePlayback()'));
 
   // 1. reduced motion variant (isolated synthetic events)
   await send('Emulation.setEmulatedMedia', {features: [

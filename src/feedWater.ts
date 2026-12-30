@@ -43,7 +43,7 @@ export function useFeedWater(root:RefObject<HTMLDivElement|null>, columns:number
       let covers=0;
       for(let i=first;i<Math.min(visible,first+screen);i++){
         const image=slot(i).querySelector('img');
-        if(image?.complete&&image.naturalWidth)covers++;
+        if(image?.complete&&Math.max(image.naturalWidth,image.naturalHeight)>=200)covers++;
       }
       const value={revision,screen,first,visible,fast:until>now,covers,margin:height*4};
       set(old=>JSON.stringify(old)===JSON.stringify(value)?old:value);

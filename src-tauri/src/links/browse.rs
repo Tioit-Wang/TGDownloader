@@ -5,6 +5,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use std::sync::Mutex;
 use std::time::Instant;
 mod cover;
+pub mod frames;
 
 // A cached row is a hint, never a path or a download grant.
 #[derive(serde::Deserialize)]
@@ -289,7 +290,7 @@ pub async fn preview_video(
         )?;
         mark("version-check", 0, 0);
         let selected = resolve_version(&data[0], media.as_deref().ok_or("缺少视频版本")?)?;
-        let row = super::media(&selected)?;
+        let row = playback_media(&selected)?;
         if row["peer"] != peer
             || row["message_id"] != message
             || row["media_id"].as_str() != media.as_deref()
@@ -338,6 +339,35 @@ pub async fn preview_video(
     .await
     .map_err(|_| "打开视频失败")?
 }
+// WebView2's ISO BMFF demuxer also accepts compatible QuickTime tracks.
+// Select it only for fresh video metadata, never from a filename. This is
+// a playback hint, not a new accepted download format or a transcode.
+fn playback_media(message: &Value) -> Result<Value> {
+    let media = &message["media"];
+    if media["mime"] == "video/quicktime"
+        && matches!(media["kind"].as_str(), Some("video" | "document"))
+    {
+        let mut compatible = message.clone();
+        compatible["media"]["mime"] = json!("video/mp4");
+        return super::media(&compatible);
+    }
+    super::media(message)
+}
+
+#[test]
+fn quicktime_preview_does_not_grant_download_or_skip_protection() {
+    let mut msg = json!({"chat":{"id":"-1","protected":false},"protected":false,"id":2,
+        "media":{"kind":"video","mime":"video/quicktime","id":"document:3","size":500}});
+    assert_eq!(mime(&playback_media(&msg).unwrap()), Some("video/mp4"));
+    assert!(super::media(&msg).is_err());
+    msg["protected"] = json!(true);
+    assert!(playback_media(&msg).is_err());
+    msg["protected"] = json!(false);
+    msg["media"]["mime"] = json!("application/octet-stream");
+    msg["media"]["name"] = json!("fake.mov");
+    assert!(playback_media(&msg).is_err());
+}
+
 fn mime(row: &Value) -> Option<&'static str> {
     match row["path"].as_str()?.rsplit('.').next()? {
         "mp4" => Some("video/mp4"),
@@ -379,6 +409,9 @@ pub(crate) fn stream(
     req: &tauri::http::Request<Vec<u8>>,
 ) -> Option<tauri::http::Response<Vec<u8>>> {
     use tauri::http::{Method, Response};
+    if frames::owns(id) {
+        return frames::serve(app, id, origin, req);
+    }
     // A close must never wait behind a stream that is itself waiting for
     // a physical slot with SESSION held. Revalidate id after admission.
     SESSION
@@ -639,6 +672,10 @@ pub async fn media_covers(
                                 }
                                 permit.current(check)?;
                                 match image {
+                                    Err(NO_COVER) if !background && c["media_id"].as_str().is_some_and(|id| id.starts_with("document:")) => {
+                                        Ok(json!({"frame":true}))
+                                    }
+                                    Err(NO_COVER | NETWORK) => Ok(Value::Null),
                                     Err("读取失败，请稍后重试" | "预览数据无效") => {
                                         Ok(Value::Null)
                                     }

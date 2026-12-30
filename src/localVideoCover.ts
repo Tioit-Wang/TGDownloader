@@ -24,7 +24,7 @@ function pump() {
   }
 }
 
-function extract(id: number, signal: AbortSignal): Promise<string> {
+export function extractFrame(id: number, signal: AbortSignal, remote = false): Promise<string> {
   return new Promise((resolve, reject) => {
     const node = document.createElement('video');
     const timeout = window.setTimeout(() => fail('封面读取超时'), 15000);
@@ -58,7 +58,7 @@ function extract(id: number, signal: AbortSignal): Promise<string> {
     }
     signal.addEventListener('abort', cancel, {once: true});
     node.onloadedmetadata = () => {
-      if (Number.isFinite(node.duration) && node.duration > 0.5) {
+      if (!remote && Number.isFinite(node.duration) && node.duration > 0.5) {
         seeking = true;
         try { node.currentTime = Math.min(0.5, node.duration * 0.1); } catch { seeking = false; }
       }
@@ -93,7 +93,7 @@ export function startLocalVideoCover(scope: string | undefined, row: Row, cache:
       const cached = key ? await cache(key).catch(() => undefined) : undefined;
       if (signal.aborted) return null;
       const hit = cached && /^data:image\/jpeg;base64,[a-zA-Z0-9+/=]+$/.test(cached);
-      const src = hit ? cached : await extract(row.localId, signal);
+      const src = hit ? cached : await extractFrame(row.localId, signal);
       if (signal.aborted) return null;
       if (scope && key) {
         if (key !== await localCoverKey(scope, row, desktop.mediaPage)) throw new Error('视频已改变');

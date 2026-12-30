@@ -19,6 +19,8 @@ export default async function queueFixture(){
   quota,
   openMessage:async id=>{openMessages.push(id)},
   mediaAction:async()=>'',
+  previewCache:async()=>null,
+  mediaPage:async()=>({rows:[],more:false}),
   queue:async(action,ids)=>{
    if(action==='list'){
     listCalls++;
@@ -68,6 +70,9 @@ export default async function queueFixture(){
  const resultCount=()=>{const m=$('.qc-result')?.textContent.match(/\d+/);return m?Number(m[0]):-1};
  const selectedCount=()=>{const m=$('.queue-selected')?.textContent.match(/\d+/);return m?Number(m[0]):-1};
  const tabCounts=()=>$$('.qc-tab-count').map(node=>node.textContent).join(',');
+ const tabButtons=()=>$$('.queue-cards .qc-tab');
+ const selectedTabButton=()=>$('.queue-cards .qc-tab[aria-selected="true"]');
+ const tabLabels=()=>tabButtons().map(button=>button.querySelector('.qc-tab-label')?.textContent).join(',');
  const cardIds=()=>$$('.qc-card').map(node=>node.dataset.id).join(',');
  const batchButton=label=>$$('.qc-batch-btn').find(button=>button.textContent.startsWith(label));
  let root=null,container=null;
@@ -205,21 +210,21 @@ export default async function queueFixture(){
  await mount(richRows);
  await wait(()=>$$('.qc-card').length===5,'rich cards');
  check(tabCounts()==='5,2,1,2','rich tab counts '+tabCounts());
- check($$('.qc-tab-label').map(node=>node.textContent).join(',')==='全部,进行中,已完成,异常','tab labels');
- check($('.qc-tab[aria-selected="true"]')?.querySelector('.qc-tab-label')?.textContent==='全部','default tab');
+ check(tabLabels()==='全部,进行中,已完成,异常','tab labels');
+ check(selectedTabButton()?.querySelector('.qc-tab-label')?.textContent==='全部','default tab');
  check(!$('.qc-card[data-id="16"]')&&!$('.qc-card[data-id="17"]'),'hidden states rendered');
- let tabs=$$('.qc-tab');
+ let tabs=tabButtons();
  tabs[1].click();
  await wait(()=>resultCount()===2&&cardIds()==='11,13','active tab');
- const activeTab=$('.qc-tab[aria-selected="true"]');
+ const activeTab=selectedTabButton();
  activeTab.focus();
  key(activeTab,'ArrowRight');
- await wait(()=>$('.qc-tab[aria-selected="true"]')?.querySelector('.qc-tab-label')?.textContent==='已完成'&&resultCount()===1&&cardIds()==='14','arrow tab');
- check(document.activeElement===$('.qc-tab[aria-selected="true"]'),'tab focus moved');
+ await wait(()=>selectedTabButton()?.querySelector('.qc-tab-label')?.textContent==='已完成'&&resultCount()===1&&cardIds()==='14','arrow tab');
+ check(document.activeElement===selectedTabButton(),'tab focus moved');
  key(document.activeElement,'End');
- await wait(()=>$('.qc-tab[aria-selected="true"]')?.querySelector('.qc-tab-label')?.textContent==='异常'&&resultCount()===2&&cardIds()==='12,15','end tab');
+ await wait(()=>selectedTabButton()?.querySelector('.qc-tab-label')?.textContent==='异常'&&resultCount()===2&&cardIds()==='12,15','end tab');
  key(document.activeElement,'Home');
- await wait(()=>$('.qc-tab[aria-selected="true"]')?.querySelector('.qc-tab-label')?.textContent==='全部'&&resultCount()===5,'home tab');
+ await wait(()=>selectedTabButton()?.querySelector('.qc-tab-label')?.textContent==='全部'&&resultCount()===5,'home tab');
 
  // 3. Search: path, multi-token, case folding, Escape, clear button and empty state reset.
  await mount([
@@ -281,7 +286,7 @@ export default async function queueFixture(){
   make(35,'completed',{path:'media/delta.mp4'}),
  ]);
  await wait(()=>$$('.qc-card').length===5,'select cards');
- tabs=$$('.qc-tab');
+ tabs=tabButtons();
  tabs[1].click();
  await wait(()=>resultCount()===3&&cardIds()==='31,33,34','select active tab');
  $('.qc-check-all input').click();
@@ -291,11 +296,11 @@ export default async function queueFixture(){
  check(batchButton('暂停')?.textContent==='暂停 · 2','pause batch count');
  check(batchButton('继续')?.textContent==='继续 · 1','resume batch count');
  check(batchButton('取消')?.textContent==='取消 · 3','cancel batch count');
- $$('.qc-tab')[3].click();
+ tabButtons()[3].click();
  await wait(()=>resultCount()===1,'issue tab after select');
  await wait(()=>selectedCount()===0,'hidden selection dropped');
  check($$('.qc-card.is-selected').length===0&&!$('.qc-check-all input').checked&&!$('.qc-check-all input').indeterminate,'selection not leaked to issue');
- $$('.qc-tab')[0].click();
+ tabButtons()[0].click();
  await wait(()=>resultCount()===5,'all tab after drop');
  check(selectedCount()===0,'selection stays empty after returning');
  search=$('.qc-search input[type="search"]');

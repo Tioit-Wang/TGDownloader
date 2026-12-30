@@ -193,7 +193,11 @@ export default function CandidateGrid({reading,onWater, category, result, busy, 
   const chosen = items.filter(item => !item.row.downloadBlocked && selected.has(item.key));
   const chosenBytes = chosen.reduce((sum, item) => sum + downloadBytes(item), 0);
   const visibleBytes = visible.reduce((sum, item) => sum + item.size, 0);
-  const allVisibleSelected = selectable.length > 0 && selectable.every(item => selected.has(item.key));
+  const selectedHere = selectable.reduce((n, item) => n + Number(selected.has(item.key)), 0);
+  const allVisibleSelected = selectable.length > 0 && selectedHere === selectable.length;
+  const capacity = MAX_SELECTION - selected.size + selectedHere;
+  const invertOverflow = selectable.length - selectedHere > capacity;
+  const invertHint = invertOverflow ? `反选后超过 ${MAX_SELECTION} 项，请缩小筛选范围` : '反选当前筛选中已加载的可下载资源（Ctrl+I）';
   const selectionFull = selected.size >= MAX_SELECTION;
   const allChosenFavorite = chosen.length > 0 && chosen.every(item => item.favorite);
   const canDownload = !localOnly && (group || !!result.ticket);
@@ -398,6 +402,16 @@ export default function CandidateGrid({reading,onWater, category, result, busy, 
       return next;
     });
   }
+  function invertVisible() {
+    if (!canDownload || !selectable.length || invertOverflow) return;
+    setSelected(prev => {
+      const next = new Set(prev);
+      for (const {key} of selectable) {
+        if (!next.delete(key)) next.add(key);
+      }
+      return next.size <= MAX_SELECTION ? next : prev;
+    });
+  }
   function selectVisible() {
     setSelected(prev => {
       const next = new Set(prev);
@@ -504,10 +518,12 @@ export default function CandidateGrid({reading,onWater, category, result, busy, 
   function onRootKeyDown(e: ReactKeyboardEvent<HTMLDivElement>) {
     const target = e.target as HTMLElement;
     if (target.closest('input, select, textarea, [role="menu"], .cg-pop, .cg-dialog')) return;
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && ['a', 'i'].includes(e.key.toLowerCase())) {
       if (!selectable.length || !canDownload) return;
       e.preventDefault();
-      selectVisible();
+      if (e.repeat) return;
+      if (e.key.toLowerCase() === 'i') invertVisible();
+      else if (!allVisibleSelected) selectVisible();
       return;
     }
     if (e.key === 'Escape' && chosen.length && !menu && !more && !confirmKeys) {
@@ -599,6 +615,7 @@ export default function CandidateGrid({reading,onWater, category, result, busy, 
       },
     });
     entries.push({kind: 'item', id: 'all', label: allVisibleSelected ? '取消全选当前结果' : '全选当前结果', hint: `${selectable.length} 项`, disabled: !selectable.length, onSelect: selectVisible});
+    entries.push({kind: 'item', id: 'invert', label: '反选当前结果', hint: invertOverflow ? `超过 ${MAX_SELECTION} 项` : 'Ctrl+I', disabled: !canDownload || !selectable.length || invertOverflow, onSelect: invertVisible});
     if (chosen.length) entries.push({kind: 'item', id: 'clear', label: '清空选择', hint: `${chosen.length} 项`, onSelect: () => setSelected(new Set())});
     return entries;
   }
@@ -641,9 +658,12 @@ export default function CandidateGrid({reading,onWater, category, result, busy, 
         type="button"
         className="cg-btn soft cg-select-all"
         disabled={!canDownload || !selectable.length || (selectionFull && !allVisibleSelected)}
-        title="选择当前结果中可下载的媒体（Ctrl+A）"
+        title={`当前筛选已加载 ${selectable.length} 项可下载资源，最多选择 ${MAX_SELECTION} 项（Ctrl+A）`}
         onClick={selectVisible}
-      >{allVisibleSelected ? '取消当前' : visible.length > MAX_SELECTION ? `选择前 ${MAX_SELECTION} 项` : '全选当前'}</button>
+      >{allVisibleSelected ? '取消全选' : selectable.length > capacity ? `选择前 ${capacity} 项` : '全选当前'}</button>
+      <button type="button" className="cg-btn cg-invert" title={invertHint} disabled={!canDownload || !selectable.length || invertOverflow} onClick={invertVisible}>反选</button>
+      {chosen.length > 0 && <button type="button" className="cg-btn plain cg-clear" title="清空全部选择，包括筛选外的资源（Esc）" onClick={() => setSelected(new Set())}>清空选择</button>}
+      {invertOverflow && <small className="dim" role="status">反选将超过 {MAX_SELECTION} 项，请缩小范围</small>}
       </>}
     </div>
 
