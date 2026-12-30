@@ -1,6 +1,7 @@
 //! ABI: mpv v0.42.0 client.h and stream_cb.h. The DLL stays loaded for the
 //! process lifetime. A Client owns all callback lifetimes until terminate_destroy.
-use super::{Arc, AtomicBool, Ordering, Settings};
+use super::{Arc, AtomicBool, Ordering, Session, Settings};
+mod render;
 use std::{
     ffi::{CString, c_char, c_void},
     os::windows::ffi::OsStrExt,
@@ -111,6 +112,10 @@ struct Api {
     command: unsafe extern "C" fn(Ptr, *const Str) -> i32,
     wait: unsafe extern "C" fn(Ptr, f64) -> *const Event,
     property: unsafe extern "C" fn(Ptr, Str, i32, Ptr) -> i32,
+    render_create: unsafe extern "C" fn(*mut Ptr, Ptr, *mut render::Param) -> i32,
+    render_free: unsafe extern "C" fn(Ptr),
+    update: unsafe extern "C" fn(Ptr) -> u64,
+    render: unsafe extern "C" fn(Ptr, *mut render::Param) -> i32,
 }
 fn load() -> Result<Api> {
     let exe = std::env::current_exe().map_err(|_| MISSING)?;
@@ -147,6 +152,10 @@ fn load() -> Result<Api> {
             command: symbol!(c"mpv_command"),
             wait: symbol!(c"mpv_wait_event"),
             property: symbol!(c"mpv_get_property"),
+            render_create: symbol!(c"mpv_render_context_create"),
+            render_free: symbol!(c"mpv_render_context_free"),
+            update: symbol!(c"mpv_render_context_update"),
+            render: symbol!(c"mpv_render_context_render"),
         })
     }
 }
@@ -160,7 +169,10 @@ fn check(value: i32) -> Result<()> {
     if value < 0 { Err(FAILED) } else { Ok(()) }
 }
 
-fn run(source: Arc<Source>, s: Settings, extra: &[(&str, &str)]) -> Result<f64> {
+fn run(source: Arc<Source>, s: Settings, player: &Session) -> Result<()> {
+    if source.stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
     static API: OnceLock<Result<Api>> = OnceLock::new();
     let api = API.get_or_init(load).as_ref().map_err(|e| *e)?;
     let handle = unsafe { (api.create)() };
@@ -179,12 +191,13 @@ fn run(source: Arc<Source>, s: Settings, extra: &[(&str, &str)]) -> Result<f64> 
         ("load-scripts", "no"),
         ("ytdl", "no"),
         ("autoload-files", "no"),
-        ("input-default-bindings", "yes"),
-        ("input-vo-keyboard", "yes"),
+        ("input-default-bindings", "no"),
+        ("input-vo-keyboard", "no"),
         ("drag-and-drop", "no"),
-        ("osc", "yes"),
-        ("vo", "gpu-next"),
-        ("title", "TG Downloader · 原生播放"),
+        ("osc", "no"),
+        ("osd-level", "0"),
+        ("vo", "libmpv"),
+        ("keep-open", "yes"),
         ("demuxer", "lavf"),
         ("access-references", "no"),
         ("cache-on-disk", "no"),
@@ -197,11 +210,7 @@ fn run(source: Arc<Source>, s: Settings, extra: &[(&str, &str)]) -> Result<f64> 
     option("volume", &(s.volume * 100.).to_string())?;
     option("mute", if s.muted { "yes" } else { "no" })?;
     option("speed", &s.speed.to_string())?;
-    for &(k, v) in extra {
-        option(k, v)?;
-    }
-    let mut position = -1.0_f64;
-    let mut started = false;
+    option("pause", if s.paused { "yes" } else { "no" })?;
     // Synchronous event and property APIs, only this worker accesses the client handle.
     unsafe {
         check((api.init)(handle))?;
@@ -211,46 +220,17 @@ fn run(source: Arc<Source>, s: Settings, extra: &[(&str, &str)]) -> Result<f64> 
             std::ptr::from_ref(&source).cast_mut().cast(),
             open,
         ))?;
-        let args = [c"loadfile".as_ptr(), URI.as_ptr(), std::ptr::null()];
-        check((api.command)(handle, args.as_ptr()))?;
-        while !source.stop.load(Ordering::Acquire) {
-            let event = &*(api.wait)(handle, 0.1);
-            match event.id {
-                1 => break, // shutdown
-                7 => {
-                    // end-file: reason is the first int in mpv_event_end_file
-                    if !started || (!event.data.is_null() && *event.data.cast::<i32>() == 4) {
-                        return Err(FAILED);
-                    }
-                    break;
-                }
-                21 => started = true, // playback-restart
-                _ => {}
-            }
-            if started {
-                let mut value = 0.0_f64;
-                if (api.property)(
-                    handle,
-                    c"time-pos".as_ptr(),
-                    5,
-                    std::ptr::from_mut(&mut value).cast(),
-                ) >= 0
-                    && value.is_finite()
-                {
-                    position = value;
-                }
-            }
-        }
     }
-    Ok(position)
+    render::play(api, handle, player)
 }
 
 pub(super) fn play(
     app: tauri::AppHandle,
     id: i64,
     settings: Settings,
-    stop: Arc<AtomicBool>,
-) -> Result<f64> {
+    player: &Session,
+) -> Result<()> {
+    let stop = player.stop.clone();
     let request = move |range: Option<(i64, i64)>| {
         let mut req = Request::builder()
             .uri(format!("http://tgdvideo.localhost/{id}"))
@@ -278,7 +258,7 @@ pub(super) fn play(
         let response = request(Some((at, count)))?;
         (response.status() == 206).then(|| response.into_body())
     });
-    run(Arc::new(Source { size, stop, fetch }), settings, &[])
+    run(Arc::new(Source { size, stop, fetch }), settings, player)
 }
 
 #[cfg(test)]
@@ -315,9 +295,10 @@ mod tests {
         let file = std::fs::File::open(std::env::var_os("TGD_MPV_SAMPLE").unwrap()).unwrap();
         let size = file.metadata().unwrap().len() as i64;
         let file = std::sync::Mutex::new(file);
+        let player = Arc::new(Session::new("test".into(), "test".into()));
         let source = Arc::new(Source {
             size,
-            stop: Arc::new(AtomicBool::new(false)),
+            stop: player.stop.clone(),
             fetch: Box::new(move |at, n| {
                 let mut f = file.lock().ok()?;
                 f.seek(SeekFrom::Start(at as u64)).ok()?;
@@ -335,27 +316,67 @@ mod tests {
             volume: 0.,
             muted: true,
             speed: 1.,
+            paused: true,
         };
-        let position = run(
-            source,
-            s,
-            &[
-                (
-                    "vo",
-                    if std::env::var_os("TGD_MPV_VISIBLE").is_some() {
-                        "gpu-next"
-                    } else {
-                        "null"
-                    },
-                ),
-                ("audio", "no"),
-                ("length", "1.5"),
-            ],
-        )
-        .unwrap();
-        assert!(
-            (start + 0.8..start + 2.).contains(&position),
-            "position={position}"
-        );
+        let worker = player.clone();
+        let thread = std::thread::spawn(move || run(source, s, &worker));
+        let next = |paused: bool, min: f64| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            loop {
+                let frame = player.frame(256, 256).unwrap();
+                let flags = u32::from_le_bytes(frame[32..36].try_into().unwrap());
+                let pos = f64::from_le_bytes(frame[8..16].try_into().unwrap());
+                assert!(
+                    !thread.is_finished() && std::time::Instant::now() < deadline,
+                    "flags={flags} pos={pos}"
+                );
+                if flags & 7 == (1 | (paused as u32) << 1) && pos >= min && frame.len() > 48 {
+                    let w = u32::from_le_bytes(frame[..4].try_into().unwrap());
+                    let h = u32::from_le_bytes(frame[4..8].try_into().unwrap());
+                    assert_eq!(frame.len(), 48 + 4 * (w * h) as usize);
+                    assert!(frame[48..].chunks_exact(4).all(|p| p[3] == 255));
+                    assert!(
+                        frame[48..]
+                            .chunks_exact(4)
+                            .any(|p| p[..3].iter().any(|&v| v > 32))
+                    );
+                    eprintln!("{w}x{h} pos={pos} flags={flags} pixel={:?}", &frame[48..52]);
+                    return pos;
+                }
+            }
+        };
+        next(true, start - 0.1);
+        // Once initial reconfiguration settles, a paused poll carries status only.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let _ = player.frame(256, 256).unwrap();
+        let idle = player.frame(256, 256).unwrap();
+        assert_eq!(idle.len(), 48);
+        assert_eq!(&idle[..8], &[0; 8]);
+        player.state.lock().unwrap().controls.seek = Some(start + 2.);
+        let pos = next(true, start + 1.9);
+        assert!(pos < start + 2.2);
+        player.state.lock().unwrap().controls.pause = Some(false);
+        next(false, pos + 0.2);
+        player.state.lock().unwrap().controls.pause = Some(true);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let status = player.state.lock().unwrap().status.clone();
+        assert_ne!(status[32] & 2, 0);
+        let duration = f64::from_le_bytes(status[16..24].try_into().unwrap());
+        if duration > pos + 0.5 {
+            {
+                let mut state = player.state.lock().unwrap();
+                state.controls.seek = Some(duration - 0.4);
+                state.controls.speed = Some(2.);
+                state.controls.pause = Some(false);
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+            while player.frame(256, 256).unwrap()[32] & 8 == 0 {
+                assert!(std::time::Instant::now() < deadline, "missing EOF");
+            }
+            eprintln!("ended duration={duration}");
+        }
+        player.cancel();
+        thread.join().unwrap().unwrap();
+        assert!(player.frame(256, 256).is_err());
     }
 }

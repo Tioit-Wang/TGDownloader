@@ -2,6 +2,9 @@ use super::*;
 use std::io::{Read, Seek, SeekFrom};
 use tauri::http::{Method, Request, Response};
 
+#[cfg(all(debug_assertions, feature = "unified-e2e"))]
+mod unified_fixture;
+
 type Reply = Response<Vec<u8>>;
 const LIMIT: u64 = 2 * 1024 * 1024;
 #[cfg(windows)]
@@ -266,6 +269,10 @@ fn respond(app: &tauri::AppHandle, main: bool, req: Request<Vec<u8>>) -> Reply {
     }
     if !matches!(*req.method(), Method::GET | Method::HEAD) {
         return reject(405);
+    }
+    #[cfg(all(debug_assertions, feature = "unified-e2e"))]
+    if let Some(reply) = unified_fixture::respond(id, origin, &req) {
+        return reply;
     }
     if id >= 1 << 52 {
         return crate::links::browse::stream(app, id, origin, &req).unwrap_or_else(|| reject(404));

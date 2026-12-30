@@ -488,32 +488,18 @@ async function fixture(install){
  document.querySelector('.fp-btn-close').click();await wait('body:not(:has(.fp-video))');
  verifiedDialogs.resolve();
  await until(()=>groupReads===1&&document.querySelector('.group-open')?.innerText.includes('已跟踪')&&!document.querySelector('.cg-meta [aria-label="暂时无法核验远端状态"]'),'online permission established');
+ const originalInvoke=window.__TAURI_INTERNALS__.invoke, originalEmbedded=desktop.embeddedVideo;
+ await import('/mpv-surface.js');
+ let nativeAttempts=0;
+ desktop.embeddedVideo=()=>true;
+ window.__TAURI_INTERNALS__.invoke=async(cmd,args)=>{
+   if(cmd==='mpv_open'){nativeAttempts++;throw Error('fixture missing dll')}
+   return originalInvoke(cmd,args);
+ };
  (await wait('.candidate-play')).click();const concurrent=await wait('.fp-video[src]');
  concurrent.muted=true;await concurrent.play();await until(()=>concurrent.currentTime>.05,'before queue');
- if(navigator.userAgent.includes('Windows')) {
-   const native=await wait('.fp-btn-native:not(:disabled)');
-   const playback=Promise.withResolvers();let args,stopped;
-   desktop.mpvPlay=options=>{args=options;return playback.promise};
-   desktop.mpvStop=async session=>{stopped=session;playback.resolve(6)};
-   native.click();await wait('.fp-native');
-   if(!concurrent.paused||!concurrent.hasAttribute('src')||args.id!==9001||args.session.length!==36||stops!==0)throw Error('native handoff lost source');
-   (await wait('.fp-native button')).click();
-   await until(()=>!document.querySelector('.fp-native')&&Math.abs(concurrent.currentTime-6)<.1,'native resume position');
-   if(!concurrent.paused||stopped!==args.session||stops!==0)throw Error('native return changed lease');
-   press(' ');await until(()=>!concurrent.paused,'resume after native');
-   let rejected=false;
-   desktop.mpvPlay=async()=>{rejected=true;throw Error('fixture missing dll')};
-   native.click();await until(()=>rejected&&!concurrent.paused&&!document.querySelector('.fp-native'),'native fallback');
-   if(starts!==1||stops!==0)throw Error('native fallback changed lease');
-   const tray=Promise.withResolvers();
-   desktop.mpvPlay=options=>{args=options;return tray.promise};
-   desktop.mpvStop=async session=>{stopped=session;tray.resolve(7)};
-   native.click();await wait('.fp-native');
-   window.dispatchEvent(new Event('media-pause'));
-   await until(()=>!document.querySelector('.fp-native')&&concurrent.paused&&Math.abs(concurrent.currentTime-7)<.1,'native tray pause');
-   if(stopped!==args.session)throw Error('wrong native session stopped');
-   press(' ');await until(()=>!concurrent.paused,'resume after tray');
- }
+ if(nativeAttempts!==1||document.querySelector('.fp-btn-native,.fp-native,canvas[data-active=true]')||starts!==1||stops!==0)throw Error('automatic native fallback');
+ desktop.embeddedVideo=originalEmbedded;window.__TAURI_INTERNALS__.invoke=originalInvoke;
  const beforeQueue=concurrent.currentTime;
  workspace('queue');(await wait('.queue-primary:not(:disabled)')).click();
  await until(()=>!!endQueue&&document.querySelector('.queue-running'),'queue pending');
@@ -555,6 +541,7 @@ async function fixture(install){
  await wait('.fp-menu-quality button');
  Array.from(document.querySelectorAll('.fp-menu-quality button')).find(b=>b.textContent.includes('720')).click();
  await wait('.fp-chip[aria-label*="手选 720"]');
+ press('f');await wait('.fp-btn[aria-label="退出全屏"]');
  for(const [key,shiftKey,expected] of [['ArrowRight',false,5],['ArrowRight',true,35],['ArrowLeft',true,5],['ArrowLeft',false,0]]){
    if(!press(key,{shiftKey})||movie.hasAttribute('src'))throw Error('paused seek attached source or ignored key');
    await until(()=>document.querySelector('.fp-time')?.textContent===`0:${String(expected).padStart(2,'0')}`,'paused seek '+expected);
@@ -565,7 +552,7 @@ async function fixture(install){
  }
  if(modes.size!==5)throw Error('missing modes');
  press('ArrowRight');await until(()=>document.querySelector('.fp-time')?.textContent==='0:05','resume target');
- press('f');await wait('.fp-btn[aria-label="退出全屏"]');press('Escape');await wait('.fp-btn[aria-label="全屏"]');
+ press('Escape');await wait('.fp-btn[aria-label="全屏"]');
  if(clockOpens.join()!=='document:501'||movie.hasAttribute('src'))throw Error('paused quality switch fetched data '+clockOpens);
  press(' ');await until(()=>!movie.paused,'Space resume');
  await until(()=>movie.currentTime>=5&&movie.currentTime<7,'restore paused seek');
@@ -599,6 +586,26 @@ async function fixture(install){
        (stop?active.paused&&!active.hasAttribute('src'):!active.paused&&active.currentTime>0&&active.currentTime<3);
    },'after end '+mode+start);
  }
+ root.render(React.createElement('div'));await wait('body:not(:has(.test-open))');
+ const photos=[810,811,812,813,814,815].map(id=>({...rowOf(id),kind:'photo',path:id+'.jpg',media_id:'photo:'+id}));
+ photos[4]={...rowOf(814),kind:'video'};
+ const requests=[],beforeWarm=clockOpens.length,beforeDownloads=received.length;
+ const savedCovers=desktop.covers,savedCache=desktop.previewCache;
+ desktop.previewCache=async()=>null;
+ desktop.covers=async(_proxy,_peer,items,idle)=>items.map(r=>{requests.push([r.message_id,!!idle]);return poster});
+ hostFor('viewer-warm',undefined,photos[1],photos);
+ (await wait('.test-open')).click();
+ await until(()=>document.querySelector('.fp-image')?.naturalWidth>0,'uncached viewer image');
+ for(let i=0;i<5&&document.querySelector('.fp-mode-btn').ariaLabel!=='播放模式：顺序';i++){
+   const old=document.querySelector('.fp-mode-btn').ariaLabel;press('r');
+   await until(()=>document.querySelector('.fp-mode-btn').ariaLabel!==old,'select order for warm');
+ }
+ const warmed=()=>requests.filter(r=>r[1]).map(r=>r[0]).join();
+ await until(()=>warmed()==='812,810','initial neighbors');requests.length=0;
+ press('ArrowRight');await until(()=>warmed()==='813,814,815,811','forward warm');requests.length=0;
+ press('ArrowLeft');await until(()=>warmed()==='810,812','backward warm');
+ if(clockOpens.length!==beforeWarm||received.length!==beforeDownloads||!document.querySelector('.fp-root[data-paused=true]'))throw Error('prefetch started playback or download');
+ desktop.covers=savedCovers;desktop.previewCache=savedCache;
  URL.revokeObjectURL(longUrl);
  root.unmount();revoke();
  if(stats.invalid||!stats.reads||stats.plans||stats.confirmed)throw Error('unexpected preview IPC '+JSON.stringify(stats));

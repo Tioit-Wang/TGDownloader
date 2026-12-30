@@ -6,7 +6,7 @@
 
 开发机首次使用或手工构建 Windows 发布包前，运行 `pwsh -NoProfile -File scripts/prepare-mpv.ps1`。脚本验证 [mpv 0.42.0 官方 LGPL 构建](https://github.com/mpv-player/mpv/releases/tag/v0.42.0) 的 SHA-256，将 DLL 和许可证解压到 `target/mpv/`；可传 `-Archive` 指定离线包。发布工作流使用 `src-tauri/release.conf.json` 将动态库和许可证随包安装。未准备运行库时仍可用原 WebView 播放器。
 
-设置 `TGD_MPV_SAMPLE` 为获准使用的测试视频路径，可选 `TGD_MPV_START` 为开始秒数，执行 `cargo test --locked --bin tg-downloader mpv:: -- --include-ignored`。默认无声无画面，设 `TGD_MPV_VISIBLE=1` 可用非私人测试片验证原生窗口。测试片从起点起需至少两秒。
+设置 `TGD_MPV_SAMPLE` 为获准使用的测试视频路径，可选 `TGD_MPV_START` 为开始秒数，执行 `cargo test --locked --bin tg-downloader mpv:: -- --include-ignored`。测试无声，不开 mpv 窗口，检查内存画面、定位、暂停和片尾。测试片从起点起需至少三秒。真实 WebView2 合成、混合列表与回退验收见 [统一查看器测试记录](unified-player/RESULTS.md)。
 
 ## 怎么触发
 

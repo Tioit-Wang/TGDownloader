@@ -26,6 +26,16 @@ fn main() {
         instance
     };
     tauri::Builder::default()
+        .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                mpv::unload(window.label());
+            }
+        })
+        .on_page_load(|view, payload| {
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                mpv::unload(view.label());
+            }
+        })
         .manage(tg_downloader::media::video::LocalPlayback::default())
         .setup(move |app| {
             #[cfg(unix)]
@@ -57,7 +67,9 @@ fn main() {
         .manage(tg_downloader::login::Login::default())
         .invoke_handler(tauri::generate_handler![
             desktop_version,
-            mpv::mpv_play,
+            mpv::mpv_open,
+            mpv::mpv_frame,
+            mpv::mpv_control,
             mpv::mpv_stop,
             tg_downloader::network::network_totals,
             tg_downloader::web::web_control,

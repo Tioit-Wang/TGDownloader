@@ -7,6 +7,9 @@ for (const view of views) assert(!/@tauri-apps|__TAURI|\binvoke\b|new Channel/.t
 const rust = read('src-tauri/src/main.rs').split('generate_handler![')[1].split(']')[0];
 const commands = rust.split(',').map(s=>s.trim().split('::').pop()).filter(Boolean);
 const calls = [...read('src/desktop.ts').matchAll(/invoke<[^\n]*?>\('([a-z_]+)'/g)].map(m=>m[1]);
+// Both the main and detached WebViews use the same binary frame adapter.
+const surface=read('public/mpv-surface.js');
+calls.push(...new Set([...surface.matchAll(/invoke\('(mpv_[a-z_]+)'/g)].map(m=>m[1])));
 assert(commands.length >= 14);
 assert.deepEqual(calls.sort(),commands.sort());
 console.log(`PASS ${views.length} views isolated; ${commands.length} adapter commands match Rust handlers`);

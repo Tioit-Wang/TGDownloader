@@ -80,9 +80,7 @@ export const desktop = {
     proxy,peer:row?.peer,message:row?.message_id,media:row?.media_id,size:row?.size,visit,close,
   }),
   stream: (proxy:string,row?:Row,close?:number,part?:(sample:[number,number])=>void) => invoke<number>('preview_video',{proxy,peer:row?.peer,message:row?.message_id,media:row?.media_id,close,tuning:close===undefined?previewTuning():undefined,meter:stream(part??(()=>{}))}),
-  // 原生播放（mpv 独立窗口）：promise 在原生窗口关闭时 resolve 最后进度秒（负数表示无进度）
-  mpvPlay: (args:{id:number;session:string;start:number;volume:number;muted:boolean;speed:number}) => invoke<number>('mpv_play',args),
-  mpvStop: (session:string) => invoke<void>('mpv_stop',{session}),
+  embeddedVideo: () => isTauri() && navigator.userAgent.includes('Windows') && !!window.tgdMpv,
   testProxy: (proxy:string) => invoke<number>('test_proxy',{proxy}),
   async startup() {
     const [version,state]=await Promise.all([invoke<string>('desktop_version'),invoke<{user:string|null;proxy:string|null;pending:boolean}>('login_state')]);

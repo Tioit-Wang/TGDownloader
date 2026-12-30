@@ -82,7 +82,7 @@ async function exercise(reload){
   await remember(snap(1));check(!await snapshot(snap(1))&&!!await snapshot(snap(2)),'explicit delete scoped');Date.now=now;
  }
  const warnings=[],calls=[],unexpected=[];
- const canvas=document.createElement('canvas');canvas.width=canvas.height=10;
+ const canvas=document.createElement('canvas');canvas.width=canvas.height=240;
  const jpeg=canvas.toDataURL('image/jpeg'),bytes=jpeg.split(',')[1];
  let hold,release,rejectHeld,fail=false;
  window.__TAURI_INTERNALS__={invoke:async(cmd,args)=>{
@@ -106,7 +106,7 @@ async function exercise(reload){
  const configure=(a=account,r=root,localOnly=false)=>configurePreviewStore({account:a,root:r,localOnly,onWarning:m=>warnings.push(m)});
  let clean=configure();
  const app=createRoot(document.getElementById('root'));
- const img=()=>document.querySelector('#root img'),ready=()=>img()?.src===jpeg&&img().naturalWidth===10;
+ const img=()=>document.querySelector('#root img'),ready=()=>img()?.src===jpeg&&img().naturalWidth===canvas.width;
  const reads=()=>calls.filter(c=>c.cmd==='preview_cache'&&!c.value).length;
  const writes=()=>calls.filter(c=>c.cmd==='preview_cache'&&c.value).length;
  const remote=()=>calls.filter(c=>c.cmd==='media_covers').length;

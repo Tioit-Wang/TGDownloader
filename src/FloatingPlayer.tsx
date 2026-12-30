@@ -11,12 +11,12 @@ import {bufferedSpans, startSignal, type BufferedSpan, type PlaybackSignal} from
 import {WatchClock} from './watchClock';
 import {createPortal, flushSync} from 'react-dom';
 import {desktop, type Row} from './desktop';
-import {serialized} from './browseCache';
+import {coverRead, serialized} from './browseCache';
 import {formatBytes} from './queue';
 import {useMedia} from './mediaContext';
 import {playVariant, selectPlayback, manualPlayback} from './quality';
 import {localSource,openLocal,releasePlayback,remoteBlocked} from './catalogPlayback';
-import Cover from './Cover';
+import Cover, {warmCover} from './Cover';
 import {
   clamp,
   clampMini,
@@ -476,14 +476,8 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
   const watch = useRef(new WatchClock());
   const bridge = useRef<ReturnType<typeof nativePlayer> | null>(null);
   const [outside, setOutside] = useState(false);
-  /* 原生播放（mpv 独立窗口）：遮罩期间暂停本地 <video> 但不拆源，流授权保留到结束。 */
-  const [native, setNativeState] = useState(false);
-  const [nativeReturning, setNativeReturningState] = useState(false);
-  const nativeRef = useRef(false);
-  const nativeReturningRef = useRef(false);
-  const nativeSessionRef = useRef<string | null>(null);
-  const nativeTokenRef = useRef(0);
-  const nativeResumeRef = useRef(false);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const surface = useRef<MpvSurface | null>(null);
   const independent = useRef(false);
   const remoteEvent = useRef<(e:PlayerEvent)=>void>(()=>{});
   const media = useMedia();
@@ -497,6 +491,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
 
   /* ---------- 当前项：按稳定 key 跟随 rows 的追加/刷新 ---------- */
   const [currentKey, setCurrentKey] = useState(() => keyOf(initialRow));
+  const direction = useRef(0);
   const lastIndexRef = useRef(0);
   const index = useMemo(() => {
     if (!list.length) return -1;
@@ -688,136 +683,9 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
     }, 1700);
   }
 
-  /* ---------- 原生播放（mpv 独立窗口） ---------- */
-  function setNative(next: boolean) {
-    nativeRef.current = next;
-    setNativeState(next);
-  }
-  function setNativeReturning(next: boolean) {
-    nativeReturningRef.current = next;
-    setNativeReturningState(next);
-  }
-  function nativeSourceId(): number | null {
-    const id = streamIdRef.current ?? localIdRef.current;
-    return typeof id === 'number' && Number.isInteger(id) && id > 0 ? id : null;
-  }
-  /* 强制结束原生播放（关闭 / 切源 / 卸载）：立即作废会话，晚到的 mpv_play 结果不再生效。 */
   function stopNative() {
-    const session = nativeSessionRef.current;
-    nativeTokenRef.current++;
-    nativeSessionRef.current = null;
-    if (session) {
-      try {
-        void desktop.mpvStop(session).catch(() => {});
-      } catch {
-        /* 忽略 */
-      }
-    }
-    if (nativeRef.current) setNative(false);
-    if (nativeReturningRef.current) setNativeReturning(false);
-  }
-  /* 返回原播放器：请求 mpv 关闭窗口，继续等待 mpv_play resolve 以取得最后进度。 */
-  function returnNative() {
-    const session = nativeSessionRef.current;
-    if (!session || nativeReturningRef.current) return;
-    setNativeReturning(true);
-    const fail = () => {
-      if (nativeSessionRef.current !== session) return;
-      setNativeReturning(false);
-      flash('无法结束原生播放，请稍后重试');
-    };
-    try {
-      void desktop.mpvStop(session).catch(fail);
-    } catch {
-      fail();
-    }
-  }
-  function restoreNativeProgress(pos: number) {
-    const el = videoRef.current;
-    const dur = durationRef.current;
-    let target = Math.max(0, pos);
-    if (dur > 0) target = Math.min(target, Math.max(0, dur - 0.05));
-    setPaused(true);
-    setBuffering(false);
-    setTime(target);
-    if (el && el.getAttribute('src') && !detachedRef.current) {
-      try {
-        el.currentTime = target;
-      } catch {
-        /* 忽略 */
-      }
-      try {
-        el.pause();
-      } catch {
-        /* 忽略 */
-      }
-    }
-    if (kindRef.current === 'video' || kindRef.current === 'audio') saveProgress(rowRef.current, target, dur);
-    flash(`已返回原播放器 · ${fmtTime(target)}`);
-  }
-  async function startNative() {
-    if (nativeRef.current) return;
-    if (kindRef.current !== 'video' || phaseRef.current !== 'ready' || independent.current || outside) return;
-    const id = nativeSourceId();
-    if (id === null) {
-      flash('当前没有可用的播放源');
-      return;
-    }
-    const el = videoRef.current;
-    const wasPlaying = !!el && !el.paused && !pausedRef.current;
-    let start = timeRef.current;
-    try {
-      if (el && Number.isFinite(el.currentTime)) start = el.currentTime;
-    } catch {
-      /* 忽略 */
-    }
-    if (!Number.isFinite(start) || start < 0) start = 0;
-    const session = crypto.randomUUID();
-    const token = ++nativeTokenRef.current;
-    nativeSessionRef.current = session;
-    nativeResumeRef.current = wasPlaying;
-    setNative(true);
-    setNativeReturning(false);
-    setOpenMenu(null);
-    setBuffering(false);
-    setPaused(true);
-    signal.current?.end();
-    watch.current.break();
-    // 只暂停本地 <video> 避免双播；不调用拆源逻辑，流授权保留到原生播放结束。
-    if (el) {
-      try {
-        el.pause();
-      } catch {
-        /* 忽略 */
-      }
-    }
-    let result: number;
-    try {
-      result = await desktop.mpvPlay({
-        id,
-        session,
-        start,
-        volume: clamp01(volumeRef.current),
-        muted: mutedRef.current,
-        speed: rateRef.current,
-      });
-    } catch (reason) {
-      if (nativeTokenRef.current !== token || nativeSessionRef.current !== session) return;
-      nativeSessionRef.current = null;
-      setNative(false);
-      setNativeReturning(false);
-      flash('原生播放失败：' + errorText(reason));
-      if (nativeResumeRef.current) startPlayback();
-      nativeResumeRef.current = false;
-      return;
-    }
-    if (nativeTokenRef.current !== token || nativeSessionRef.current !== session) return;
-    nativeSessionRef.current = null;
-    setNative(false);
-    setNativeReturning(false);
-    const pos = typeof result === 'number' && Number.isFinite(result) && result >= 0 ? result : start;
-    restoreNativeProgress(pos);
-    nativeResumeRef.current = false;
+    surface.current?.dispose();
+    surface.current = null;
   }
 
   /* ---------- 窗口几何 ---------- */
@@ -961,6 +829,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
 
   /* ---------- 媒体源生命周期 ---------- */
   function detachVideoElement(el = videoRef.current) {
+    stopNative();
     signal.current?.end();
     watch.current.break();
     bridge.current?.send({reset:true});
@@ -996,7 +865,6 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
   }
   /* 拆源：暂停、断开读取并释放流占用（暂停断读 / 切换 / 关闭）。 */
   function teardownSource(recordIt: boolean) {
-    stopNative();
     pendingSignal.current?.end();
     const el = videoRef.current;
     const target = rowRef.current;
@@ -1075,12 +943,6 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
     setSpans(current => (sameSpans(current, next) ? current : next));
   }
   function pausePlayback(record = true) {
-    if (nativeRef.current) {
-      // 托盘暂停或队列交接：等待原生窗口返回进度，不让失败回退重新出声。
-      nativeResumeRef.current = false;
-      returnNative();
-      return;
-    }
     pendingSignal.current?.end();
     signal.current?.end();
     watch.current.break();
@@ -1111,6 +973,9 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
       teardownSource(false);
       setBuffering(false);
       if (phaseRef.current !== 'error') setPhase('idle');
+    } else if (surface.current) {
+      surface.current.control('pause', 1);
+      setBuffering(false);
     } else if (el) {
       try {
         el.pause();
@@ -1121,7 +986,6 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
   }
 
   function startPlayback() {
-    if (nativeRef.current) return;
     const k = kindRef.current;
     if (k === 'image') {
       if (pausedRef.current) setPaused(false);
@@ -1134,6 +998,12 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
     }
     const el = videoRef.current;
     setPaused(false);
+    if (surface.current) {
+      wantPlayRef.current = true;
+      connectSignal();
+      surface.current.control('pause', 0);
+      return;
+    }
     if (el && el.getAttribute('src') && !detachedRef.current) {
       const dur = durationRef.current;
       if (el.ended || (dur > 0.3 && timeRef.current >= dur - 0.08)) {
@@ -1149,7 +1019,8 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
       return;
     }
     prepareSignal();
-    pendingRef.current = {at: timeRef.current > 0.05 ? timeRef.current : null, play: true};
+    const atEnd = durationRef.current > 0 && timeRef.current >= durationRef.current - 0.08;
+    pendingRef.current = {at: atEnd ? 0 : timeRef.current > 0.05 ? timeRef.current : null, play: true};
     detachedRef.current = false;
     setError(null);
     setPhase('opening');
@@ -1167,7 +1038,6 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
   }
 
   function togglePlayback() {
-    if (nativeRef.current) return;
     if (kindRef.current === 'other') return;
     if (pausedRef.current) startPlayback();
     else pausePlayback(true);
@@ -1201,9 +1071,10 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
   }
 
   function goTo(target: number, opts: {play: boolean; auto?: boolean}) {
-    stopNative();
     const items = rowsRef.current;
     if (target < 0 || target >= items.length) return;
+    stopNative();
+    direction.current = Math.sign(target - indexRef.current);
     const current = rowRef.current;
     if (kindRef.current === 'video' || kindRef.current === 'audio') saveProgress(current, timeRef.current, durationRef.current);
     const next = items[target];
@@ -1265,6 +1136,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
   }
 
   function handleEnded() {
+    stopNative();
     signal.current?.end();
     const el = videoRef.current;
     const target = rowRef.current;
@@ -1335,7 +1207,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
     const next = items[target];
     const nextKind = classify(next).kind;
     // 图片保持“静帧”（除非幻灯片本来就在播放）；视频 / 音频手动切换后直接播放。
-    const play = nextKind === 'image' ? !pausedRef.current : nextKind !== 'other';
+    const play = nextKind === 'image' ? kindRef.current === 'image' && !pausedRef.current : nextKind !== 'other';
     goTo(target, {play});
   }
   function chooseFromList(target: number) {
@@ -1437,6 +1309,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
     session.rate = value;
     rateRef.current = value;
     setSpeedState(value);
+    surface.current?.control('speed', value);
     const el = videoRef.current;
     if (el) {
       try {
@@ -1461,6 +1334,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
     session.muted = next;
     mutedRef.current = next;
     setMutedState(next);
+    surface.current?.control('mute', Number(next));
     const el = videoRef.current;
     if (el) {
       try {
@@ -1475,6 +1349,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
     session.volume = value;
     volumeRef.current = value;
     setVolumeState(value);
+    surface.current?.control('volume', value);
     const el = videoRef.current;
     if (el) {
       try {
@@ -1726,7 +1601,6 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
     requestClose();
   }
   function seekTo(target: number) {
-    if (nativeRef.current) return;
     if (kindRef.current !== 'video' && kindRef.current !== 'audio') return;
     const dur = durationRef.current;
     let value = Math.max(0, target);
@@ -1735,6 +1609,11 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
     setTime(value);
     signal.current?.waiting();
     watch.current.break();
+    if (surface.current) {
+      surface.current.control('seek', value);
+      setSpans([]);
+      return;
+    }
     if (independent.current) {
       pendingSeekRef.current = value;
       bridge.current?.send({seek:value});
@@ -1763,13 +1642,6 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
 
   const keyHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {});
   keyHandlerRef.current = (e: KeyboardEvent) => {
-    if (nativeRef.current) {
-      if (e.key === 'Escape' && !e.repeat) {
-        e.preventDefault();
-        returnNative();
-      }
-      return;
-    }
     if (independent.current) return;
     if (e.defaultPrevented || e.isComposing) return;
     const target = e.target as Element | null;
@@ -1834,9 +1706,15 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
         e.preventDefault();
         if (!e.repeat) handleEscape();
         break;
+      case 'j':
+      case 'l':
+        if (kindRef.current !== 'video' && kindRef.current !== 'audio') return;
+        e.preventDefault();
+        seekBy(lower === 'j' ? -10 : 10);
+        break;
       case 'arrowleft':
       case 'arrowright': {
-        if (kindRef.current === 'image') {
+        if (kindRef.current === 'image' || (modeRef.current !== 'full' && !e.shiftKey)) {
           e.preventDefault();
           step(lower === 'arrowleft' ? -1 : 1);
           return;
@@ -2068,6 +1946,29 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [keyFound, activeKey, list.length]);
 
+  // The host suspends background grid reads for the viewer's whole lifetime.
+  // Warm only scoped thumbnails here, never a stream or a frame extraction job.
+  useEffect(() => {
+    if (index < 0 || (kind !== 'image' && !paused && (localId === null || phase !== 'ready'))) return;
+    const dir = direction.current;
+    const offsets = dir ? [dir, 2 * dir, 3 * dir, -dir] : [1, -1];
+    let live = true;
+    const current = () => live && !document.hidden && !independent.current;
+    const timer = window.setTimeout(async () => {
+      for (const offset of offsets) {
+        if (!current()) break;
+        const item = rowsRef.current[index + offset];
+        if (!item || item.localId || item.imageUrl || !['image', 'video'].includes(classify(item).kind)) continue;
+        const box = stageRef.current;
+        await coverRead(async () => {
+          await warmCover(media.scope, proxy, item as Row, current, current,
+            box && {width:box.clientWidth, height:box.clientHeight});
+        }).catch(() => {});
+      }
+    }, 350);
+    return () => { live = false; window.clearTimeout(timer); };
+  }, [activeKey, index, list.length, media.scope, proxy, kind, paused, localId, phase, outside]);
+
   // 列表续页：接近末尾时通过 window 事件请求宿主追加下一页（无监听者时无副作用）。
   useEffect(() => {
     if (index < 0 || list.length === 0) return;
@@ -2157,17 +2058,62 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
     const meter=streamMeter(attemptToken,value=>{if(gen===genRef.current)setNetworkRate(value)});
     const attach = (url: string) => {
       if (gen !== genRef.current || !el) return;
+      const id = streamIdRef.current ?? localIdRef.current;
+      const useMpv = k === 'video' && desktop.embeddedVideo() && id !== null && id > 0;
+      const prefs = {start:pendingSeekRef.current, volume:volumeRef.current, muted:mutedRef.current, speed:rateRef.current};
       if (independent.current) {
-        bridge.current?.send({src:url, start:pendingSeekRef.current, gen, volume:volumeRef.current, muted:mutedRef.current, speed:rateRef.current});
+        bridge.current?.send({src:url, ...prefs, gen, id:useMpv ? id : undefined});
         return;
       }
+      const browser = () => {
+        if (gen !== genRef.current || detachedRef.current) return;
+        surface.current = null;
+        pendingSeekRef.current = timeRef.current;
+        wantPlayRef.current = !pausedRef.current;
+        setPhase('opening');
+        armOpening();
+        try {
+          applyElementPrefs(el);
+          el.src = url;
+          el.load();
+        } catch {
+          failLoad(gen, '无法播放媒体', '播放器无法加载当前媒体源，请重试。');
+        }
+      };
+      if (!useMpv || !canvasRef.current || !window.tgdMpv) return browser();
+      let heartbeat = 0;
       try {
-        applyElementPrefs(el);
-        el.src = url;
-        el.load();
-      } catch {
-        failLoad(gen, '无法播放媒体', '播放器无法加载当前媒体源，请重试。');
-      }
+        surface.current = window.tgdMpv.open(canvasRef.current, {id, ...prefs, paused:!wantPlayRef.current}, state => {
+          if (gen !== genRef.current || detachedRef.current) return;
+          if (state.duration > 0) setDuration(state.duration);
+          if (state.first) {
+            window.clearTimeout(timerRef.current);
+            timerRef.current = undefined;
+            pendingSeekRef.current = 0;
+            if (resumeNoteRef.current && prefs.start > 0.05) flash(`已从 ${fmtTime(prefs.start)} 继续播放`);
+            resumeNoteRef.current = false;
+            setPhase('ready');
+          }
+          if (state.ended) return handleEnded();
+          const at = Math.max(0,state.position);
+          setTime(at);
+          const end = Math.min(state.bufferedUntil, state.duration || Infinity);
+          setSpans(end > at ? [{start:at, end}] : []);
+          setBuffering(state.waiting && !pausedRef.current);
+          if (state.waiting || state.paused || pausedRef.current) {
+            watch.current.break();
+            if (state.waiting) { signal.current?.waiting(); heartbeat = 0; }
+            return;
+          }
+          const now = performance.now();
+          if (!heartbeat || now - heartbeat >= 900 || signal.current?.ended) {
+            connectSignal().playing(Math.max(0,end-at));
+            heartbeat = now;
+          }
+          watch.current.sample(keyOf(target),at,rateRef.current);
+          recordTick();
+        }, browser);
+      } catch { browser(); }
     };
     if (el && catalogSource) {
       void openLocal(media.scope,target,catalogSource).then(id=>{
@@ -2352,9 +2298,6 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
   })) : [];
   const showPoster = kind === 'video' && phase !== 'ready';
   const showBigPlay = isTimeMedia && paused && !error && phase !== 'opening' && phase !== 'error';
-  const nativeId = streamIdRef.current ?? localIdRef.current;
-  const nativeReady =
-    desktop.available() && kind === 'video' && phase === 'ready' && !outside && !native && typeof nativeId === 'number' && Number.isInteger(nativeId) && nativeId > 0;
   const isFav = favHint && favHint.key === activeKey ? favHint.value : readFavorite(row);
   const wrapMode = playMode === 'loop' || playMode === 'shuffle';
   const canPrev = list.length > 1 && (wrapMode || (index >= 0 && index > 0));
@@ -2374,7 +2317,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
     ext ? ext.toUpperCase() : '',
     typeof row.size === 'number' && row.size > 0 ? formatBytes(row.size) : '',
   ].filter(Boolean);
-  const stepHint = kind === 'image' ? '← / →' : 'Ctrl+← / Ctrl+→';
+  const stepHint = kind === 'image' || mode !== 'full' ? '← / →' : 'Ctrl+← / Ctrl+→';
   const seekValue = duration > 0 ? clamp(displayTime, 0, duration) : 0;
   const modeMenuLabel = MODE_LABEL[playMode];
   const miniProgress = isTimeMedia ? playedPct : ((index >= 0 ? index + 1 : 1) / total) * 100;
@@ -2394,7 +2337,6 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
       data-dragging={dragging ? 'true' : undefined}
       data-list={listOpen ? 'open' : 'closed'}
       data-kind={kind}
-      data-native={native ? 'true' : undefined}
       data-paused={paused ? 'true' : undefined}
       data-narrow={narrow ? 'true' : undefined}
     >
@@ -2504,22 +2446,6 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
             >
               <Icon name="list" />
             </button>
-            {desktop.available() && navigator.userAgent.includes('Windows') && kind === 'video' ? (
-              <button
-                className="fp-btn fp-btn-text fp-btn-native fp-hide-mini"
-                type="button"
-                data-act="native"
-                disabled={!nativeReady}
-                aria-label="原生播放（mpv 独立窗口）"
-                title={nativeReady ? '原生播放（mpv 独立窗口）' : '视频就绪后可原生播放（mpv 独立窗口）'}
-                onClick={() => {
-                  void startNative();
-                }}
-              >
-                <Icon name="video" size={15} />
-                <span className="fp-btn-label">原生播放</span>
-              </button>
-            ) : null}
             {desktop.available() && <button className="fp-btn fp-hide-mini" type="button" title="独立窗口" aria-label="独立窗口" onClick={() => {
               if (!bridge.current) bridge.current = nativePlayer(event => remoteEvent.current(event));
             }}><Icon name="expand"/></button>}
@@ -2560,6 +2486,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
           }}
         >
           <div className="fp-backdrop" aria-hidden="true" />
+          <canvas className="fp-mpv" ref={canvasRef} aria-hidden="true" />
 
           <video
             key={JSON.stringify([activeKey, proxy, sourceRev])}
@@ -2624,6 +2551,12 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
             >
               <div
                 className="fp-image-frame"
+                onLoadCapture={event => {
+                  const image = event.target;
+                  if (row.imageUrl || !(image instanceof HTMLImageElement)) return;
+                  naturalRef.current = {w:image.naturalWidth, h:image.naturalHeight};
+                  if (independent.current) bridge.current?.send({image:image.src});
+                }}
                 style={{transform: `translate3d(${view.x}px, ${view.y}px, 0) scale(${view.z})`, transition: panning ? 'none' : undefined}}
               >
                 {row.imageUrl ? (
@@ -2638,7 +2571,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
                     onError={() => setImgState('error')}
                   />
                 ) : (
-                  <Cover row={row as Row} />
+                  <Cover key={activeKey} row={row as Row} viewer />
                 )}
               </div>
             </div>
@@ -2743,22 +2676,6 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
             </button>
           ) : null}
         </div>
-
-        {native ? (
-          <div className="fp-native" role="status" aria-live="polite">
-            <span className="fp-native-icon" aria-hidden="true">
-              <Icon name="video" size={24} />
-            </span>
-            <b>原生播放中</b>
-            <p>{nativeReturning ? '正在结束 mpv 独立窗口…' : '正在 mpv 独立窗口中播放，原播放器已暂停并保留进度。'}</p>
-            <div className="fp-native-actions">
-              <button className="fp-cta" type="button" disabled={nativeReturning} onClick={returnNative}>
-                {nativeReturning ? <span className="fp-spinner fp-spinner-sm" aria-hidden="true" /> : <Icon name="expand" size={15} />}
-                返回播放器
-              </button>
-            </div>
-          </div>
-        ) : null}
 
         <p className="fp-toast" role="status" aria-live="polite">
           {feedback}

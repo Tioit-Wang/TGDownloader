@@ -47,6 +47,8 @@ window.exercisePlayback = async () => {
     const web = startSignal(); web.playing(); web.end();
     check('A1 Web IPC', samples.length, 0);
     window.isTauri = true;
+    // This suite drives HTMLMediaElement events; native frames use unified-e2e.
+    desktop.embeddedVideo = () => false;
     check('A2 spans + gap + boundary', [4,14,20,30,42].map(currentTime=>bufferedAhead({buffered:ranges,currentTime})), [10,0,0,10,0]);
     check('A2 merged + clamped spans', bufferedSpans({buffered:{length:3,start:i=>[0,10,60][i],end:i=>[10,25,130][i]}},120), [{start:0,end:25},{start:60,end:120}]);
     check('A2 empty spans for broken ranges', bufferedSpans({buffered:{length:1,start:()=>NaN,end:()=>NaN}},120), []);

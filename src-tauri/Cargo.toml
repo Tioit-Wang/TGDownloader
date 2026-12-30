@@ -40,6 +40,7 @@ windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32
 
 [features]
 custom-protocol = ["tauri/custom-protocol"]
+unified-e2e = []
 
 [dev-dependencies]
 rcgen = "0.14"

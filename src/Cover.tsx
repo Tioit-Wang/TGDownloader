@@ -10,7 +10,7 @@ import {photoPolicy,usePhotoPolicy,type PhotoRequest} from './photoPolicy';
 export {cache} from './previewStore';
 
 import {requestFrame,scheduleFrames,usableCover} from './remoteVideoCover';
-type Job={row:Row;photo:PhotoRequest|null;proxy:string;scope:string;visit?:string;live:()=>boolean;onScreen:()=>boolean;fallback:()=>void;retry:()=>void;done:(url:string,save?:boolean)=>void;warn:(message:string)=>void};
+type Job={viewer:boolean;row:Row;photo:PhotoRequest|null;proxy:string;scope:string;visit?:string;live:()=>boolean;onScreen:()=>boolean;fallback:()=>void;retry:()=>void;done:(url:string,save?:boolean)=>void;warn:(message:string)=>void};
 const waiting=new Set<Job>();let running=false;
 export function coverKey(scope:string,row:Row){
  return JSON.stringify([scopeKeyOf(scope),row.peer,row.message_id,row.catalog?.item??0,
@@ -28,13 +28,14 @@ function remoteAllowed(row:Row){
 }
 export function coversIdle(){return !running&&!waiting.size}
 const warming=new Map<string,{scope:string;proxy:string;live:()=>boolean;request:Promise<string|undefined>}>();
-export async function warmCover(scope:string,proxy:string,row:Row,canStart:()=>boolean,stillCurrent:()=>boolean){
+export async function warmCover(scope:string,proxy:string,row:Row,canStart:()=>boolean,stillCurrent:()=>boolean,box?:{width:number;height:number}|null){
  const session=previewSession(scope);
  if(!session||session.localOnly||!remoteAllowed(row))return;
- // No mounted card during idle warming: use the engine's nominal box, never a wildcard.
- const policy=photoPolicy(),photo=ordinary(row)?{...policy,width:400,height:300,dpr:window.devicePixelRatio}:null;
+ // Viewer prefetch uses its actual box; idle grid warming uses the nominal box.
+ const policy=photoPolicy(),photo=ordinary(row)?{...policy,width:box?.width||400,height:box?.height||300,dpr:window.devicePixelRatio}:null;
  const key=previewKey(scope,row,photo),live=()=>session.current()&&stillCurrent()&&(!photo||policy===photoPolicy());
- if(await session.cache(key,undefined,live)||!live()||!coversIdle()||!canStart())return;
+ const busy=()=>box ? running||[...waiting].some(j=>j.viewer) : !coversIdle();
+ if(await session.cache(key,undefined,live)||!live()||busy()||!canStart())return;
  const request=desktop.covers(proxy,row.peer!,[row],true,undefined,[photo]).then(async ([image])=>{
   if(!image||!live())return;
   if(typeof image!=='string'){
@@ -51,12 +52,12 @@ export async function warmCover(scope:string,proxy:string,row:Row,canStart:()=>b
  try{await request}finally{if(warming.get(key.resource)?.request===request)warming.delete(key.resource)}
 }
 async function pump(){
- if(running||!waiting.size||mediaActive)return;running=true;
+ if(running||!waiting.size||(mediaActive&&![...waiting].some(j=>j.viewer)))return;running=true;
  try{
   await coverRead(async()=>{
    for(const job of waiting)if(!job.live())waiting.delete(job);
-   const ordered=[...waiting].sort((a,b)=>Number(b.onScreen())-Number(a.onScreen()));
-   const first=ordered[0];if(!first||document.hidden||mediaActive)return;
+   const ordered=[...waiting].filter(j=>!mediaActive||j.viewer).sort((a,b)=>Number(b.viewer)-Number(a.viewer)||Number(b.onScreen())-Number(a.onScreen()));
+   const first=ordered[0];if(!first||document.hidden)return;
    // Limit head-of-line blocking when the pointer lands on a cold grid.
    const jobs=ordered.filter(j=>j.row.peer===first.row.peer&&j.proxy===first.proxy&&j.scope===first.scope&&j.visit===first.visit).slice(0,4);
    jobs.forEach(j=>waiting.delete(j));
@@ -82,12 +83,12 @@ async function pump(){
    }));
   });
  }catch{/* A failed cover must never block playback. */}
- finally{running=false;if(waiting.size&&!document.hidden&&!mediaActive)setTimeout(pump,60)}
+ finally{running=false;if(!document.hidden&&[...waiting].some(j=>!mediaActive||j.viewer))setTimeout(pump,60)}
 }
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)void pump()});
 window.addEventListener('media-activity',()=>{if(!mediaActive)setTimeout(pump,250)});
 
-export default function Cover({row,localOnly=false,ahead}:{row:Row;localOnly?:boolean;ahead?:number}){
+export default function Cover({row,localOnly=false,ahead,viewer=false}:{row:Row;localOnly?:boolean;ahead?:number;viewer?:boolean}){
  const {proxy,scope}=useMedia();const ref=useRef<HTMLImageElement>(null);
  const registration=usePreviewWorkspace();
  const localVideo=!!row.localId&&row.kind==='video';
@@ -115,7 +116,7 @@ export default function Cover({row,localOnly=false,ahead}:{row:Row;localOnly?:bo
   viewport.observe(el);
   const load=()=>{
    if(disposed||!session.current())return;
-   const photo=policy?{...policy,width:el.clientWidth,height:el.clientHeight,dpr:window.devicePixelRatio}:null;
+   const photo=policy?{...policy,width:el.clientWidth||(viewer?window.innerWidth:0),height:el.clientHeight||(viewer?window.innerHeight:0),dpr:window.devicePixelRatio}:null;
    if(visible&&photo&&current?.photo&&current.photo.width===photo.width&&current.photo.height===photo.height&&current.photo.dpr===photo.dpr)return;
    window.clearTimeout(retryTimer);
    cancelFrame?.();cancelFrame=undefined;
@@ -145,7 +146,7 @@ export default function Cover({row,localOnly=false,ahead}:{row:Row;localOnly?:bo
     if(!live()||!canFrame||cancelFrame)return;
     cancelFrame=requestFrame({row,proxy,visit:registration?.visit,live,visible:()=>onScreen,ready:url=>ready(url,true)});
    };
-   const job:Job={scope,proxy,row,photo,visit:registration?.visit,live,warn,retry,onScreen:()=>onScreen,fallback,done:(url,save)=>{
+   const job:Job={viewer,scope,proxy,row,photo,visit:registration?.visit,live,warn,retry,onScreen:()=>onScreen,fallback,done:(url,save)=>{
     if(!live())return;
     if(localVideo||row.kind!=='video')return ready(url,save);
     void usableCover(url).then(ok=>{
@@ -185,7 +186,9 @@ export default function Cover({row,localOnly=false,ahead}:{row:Row;localOnly?:bo
    });
   };
   const obs=new IntersectionObserver(entries=>{visible=entries[entries.length-1].isIntersecting;load()},
-   ahead===undefined?{rootMargin:'180px'}:{root:el.closest('main'),rootMargin:`0px 0px ${Math.max(0,Math.ceil(ahead))}px 0px`});obs.observe(el);
+   ahead===undefined?{rootMargin:'180px'}:{root:el.closest('main'),rootMargin:`0px 0px ${Math.max(0,Math.ceil(ahead))}px 0px`});
+  // A detached viewer still needs the current image from the hidden main view.
+  if(viewer){visible=true;load()}else obs.observe(el);
   const resize=policy?new ResizeObserver(()=>{if(visible)load()}):undefined;
   resize?.observe(el);
   let resolution:MediaQueryList|undefined;
@@ -199,10 +202,10 @@ export default function Cover({row,localOnly=false,ahead}:{row:Row;localOnly?:bo
    viewport.disconnect();cancelFrame?.();
    window.clearTimeout(retryTimer);
    frame?.cancel();if(current)waiting.delete(current);current=undefined};
- },[key,scope,proxy,inline,localVideo,remote,retryCover,registration,ahead,policy,row.downloadBlocked]);
+ },[key,scope,proxy,inline,localVideo,remote,retryCover,registration,ahead,policy,row.downloadBlocked,viewer]);
  const shown=src?.key===key&&src.registration===registration?src:undefined;
  // Never stretch Telegram's stripped JPEG. The parent supplies a type icon.
  const url=inline||shown?.url;
  const style=policy?{objectFit:'contain' as const,transform:'none',width:'100%',height:'100%'}:undefined;
- return <img ref={ref} alt="" src={url} title={shown?.warning} style={url?style:{...style,visibility:'hidden',width:'100%',height:'100%'}} decoding="async" draggable={false}/>;
+ return <img ref={ref} className={viewer?'fp-image':undefined} alt="" src={url} title={shown?.warning} style={url?style:{...style,visibility:'hidden',width:'100%',height:'100%'}} decoding="async" draggable={false}/>;
 }

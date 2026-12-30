@@ -1,0 +1,42 @@
+# Windows x64 统一查看器验收记录
+
+基线 `845f587`，`tag1` 保持在 `324cf74`。不保存测试账号、媒体路径、帧或个人日志。
+
+## 已验证
+
+- 真实 Tauri / WebView2，30 秒 VP8 合成片。正常 libmpv 与无效 DLL 自动回退各通过 26 个检查点。比较加载前后可见窗口句柄，检查合成画面两种颜色、播放时钟、无双播、暂停/恢复、拖动、J/L、音量/静音、2 倍速、迷你、还原、双向混排、图片缩放、全屏定位、Ctrl 翻项、快速切换、主动分离、分离后翻图、回主窗口、自然结束和关闭。图片 A 用模拟的冷缓存 JPEG 请求，B 为内联图片。测试发现并修正了全屏列表遮挡右上角按钮的问题。
+- 三份已下载的个人 MP4，各自在临时配置中以固定测试句柄读取副本，遮挡画面、静音、不截图。跳转到 360 秒附近后，5 秒采样内画布写入速率分别为 17.8、30.0、29.9 次/秒。低帧率样本原始帧率约 17.84 FPS。仅证明相应区间绘帧和时钟推进，不代表插帧、每帧间隔恒定或主观无卡顿。未下载的另两项未测试。
+- 测试句柄仅在 debug + `unified-e2e` + 显式隔离目录 + `TGD_UNIFIED_E2E=1` 下启用，不代表真实账号授权。另跑 WebView2 真实临时回执/目录播放租约测试（1 项）、Rust 媒体授权测试（6 项）、分块与会话测试（25 项）、libmpv 有界读取与实际 DLL 定位/暂停/片尾测试（2 项）。未连接个人 Telegram 会话，未验证真实在线播放。
+- Chrome 模拟 IPC：`check-video`（含首图、双向预取、零额外流和下载、回退、清晰度、队列、五种模式、历史重载）、`check-native-buffer`、`check-playback-signal`、`check-local-media`、`check-cover-store`、`check-photo-policy`、`check-browse-warm` 通过。播放信号测试一次 StrictMode 挂载超时，单独重跑通过。
+- 生产 `npm run build` 通过，dist 未发现 `unifiedSeed`、`unifiedFixture`、`unified-e2e`。四个 mpv IPC 与 Rust 注册一致。全仓 `node scripts/check-desktop.mjs` 仍在基线已有的 `DiscoveryActivity.tsx` 直接 invoke 检查处失败，未豁免其他模块。
+
+## 复现（仓库根目录，Git Bash，Windows、WebView2、Node 22、Chrome 或 Edge）
+
+```sh
+pwsh -NoProfile -File scripts/prepare-mpv.ps1
+npx vite build --mode unified-e2e
+cargo build --locked --features custom-protocol,unified-e2e --target-dir target/unified-e2e --bin tg-downloader
+exe=target/unified-e2e/debug/tg-downloader.exe
+cp target/mpv/libmpv-2.dll target/unified-e2e/debug/
+node scripts/unified-e2e.mjs --exe "$exe"
+# 只在新建的临时目录模拟 DLL 不可用；debug 在 DLL 缺失时会查找开发目录。
+bad=$(mktemp -d); cp "$exe" "$bad/"; touch "$bad/libmpv-2.dll"
+node scripts/unified-e2e.mjs --exe "$bad/tg-downloader.exe" --fallback
+# 可选：--sample 指定获准使用的长 MP4；不要把实际文件名写进仓库。
+node scripts/unified-e2e.mjs --exe "$exe" --sample "$TGD_MPV_SAMPLE"
+cargo test --locked --bin tg-downloader mpv:: -- --include-ignored
+cargo test --locked --lib media::video::
+cargo test --locked --lib links::browse::
+cargo test --locked --features custom-protocol --lib media::video::tests::webview::playback -- --ignored
+# 最后必须重建普通前端，不打包测试页。
+npm run build
+cargo build --release --locked --features custom-protocol --target-dir target/unified-build --bin tg-downloader
+node scripts/build-engine.mjs --release
+node scripts/probe-engine.mjs target/engine/release/tdl-rust.exe
+```
+
+渲染采用 libmpv 0.42.0 软件输出、二进制 IPC、Canvas，非 GPU 零拷贝。单个待取帧，按窗口等比例缩放，每边最多 1920 像素。高分辨率/高刷新率素材的性能不由这三份样本保证。浏览远程视频时优先保障当前流，暂停、查看图片或本地视频就绪后才预取邻项封面。
+
+## 交付验收
+
+`target/TGDownloader-Unified/` 按 `src-tauri/release.conf.json` 的资源布局组装。旧的 release 引擎返回 `missing_capability`，已按锁定源码重新构建并替换交付目录内的引擎。`node scripts/probe-engine.mjs target/TGDownloader-Unified/tdl-rust.exe` 通过 IPC 2 创建/复用及 IPC 1 拒绝，离线流量为零。Release 主程序使用全新 `TGD_PROFILE_DIR`、仅 System32 的 PATH 实测：窗口可见且响应，关闭后收起到托盘，二次启动进程退出码 0 且唤醒原窗口。测试脚本最后只终止自己启动的隔离进程，未操作日常客户端。正式包启动验证与上面的测试版播放验证分开进行。
