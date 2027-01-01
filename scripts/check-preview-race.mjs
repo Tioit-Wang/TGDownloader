@@ -97,8 +97,9 @@ async function previewRaceFixture() {
       pendingPreview.push(pending);
       return pending.promise;
     },
-    enqueue: (ticket, proxy, indices) => {
-      enqueueCalls.push({ticket, proxy, indices});
+    enqueue: (...args) => {
+      const [ticket, proxy, indices, ...rest] = args;
+      enqueueCalls.push({ticket, proxy, indices, rest});
       if (enqueueImpl) return enqueueImpl(ticket, proxy, indices);
       return Promise.resolve(indices?.length ?? 1);
     },
@@ -150,17 +151,29 @@ async function previewRaceFixture() {
     render({});
     return {navigateCalls, tracked, render};
   };
+  const topQueueTabs = () => $$('.qc-tabs > .qc-tab');
+  const activeQueueTab = () => topQueueTabs().find(button => button.getAttribute('aria-selected') === 'true' || button.getAttribute('aria-pressed') === 'true');
+  const visibleLinksPanel = () => $$('.links').find(panel => !panel.closest('[hidden]') && panel.querySelector('textarea'));
+  const linksArea = () => visibleLinksPanel()?.querySelector('textarea');
   const openLinks = async () => {
-    const tab = $$('.work-tools .desk-seg button').find(button => button.textContent.trim() === '消息链接');
-    if (!tab) throw Error('missing 消息链接 tab');
+    // Let the workspace-reset effect settle before selecting the links tab.
+    await new Promise(resolve => setTimeout(resolve, 60));
+    const tab = await wait(() => topQueueTabs().find(button => button.textContent.trim() === '消息链接'), 'missing 消息链接 tab');
     tab.click();
-    await wait(() => $('textarea'), 'links textarea');
+    await flush(2);
+    await wait(() => linksArea(), 'links textarea');
   };
   const setText = async value => {
-    setValue($('textarea'), value);
+    setValue(await wait(() => linksArea(), 'links textarea'), value);
     await flush(1);
   };
-  const previewButton = () => $$('.preview-tools button').find(button => button.textContent.includes('预览链接') || button.textContent.includes('正在读取'));
+  const previewButton = () => {
+    const panel = visibleLinksPanel();
+    return panel && [...panel.querySelectorAll('.preview-tools button')].find(button => {
+      const label = button.textContent.trim();
+      return label === '预览链接' || label.includes('正在读取');
+    });
+  };
   const qualitySection = () => [...document.querySelectorAll('section')].find(section => section.querySelector('h2')?.textContent === '视频画质与预览');
   const qualitySelect = () => {
     const section = qualitySection();
@@ -168,14 +181,24 @@ async function previewRaceFixture() {
     return section.querySelectorAll('select')[2];
   };
   const selectAndConfirm = async () => {
-    const check = await wait(() => $('.candidate-check'), 'candidate checkbox');
-    check.click();
-    const go = await wait(() => $('.cg-sel-go'), 'selection bar button');
+    await wait(() => $('.candidate-check:checked'), 'candidate selected by default');
+    if ($('.candidate-check') && !$('.candidate-check').checked) throw Error('downloadable candidate must be selected by default');
+    const go = await wait(() => {
+      const button = $('.cg-sel-go');
+      return button && !button.disabled && button.textContent.includes('下载所选') ? button : null;
+    }, 'selection bar 下载所选');
     go.click();
     const dialog = await wait(() => $('dialog.cg-dialog'), 'confirm dialog');
-    const confirm = [...dialog.querySelectorAll('button')].find(button => button.textContent.includes('确认入队'));
-    if (!confirm || confirm.disabled) throw Error('confirm enqueue disabled');
+    const confirm = [...dialog.querySelectorAll('button')].find(button => button.textContent.trim() === '开始下载');
+    if (!confirm || confirm.disabled) throw Error('confirm 开始下载 disabled');
     confirm.click();
+  };
+  const expectBackToTasks = async label => {
+    await wait(() => activeQueueTab()?.textContent.trim() === '下载任务', label || 'return to 下载任务 tab');
+    if (linksArea()) throw Error('links panel must hide after successful enqueue');
+  };
+  const expectNoSaveCopy = call => {
+    if (call.rest.length) throw Error(`link enqueue leaked extra arguments: ${JSON.stringify(call.rest)}`);
   };
 
   const results = [];
@@ -183,7 +206,7 @@ async function previewRaceFixture() {
   // 1. 下载画质在预览在途时切换：旧画质 ticket 不进入 UI 或下载，且新选画质保留。
   cleanup();
   savePreferences({...preferences(), download: 720});
-  const qualityApp = mountLink();
+  const qualityApp = mountLink({view: 'queue', category: '传输与额度'});
   await flush(2);
   await openLinks();
   await setText('https://t.me/demo/5');
@@ -211,14 +234,16 @@ async function previewRaceFixture() {
   await wait(() => enqueueCalls.length === 1, 'fresh ticket enqueued');
   if (enqueueCalls[0].ticket !== 'ticket-1080') throw Error(`wrong download ticket ${enqueueCalls[0].ticket}`);
   if (JSON.stringify(enqueueCalls[0].indices) !== '[0]') throw Error(`wrong indices ${JSON.stringify(enqueueCalls[0].indices)}`);
-  await wait(() => qualityApp.navigateCalls.includes('queue'), 'navigate after enqueue');
+  expectNoSaveCopy(enqueueCalls[0]);
+  if (qualityApp.navigateCalls.length) throw Error('link submission must only change the local tab');
+  await expectBackToTasks('return to tasks after quality phase enqueue');
   if (preferences().download !== 1080 || qualitySelect().value !== '1080') throw Error('selected version changed during download');
   results.push('quality-switch');
   cleanup();
 
   // 2. 在途时修改输入并立即再次预览：旧结果被忽略，新请求结果与 ticket 保留。
   savePreferences({...preferences(), download: 'primary'});
-  const inputApp = mountLink();
+  const inputApp = mountLink({view: 'queue', category: '传输与额度'});
   await flush(2);
   await openLinks();
   await setText('https://t.me/demo/old');
@@ -239,12 +264,14 @@ async function previewRaceFixture() {
   await selectAndConfirm();
   await wait(() => enqueueCalls.length === 1, 'new text ticket enqueued');
   if (enqueueCalls[0].ticket !== 'ticket-new') throw Error(`old text ticket leaked to download ${enqueueCalls[0].ticket}`);
+  expectNoSaveCopy(enqueueCalls[0]);
+  await expectBackToTasks('return to tasks after input phase enqueue');
   results.push('input-edit');
   cleanup();
 
   // 3. 工作区在预览在途时切换：旧工作区 ticket 不回流。
   savePreferences({...preferences(), download: 1080});
-  const workspaceApp = mountLink({user: '7', directory: 'D:/root-a'});
+  const workspaceApp = mountLink({user: '7', directory: 'D:/root-a', view: 'queue', category: '传输与额度'});
   await flush(2);
   await openLinks();
   await setText('https://t.me/demo/workspace');
@@ -253,7 +280,7 @@ async function previewRaceFixture() {
   workspaceApp.render({user: '7', directory: 'D:/root-b'});
   await flush(3);
   pendingPreview[0].resolve(makePreview('ticket-workspace-a', 'document:1080', 1080));
-  await wait(() => previewButton().textContent === '预览链接', 'reading cleared after workspace switch');
+  await wait(() => !$('.candidate-shell') && !document.body.innerText.includes('正在读取'), 'reading cleared after workspace switch');
   if ($('.candidate-shell')) throw Error('old workspace preview rendered');
   if (document.body.innerText.includes('ticket-workspace-a')) throw Error('old workspace ticket leaked into DOM');
   if (enqueueCalls.length) throw Error('old workspace preview enqueued');
@@ -262,20 +289,20 @@ async function previewRaceFixture() {
 
   // 4. 已确认下载但 IPC 仍在排队时切换工作区：过期 ticket 不得调用 desktop.enqueue，完成回执也不得落到新工作区。
   savePreferences({...preferences(), download: 1080});
-  const queuedApp = mountLink({user: '7', directory: 'D:/root-a'});
+  const queuedApp = mountLink({user: '7', directory: 'D:/root-a', view: 'queue', category: '传输与额度'});
   await flush(2);
   await openLinks();
   await setText('https://t.me/demo/queued');
   previewButton().click();
   await wait(() => previewCalls.length === 1, 'queued preview A');
   pendingPreview[0].resolve(makePreview('ticket-queued', 'document:1080', 1080));
-  await wait(() => $('.candidate-check'), 'queued preview rendered');
-  $('.candidate-check').click();
-  (await wait(() => $('.cg-sel-go'), 'queued selection bar')).click();
+  await wait(() => $('.candidate-check:checked'), 'queued preview rendered');
+  const queuedGo = await wait(() => { const button = $('.cg-sel-go'); return button && !button.disabled && button.textContent.includes('下载所选') ? button : null; }, 'queued selection bar');
+  queuedGo.click();
   const queuedDialog = await wait(() => $('dialog.cg-dialog'), 'queued dialog');
   let releaseBlock;
   const blocked = serialized(() => new Promise(resolve => { releaseBlock = resolve; }));
-  [...queuedDialog.querySelectorAll('button')].find(button => button.textContent.includes('确认入队')).click();
+  [...queuedDialog.querySelectorAll('button')].find(button => button.textContent.trim() === '开始下载').click();
   await flush(3);
   if (enqueueCalls.length) throw Error('enqueue should be waiting behind serialized blocker');
   queuedApp.render({user: '7', directory: 'D:/root-c'});
@@ -328,7 +355,7 @@ async function previewRaceFixture() {
   await wait(() => subscribeCalls.length === 2, 'new workspace subscriptions request');
   await wait(() => tracked.length === 1 && tracked[0][0] === '-101', 'new workspace subscriptions applied');
   await wait(() => document.querySelector('.history-panel')?.textContent.includes('D:/root-b'), 'new workspace subscription rendered');
-  const scanButton = () => $$('.history-panel button').find(button => button.textContent.includes('扫描 / 继续并入队'));
+  const scanButton = () => $$('.history-panel button').find(button => button.textContent.includes('扫描 / 继续添加下载任务'));
   scanButton().click();
   await wait(() => scanCalls.length === 1, 'old workspace scan');
   renderHistory('["7","D:/root-c"]');
@@ -349,16 +376,20 @@ async function previewRaceFixture() {
     const media = useMedia();
     return React.createElement('button',{id:'watch-mixed',onClick:()=>media.open(mixed,[mixed])},'watch');
   }
-  const opened=[], submitted=[], urls=[];
+  const opened=[], submitted=[], urls=[], groupArgs=[];
   desktop.stream=async (_proxy,row,close)=>{ if(close) return 0; opened.push(row.media_id); return 901; };
   desktop.videoUrl=id=>{urls.push(id);return 'data:video/webm;base64,AA=='};
   let answer='rejected';
-  desktop.enqueueGroup=async (_args,rows)=>{
+  desktop.enqueueGroup=async (args,rows)=>{
+    groupArgs.push(args);
     submitted.push(rows[0].media_id);
     if(answer==='rejected')throw Error('fixture rejected');
     return answer==='duplicate'?0:1;
   };
   const playerApp=mountLink({children:React.createElement(Launcher)});
+  await wait(()=>$('.work-tools'),'workbench tools');
+  if($('.save-copy-option') || $('.work-tools .desk-seg')) throw Error('workbench must not keep save-copy option or media/message switch');
+  if(!$('.work-tools') || ![...$$('.work-tools button')].some(button=>button.textContent.includes('筛选规则'))) throw Error('workbench must keep .work-tools filter rules');
   (await wait(()=>$('#watch-mixed'),'launcher')).click();
   await wait(()=>urls.includes(17),'local main document');
   // Let the intentionally invalid local source fail first: manual selection must
@@ -368,14 +399,16 @@ async function previewRaceFixture() {
   (await wait(()=>$$('.fp-menu-quality button')[2],'manual 720p')).click();
   await wait(()=>opened.includes('document:720') && urls.includes(901),'manual remote instead of local main',1500)
     .catch(error=>{throw Error(`${error.message}; opened=${JSON.stringify(opened)}, urls=${JSON.stringify(urls)}`)});
-  for(const [mode,expected,count] of [['busy','队列正忙',0],['rejected','fixture rejected',1],['duplicate','未新增任务',2],['added','已加入下载',3]]){
+  for(const [mode,expected,count] of [['busy','正在处理其他请求',0],['rejected','fixture rejected',1],['duplicate','已有下载任务或已完成',2],['added','已加入下载：',3]]){
     answer=mode;
     playerApp.render({busy:mode==='busy'});await flush();
     $('.fp-btn[aria-label="下载当前项"]').click();
     await wait(()=>$('.fp-toast')?.textContent.includes(expected),'player enqueue '+mode);
     if(submitted.length!==count||submitted.some(id=>id!=='document:720'))throw Error('wrong submission '+JSON.stringify(submitted));
   }
-  results.push('manual-source-local-conflict','enqueue-busy/rejected/duplicate/added');
+  if(playerApp.navigateCalls.length||!$('.fp-btn-close')) throw Error('player download interrupted the current view');
+  if(groupArgs.some(args=>'saveCopy' in args)) throw Error('group submission must not pass saveCopy');
+  results.push('manual-source-local-conflict','enqueue-busy/rejected/duplicate/added','group-no-saveCopy');
   cleanup();
   // Restart: no automatic group request before an explicit account endpoint exists.
   const {default:App}=await import('/src/App.tsx');

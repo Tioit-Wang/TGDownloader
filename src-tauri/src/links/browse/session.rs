@@ -14,6 +14,7 @@ pub(super) static SESSION: Mutex<Session> = Mutex::new(Session {
     idle: None,
     readers: None,
     hints: None,
+    recent: None,
     acquired: None,
     exclusive: false,
 });
@@ -24,6 +25,8 @@ pub(super) struct Session {
     // One retained transport, one pin per overlapping page or cover batch.
     readers: Option<(Client, usize)>,
     hints: Option<hints::Watch>,
+    // Transport only. A new batch must still prove the live dialog and scope.
+    recent: Option<(Client, Instant)>,
     // METADATA serializes acquisitions, but close/end may remove the source
     // before the desktop callback registers its already-forked worker.
     acquired: Option<Context>,
@@ -89,6 +92,11 @@ impl Session {
     fn lookup(&mut self, owner: u64, root: &Path, proxy: &str) -> Result<Option<(Worker, Tuning)>> {
         self.allowed()?;
         self.prune_disconnected();
+        if self.recent.as_ref().is_some_and(|(client, until)| {
+            *until <= Instant::now() || client.context.applied(owner, root, proxy).is_err()
+        }) {
+            self.recent = None;
+        }
         if self
             .hints
             .as_ref()
@@ -111,12 +119,14 @@ impl Session {
             .as_ref()
             .or_else(|| self.readers.as_ref().map(|(client, _)| client))
             .or_else(|| self.hints.as_ref().map(|watch| &watch.client))
+            .or_else(|| self.recent.as_ref().map(|(client, _)| client))
             .map(|i| i.borrow(owner, root, proxy))
             .transpose()
     }
     fn handoff(&mut self) -> Result<()> {
         self.allowed()?;
         self.hints = None;
+        self.recent = None;
         if self.queue.is_some() {
             return Err("请先结束下载再注销");
         }
@@ -138,7 +148,7 @@ impl Session {
     ) -> Result<Connection> {
         self.allowed()?;
         if self.queue.is_some() {
-            return Err("队列正在执行");
+            return Err("正在下载，请稍后重试");
         }
         let current = self.lookup(owner, root, proxy)?;
         let worker = match current {
@@ -149,6 +159,7 @@ impl Session {
                 // reads and retain the player's opaque URL, not its previous bytes.
                 drop(other);
                 self.hints = None;
+                self.recent = None;
                 if let Some(p) = &mut self.player {
                     p.worker = None;
                     p.block = None;
@@ -175,6 +186,9 @@ impl Session {
         self.prune_disconnected();
     }
     fn prune_disconnected(&mut self) {
+        if self.recent.as_ref().is_some_and(|(c, _)| !c.worker.connected()) {
+            self.recent = None;
+        }
         if self
             .hints
             .as_ref()
@@ -371,6 +385,7 @@ fn standalone_in<T>(session: &Mutex<Session>, acquire: impl FnOnce() -> Result<T
         let mut state = session.lock().map_err(|_| IDLE_BUSY)?;
         state.allowed()?;
         state.hints = None;
+        state.recent = None;
     }
     acquire()
 }
@@ -392,3 +407,6 @@ pub(crate) fn begin_handoff() -> Result<Handoff> {
 
 #[cfg(test)]
 mod tests;
+
+mod recent;
+pub(crate) use recent::{retain_browse, release_browse};

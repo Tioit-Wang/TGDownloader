@@ -25,7 +25,8 @@ try{
    await send('Page.navigate',{url:server.resolvedUrls.local[0]+'src/desktop.ts?raw&phase='+phase});await loaded;
  }
  const native=process.argv.includes('--native-buffer');
- const test=native?(await import('./check-native-buffer.mjs')).default:process.argv.includes('--queue')?(await import('./queue-fixture.mjs')).default:fixture;
+ const search=process.argv.includes('--message-search');
+ const test=search?(await import('./message-search-fixture.mjs')).default:native?(await import('./check-native-buffer.mjs')).default:process.argv.includes('--queue')?(await import('./queue-fixture.mjs')).default:fixture;
  if(test===fixture)for(const phase of ['cold','reopen','cleaned']){
    await navigate(phase);
    const checked=await send('Runtime.evaluate',{awaitPromise:true,returnByValue:true,expression:`(${retention.toString()})('${phase}',${previewIPC.toString()})`});
@@ -34,9 +35,11 @@ try{
    console.log('UI_ASSERT '+JSON.stringify({phase,...checked.result.value}));
  }
  await navigate('suite');
- const result=await send('Runtime.evaluate',{awaitPromise:true,userGesture:true,returnByValue:true,expression:`(${test.toString()})(${test===fixture?previewIPC.toString():''})`});
+ const sample=search?fixture.toString().split('// BEGIN WEBVIEW VP8 FIXTURE')[1].split('// END WEBVIEW VP8 FIXTURE')[0]:'';
+ const input=search?`async()=>{${sample};return URL.createObjectURL(new Blob(chunks,{type:'video/webm'}))}`:test===fixture?previewIPC.toString():'';
+ const result=await send('Runtime.evaluate',{awaitPromise:true,userGesture:true,returnByValue:true,expression:`(${test.toString()})(${input})`});
  assert(!result.exceptionDetails,result.exceptionDetails?.exception?.description||'browser error');
- const suite=native?'native-buffer':test===fixture?'video':'queue';
+ const suite=search?'message-search':native?'native-buffer':test===fixture?'video':'queue';
  console.log('PASS Chrome '+suite+':',result.result.value);
  console.log('UI_ASSERT '+JSON.stringify({suite,result:result.result.value}));
 }finally{
@@ -263,9 +266,11 @@ async function fixture(install){
  const enqueue=async rows=>{received.push(...rows.map(r=>r.message_id));return {status:'added',count:rows.length,message:'ok'}};
  desktop.covers=async(_proxy,_peer,rows)=>rows.map(()=>poster);
  const show=key=>root.render(React.createElement(Host,{key,scope:workspaceScope,view:'groups',jobs:[],proxy:args.proxy,download:enqueue},React.createElement(GroupFeed,{account:'test-user',scope,args,active:true,busy:false,enqueue})));
- show(1);const first=await wait('.candidate-check');first.click();await wait('.candidate-slot:nth-child(32)');window.scrollTo(0,document.body.scrollHeight);
- await wait('.candidate-slot:nth-child(64)');document.querySelector('.candidate-slot:last-child .candidate-check').click();
- newest=65;(await wait('.preview-tools button.plain:not(:disabled)')).click();await wait('.candidate-slot:nth-child(65)');
+ const loaded=n=>until(()=>document.querySelectorAll('.candidate-slot').length>=n,'media count '+n);
+ const refreshFeed=()=>wait('.feed-sync button[aria-label="刷新当前群组"]:not(:disabled)');
+ show(1);const first=await wait('.candidate-check');first.click();await loaded(32);window.scrollTo(0,document.body.scrollHeight);
+ await loaded(64);document.querySelector('.candidate-slot:last-child .candidate-check').click();
+ newest=65;(await refreshFeed()).click();await loaded(65);
  (await wait('.candidate-play')).click();const online=await wait('.fp-video[src]');online.muted=true;await online.play();if(!online.videoWidth)throw Error('no decoded preview');
  const {collectionStoreFor}=await import('/src/CollectionStore.ts');
  const store=collectionStoreFor(workspaceScope);await store.load();
@@ -279,7 +284,10 @@ async function fixture(install){
  await wait('.fp-btn[aria-label="收藏"]');
  if(store.favorite(playerRow))throw Error('favorite still set');
  document.querySelector('.fp-btn-close').click();await wait('body:not(:has(.fp-video))');
- (await wait('.selection-bar button:last-child')).click();(await wait('dialog[open] button:last-child')).click();
+ const selectedAnchor=document.querySelector('.candidate-slot:last-child');
+ const submitSelected=await wait('.selection-bar button:last-child');submitSelected.click();submitSelected.click();
+ await until(()=>received.length===2&&!document.querySelector('.candidate-check:checked'),'one-click group download');
+ if(document.querySelector('dialog[open]')||!selectedAnchor.isConnected)throw Error('group download interrupted browsing');
  if(received.join()!=='64,1'||closed!==1)throw Error('selection or release '+JSON.stringify({received,closed}));
  // This offline visit needs a new head check, not the last refresh's 30s result.
  const realNow=Date.now;
@@ -304,15 +312,15 @@ async function fixture(install){
    if(before===87)return new Promise(ok=>{finishGap=()=>ok(commit(page(86,55),null))});
    throw Error('gap skipped '+before);
  };
- const pin=document.querySelector('.candidate-slot:nth-child(36)');pin.querySelector('.candidate-check').click();
+ const pin=document.querySelectorAll('.candidate-slot')[35];pin.querySelector('.candidate-check').click();
  pin.scrollIntoView({block:'center'});await new Promise(ok=>setTimeout(ok,100));
  const pinY=pin.getBoundingClientRect().top;
- (await wait('.preview-tools button.plain:not(:disabled)')).click();
+ (await refreshFeed()).click();
  await until(()=>!!finishGap,'automatic gap backfill');
  if(!pin.isConnected||!pin.querySelector('.candidate-check').checked||document.querySelectorAll('.candidate-slot').length!==65)throw Error('partial snapshot replaced selection');
- finishGap();await wait('.candidate-slot:nth-child(118)');
+ finishGap();await loaded(118);
  if(catchUp.join()!=='0,119,87'||!pin.querySelector('.candidate-check').checked||!pin.isConnected||Math.abs(pin.getBoundingClientRect().top-pinY)>3)throw Error('gap anchor or selection '+JSON.stringify([catchUp,pinY,pin.getBoundingClientRect().top]));
- await wait('.preview-tools button.plain:not(:disabled)');
+ await refreshFeed();
  await remember(scope);root.render(React.createElement(Library,{path:'test'}));
  await wait('.media-grid[aria-label="已加载 2 项媒体"]');if(pages.join()!=='0,2')throw Error('library cursor '+pages);
  (await wait('.media-play-overlay')).click();const v=await wait('dialog[open] video');v.muted=true;await v.play();if(!v.videoWidth)throw Error('no decoded video');
@@ -451,7 +459,17 @@ async function fixture(install){
  const {default:Groups}=await import('/src/Groups.tsx');
  const {previewTuning,transferKey}=await import('/src/transfer.ts');
  localStorage.setItem(transferKey,JSON.stringify({files:4,connections:6,unlimited:true,rate:'1.5'}));
- let endQueue, reportProgress, starts=0, stops=0, runArgs, groupReads=0;
+ let starts=0, stops=0, groupReads=0, downloadState='waiting', listener;
+ const ipc=window.__TAURI_INTERNALS__, invokeBeforeDownloads=ipc.invoke;
+ window.__TAURI_EVENT_PLUGIN_INTERNALS__={unregisterListener(){}};
+ ipc.transformCallback=fn=>fn;
+ ipc.invoke=async(command,args)=>{
+   if(command==='plugin:event|listen'&&['cadence-committed','cadence-cover'].includes(args.event))return 2;
+   if(command==='plugin:event|listen'&&args.event==='automatic-progress'){listener=args.handler;return 1}
+   if(command==='plugin:event|unlisten')return;
+   return invokeBeforeDownloads(command,args);
+ };
+ const reportProgress=p=>listener({payload:{account:'84',generation:1,root:'simultaneous',...p}});
  const verifiedDialogs=Promise.withResolvers();
  revoke(); // Groups registers its own workspace in its layout effect.
  Object.assign(desktop,{
@@ -472,13 +490,12 @@ async function fixture(install){
      return {root,rows:[annotate({...rowOf(peer==='-7'?701:801),peer,duration:45})],count:1,bytes:1000,next:null,anchor:null,gaps:[]};
    },
    groups:async()=>{groupReads++;await verifiedDialogs.promise;return {me:{title:'offline'},groups:['-7','-8'].map(id=>({id,kind:'group',title:'group'+id,protected:false}))}},
-   queue:async()=>({rows:[{id:1,state:'waiting',peer:'-7',message:1,bytes:321,attempt:0,available:0,path:'sample.webm'}],changed:0}),
+   queue:async()=>({rows:[{id:1,state:downloadState,peer:'-7',message:1,bytes:321,attempt:0,available:0,path:'sample.webm'}],changed:0}),
    preview:async f=>({root:f.root,rows:[{...rowOf(f.group==='-7'?701:801),peer:f.group,duration:45}],count:1,bytes:1000,next:null}),
    mediaPage:async()=>({rows:[],more:false}),mediaGroups:async()=>[],
    quota:async()=>({daily:1e8,monthly:1e9,start:0,end:0,today:0,month:0,confirmed:0,day:'test',open:true}),
    bot:async()=>({running:false,status:''}),web:async()=>({running:false}),
    stream:async(_proxy,row,close)=>{if(close){stops++;return 0}starts++;return 9000+starts},
-   run:async(_proxy,...args)=>{runArgs=args.slice(0,3);reportProgress=args[3];return new Promise(ok=>{endQueue=ok})},
  });
  const workspace=view=>root.render(React.createElement(Groups,{user:'84',version:'test',view,proxy:'127.0.0.1:11080',navigate:()=>{}}));
  workspace('groups');(await wait('.group-open:not(:disabled)')).click();
@@ -490,8 +507,45 @@ async function fixture(install){
  await until(()=>groupReads===1&&document.querySelector('.group-open')?.innerText.includes('已跟踪')&&!document.querySelector('.cg-meta [aria-label="暂时无法核验远端状态"]'),'online permission established');
  const originalInvoke=window.__TAURI_INTERNALS__.invoke, originalEmbedded=desktop.embeddedVideo;
  await import('/mpv-surface.js');
+ await import('/adaptive-buffer.js');
  let nativeAttempts=0;
+ {
  desktop.embeddedVideo=()=>true;
+ const originalStream=desktop.stream, commands=[];
+ let meter, starving=false, closed=0, opens=0;
+ desktop.stream=async(_proxy,_row,close,part)=>{
+   if(close){closed++;return 0}
+   meter=part;return 2**52+1;
+ };
+ window.__TAURI_INTERNALS__.invoke=async(cmd,args)=>{
+   if(cmd==='mpv_open'){opens++;return}
+   if(cmd==='mpv_control'){commands.push(args);return}
+   if(cmd==='mpv_stop')return;
+   if(cmd!=='mpv_frame')return originalInvoke(cmd,args);
+   const paused=commands.findLast(c=>c.action==='pause')?.value===1;
+   const data=new ArrayBuffer(paused?48:52), view=new DataView(data);
+   if(!paused){view.setUint32(0,1,true);view.setUint32(4,1,true);view.setUint32(48,0xff3366cc,true)}
+   view.setUint32(32,paused?3:starving?21:1,true);
+   view.setFloat64(8,2,true);view.setFloat64(16,45,true);view.setFloat64(24,paused?12:3,true);return data;
+ };
+ (await wait('.candidate-play')).click();await wait('canvas[data-active=true]');
+ meter([1,2000]);await until(()=>commands.some(c=>c.action==='buffer'&&c.value===2),'online buffer policy');
+ starving=true;const skip=await wait('.fp-buffering button');
+ if(!skip.parentElement.textContent.includes('/ 8 秒'))throw Error('wrong recovery reserve');
+ skip.click();await until(()=>commands.some(c=>c.action==='skipBuffer'),'bypass extra wait');
+ if(closed||opens!==1||commands.some(c=>c.action==='pause'))throw Error('bypass disrupted stream');
+ starving=false;await wait('body:not(:has(.fp-buffering))');
+ const screen=document.querySelector('canvas[data-active=true]');
+ const pixel=()=>screen.getContext('2d').getImageData(0,0,1,1).data.join();
+ const frameBefore=pixel();
+ document.querySelector('.fp-transport .fp-btn-primary').click();
+ await until(()=>screen.dataset.paused==='true'&&parseFloat(document.querySelector('.fp-seek-loaded')?.style.width)>20,'pause retains frame and grows buffer');
+ if(closed||!screen.dataset.active||pixel()!==frameBefore||frameBefore!=='204,102,51,255')throw Error('paused frame lost');
+ press(' ');await until(()=>screen.dataset.paused==='false','mpv resume');
+ if(opens!==1)throw Error('resume reopened mpv');
+ document.querySelector('.fp-btn-close').click();await until(()=>closed===1,'adaptive release');
+ desktop.stream=originalStream;
+ }
  window.__TAURI_INTERNALS__.invoke=async(cmd,args)=>{
    if(cmd==='mpv_open'){nativeAttempts++;throw Error('fixture missing dll')}
    return originalInvoke(cmd,args);
@@ -501,24 +555,34 @@ async function fixture(install){
  if(nativeAttempts!==1||document.querySelector('.fp-btn-native,.fp-native,canvas[data-active=true]')||starts!==1||stops!==0)throw Error('automatic native fallback');
  desktop.embeddedVideo=originalEmbedded;window.__TAURI_INTERNALS__.invoke=originalInvoke;
  const beforeQueue=concurrent.currentTime;
- workspace('queue');(await wait('.queue-primary:not(:disabled)')).click();
- await until(()=>!!endQueue&&document.querySelector('.queue-running'),'queue pending');
- if(runArgs.join()!=='4,6,0'||previewTuning().join()!=='6,0')throw Error('inconsistent tuning '+runArgs);
+ downloadState='downloading';workspace('queue');
+ await until(()=>!!listener&&document.querySelector('.qc-name'),'background download visible');
+ if(document.querySelector('.queue-primary')||previewTuning().join()!=='6,0')throw Error('unexpected download controls or tuning');
  reportProgress({at:1,bytes:128,total:321,bps:2048,eta:1});
  await until(()=>document.querySelector('.desk-stats b')?.textContent==='2.0 KB/s','active speed');
  reportProgress({at:1,bytes:321,total:321,bps:2048,eta:0});
  await until(()=>document.querySelector('.desk-stats b')?.textContent==='0 B/s'&&document.querySelector('.qc-progress-speed')?.textContent.includes('校验'),'no stale speed on verification');
  await until(()=>!concurrent.paused&&concurrent.currentTime>beforeQueue+.1,'playback continues while downloading');
  if(starts!==1||stops!==0)throw Error('queue disrupted video');
- press(' ');await until(()=>stops===1&&!concurrent.hasAttribute('src'),'pause while downloading');
- press(' ');await until(()=>starts===2&&!concurrent.paused,'resume while downloading');
+ press(' ');await until(()=>concurrent.paused,'pause while downloading');
+ const frozenAt=concurrent.currentTime;
+ await new Promise(ok=>setTimeout(ok,300));
+ if(stops||!concurrent.hasAttribute('src')||concurrent.readyState<2||concurrent.currentTime!==frozenAt)throw Error('paused video lost');
+ press(' ');await until(()=>starts===1&&!concurrent.paused,'resume while downloading');
  workspace('groups');(await wait('.group-entry:nth-child(2) .group-open:not(:disabled)')).click();
  await wait('.group-entry:nth-child(2)[data-active="true"]');
  await wait('.candidate-play[aria-label*="801.webm"]');
- (await wait('.column-foot button:not(:disabled)')).click();await until(()=>groupReads>=2,'group refresh while downloading');
- (await wait('.candidate-play')).click();await until(()=>starts>=3&&document.querySelector('.fp-title')?.textContent==='m801','switch during queue');
+ const filterGroups=await wait('.track-actions [aria-label="筛选群组"]');
+ if(filterGroups.nextElementSibling?.ariaLabel!=='添加群组'||document.querySelector('.group-column .account-card,.group-column .column-foot')||!document.querySelector('.group-column > .sync-center:last-child'))throw Error('group rail placement');
+ filterGroups.click();const groupInput=await wait('[aria-label="筛选已跟踪群组"]');
+ function filterNames(text){Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(groupInput,text);groupInput.dispatchEvent(new Event('input',{bubbles:true}))}
+ filterNames('unmatched-fixture-group');await until(()=>!document.querySelector('.group-list .group-open'),'filter groups');
+ filterNames('');await wait('.group-list .group-open');filterGroups.click();
+ (await wait('.track-actions [aria-label="刷新群组"]:not(:disabled)')).click();await until(()=>groupReads>=2,'group refresh while downloading');
+ (await wait('.candidate-play')).click();await until(()=>starts>=2&&document.querySelector('.fp-title')?.textContent==='m801','switch during download');
  const switched=await wait('.fp-video[src]');await until(()=>switched.currentTime>.05,'second video started');
- const beforeEnd=switched.currentTime;endQueue(1);await until(()=>!document.querySelector('.queue-running')&&!switched.paused&&switched.currentTime>beforeEnd+.05,'queue ended without interrupting playback');
+ const beforeEnd=switched.currentTime;downloadState='completed';reportProgress({at:1,done:true,bytes:321,total:321});
+ await until(()=>!switched.paused&&switched.currentTime>beforeEnd+.05,'download ended without interrupting playback');
  root.render(React.createElement('div'));await wait('body:not(:has(.fp-video))');
  revoke=register();
  localStorage.removeItem(transferKey);
@@ -529,7 +593,7 @@ async function fixture(install){
    {media_id:'document:1501',size:750,width:1280,height:720},
  ]};
  hostFor('clock',undefined,longRow,[longRow,rowOf(502)]);
- (await wait('.test-open')).click();const movie=await wait('.fp-video[src]');
+ (await wait('.test-open')).click();let movie=await wait('.fp-video[src]');
  await until(()=>movie.duration===45,'45s video');
  function press(key,options={},target=document.body){
    return !target.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true,...options}));
@@ -538,12 +602,16 @@ async function fixture(install){
  if(press('ArrowRight',{},input)||press('c',{},input))throw Error('input shortcut intercepted');input.remove();
  await movie.play();press(' ');await until(()=>movie.paused,'Space pause');
  (await wait('.fp-chip[aria-label^="播放版本"]')).click();
- await wait('.fp-menu-quality button');
+ await wait('.fp-buttons .fp-menu-quality button');
+ const choices=document.querySelectorAll('.fp-menu-quality [role=menuitemradio]');
+ if(choices.length!==3||!choices[0].textContent.includes('自动选源')||choices[0].ariaChecked!=='true')throw Error('multi-quality options');
  Array.from(document.querySelectorAll('.fp-menu-quality button')).find(b=>b.textContent.includes('720')).click();
  await wait('.fp-chip[aria-label*="手选 720"]');
+ movie=await wait('.fp-video[src]');
+ await until(()=>movie.readyState>=2&&movie.paused,'paused quality frame');
  press('f');await wait('.fp-btn[aria-label="退出全屏"]');
  for(const [key,shiftKey,expected] of [['ArrowRight',false,5],['ArrowRight',true,35],['ArrowLeft',true,5],['ArrowLeft',false,0]]){
-   if(!press(key,{shiftKey})||movie.hasAttribute('src'))throw Error('paused seek attached source or ignored key');
+   if(!press(key,{shiftKey})||!movie.hasAttribute('src')||!movie.paused)throw Error('paused seek lost source or resumed');
    await until(()=>document.querySelector('.fp-time')?.textContent===`0:${String(expected).padStart(2,'0')}`,'paused seek '+expected);
  }
  const modes=new Set();for(let i=0;i<5;i++){
@@ -553,7 +621,7 @@ async function fixture(install){
  if(modes.size!==5)throw Error('missing modes');
  press('ArrowRight');await until(()=>document.querySelector('.fp-time')?.textContent==='0:05','resume target');
  press('Escape');await wait('.fp-btn[aria-label="全屏"]');
- if(clockOpens.join()!=='document:501'||movie.hasAttribute('src'))throw Error('paused quality switch fetched data '+clockOpens);
+ if(clockOpens.join()!=='document:501,document:1501'||!movie.paused)throw Error('paused quality switch lost position '+clockOpens);
  press(' ');await until(()=>!movie.paused,'Space resume');
  await until(()=>movie.currentTime>=5&&movie.currentTime<7,'restore paused seek');
  if(clockOpens.join()!=='document:501,document:1501')throw Error('wrong resumed source '+clockOpens);

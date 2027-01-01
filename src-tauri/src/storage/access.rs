@@ -34,7 +34,6 @@ CREATE TRIGGER subscription_pause_after_loss AFTER UPDATE OF pause_head ON disco
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Evidence {
     Allowed,
-    Restricted,
     Lost,
     Unavailable,
 }
@@ -119,6 +118,24 @@ impl Store {
             Ok(())
         })
     }
+    /// Diagnostic only. Never grants access: a new request must pass all normal guards.
+    pub(crate) fn cover_failure(&self, account: i64, peer: i64, error: &'static str) -> &'static str {
+        self.call(move |c| {
+            if cooling(c, account)? { return Ok("平台等待尚未结束"); }
+            let Some((generation, revision, permission)) = current(c, account, peer)? else { return Ok(error) };
+            if permission != "allowed" { return Ok("无权限或会话不可访问"); }
+            let wait = c.query_row(
+                "SELECT retry-unixepoch() FROM access_checks WHERE account=? AND peer=? AND generation=? AND revision=?",
+                [account,peer,generation,revision], |r|r.get::<_,i64>(0),
+            ).optional()?.unwrap_or(0);
+            Ok(match wait {
+                1..=5 => "群组核验暂缓5秒",
+                6..=10 => "群组核验暂缓10秒",
+                11.. => "群组核验暂缓",
+                _ => error,
+            })
+        }).unwrap_or(error)
+    }
     pub(crate) fn access_guard(&self, account: i64, peer: i64) -> Result<()> {
         self.call(move |c| {
             let tx = c.transaction()?;
@@ -158,7 +175,8 @@ impl Check {
             // A concurrent account-wide wait cannot count as a successful recheck.
             let evidence=if wait && evidence==Evidence::Allowed {Evidence::Unavailable} else {evidence};
             let permission=match evidence {
-                Evidence::Allowed=>"allowed", Evidence::Restricted=>"restricted", Evidence::Lost=>"lost", Evidence::Unavailable=>old.as_str(),
+                Evidence::Allowed=>"allowed",
+                Evidence::Lost=>"lost", Evidence::Unavailable=>old.as_str(),
             };
             let changed=old!=permission;
             let next=revision.checked_add(i64::from(changed)).ok_or(Error::StalePage)?;

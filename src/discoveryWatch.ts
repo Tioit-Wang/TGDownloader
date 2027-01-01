@@ -9,7 +9,7 @@ export function discoveryWatch(account:string,generation:number,root:string,prox
  let live=true,warming=false;
  const scope=JSON.stringify([account,root]);
  const valid=(s:Signal)=>live&&s?.account===account&&s.generation===generation&&/^-[1-9]\d*$/.test(s.peer);
- const allowed=(s:Signal)=>valid(s)&&groups().some(g=>g.peer===s.peer&&!g.removed&&g.permission==='allowed'&&g.dialog.protected===false&&g.dialog.id===s.peer);
+ const allowed=(s:Signal)=>valid(s)&&groups().some(g=>g.peer===s.peer&&!g.removed&&g.permission==='allowed'&&typeof g.dialog.protected==='boolean'&&g.dialog.id===s.peer);
  const seen=new Set<string>();
  async function warm(s:Signal){
   if(warming||!allowed(s)||seen.size>=10)return;

@@ -553,3 +553,32 @@ export function extraFilterCount(filter: CandidateFilter): number {
   if (filter.time === 'custom') count++;
   return count;
 }
+
+/* Labels and validation for the unified time-range control. Filtering itself
+   stays in matchesFilter so presets and custom dates keep the same semantics. */
+export function timeRangeLabel(filter: Pick<CandidateFilter, 'time' | 'from' | 'to'>): string {
+  if (filter.time === 'all') return '全部时间';
+  if (filter.time === 'custom') {
+    const short = (day: string) => /^\d{4}-\d{2}-\d{2}$/.test(day) ? `${Number(day.slice(5, 7))}/${Number(day.slice(8, 10))}` : '…';
+    if (filter.from && filter.to) return filter.from === filter.to ? short(filter.from) : `${short(filter.from)}–${short(filter.to)}`;
+    return '自定义日期';
+  }
+  return timeOptions.find(o => o.value === filter.time)?.label ?? '全部时间';
+}
+
+export function timeRangeTitle(filter: Pick<CandidateFilter, 'time' | 'from' | 'to'>): string {
+  if (filter.time === 'all') return '时间范围：全部时间';
+  if (filter.time === 'custom') {
+    if (filter.from || filter.to) return `时间范围：${filter.from || '最早'} 至 ${filter.to || '最新'}`;
+    return '时间范围：自定义日期';
+  }
+  return `时间范围：${timeRangeLabel(filter)}`;
+}
+
+export function customRangeError(from: string, to: string): string {
+  if (!from || !to) return '请选择完整的日期范围';
+  const start = parseDay(from, false);
+  const end = parseDay(to, false);
+  if (start === undefined || end === undefined) return '请选择有效的日期';
+  return start > end ? '开始日期不能晚于结束日期' : '';
+}

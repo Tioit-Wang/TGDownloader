@@ -1,7 +1,7 @@
 import {desktop} from './desktop';
 import {useSyncExternalStore} from 'react';
 
-export type PreviewWorkspace={account:string;root:string;localOnly?:boolean;visit?:string;onWarning?:(message:string)=>void};
+export type PreviewWorkspace={account:string;root:string;localOnly?:boolean;searchPeers?:ReadonlySet<string>;visit?:string;onWarning?:(message:string)=>void};
 export type PreviewKey={peer:string;resource:string;category:'photo'|'cover';variant:'jpeg'};
 
 // Groups owns one registration per committed workspace. Identity (not just
@@ -11,7 +11,12 @@ let active:PreviewWorkspace|undefined;
 const revoked:PreviewWorkspace={account:'',root:'',localOnly:true};
 const listeners=new Set<()=>void>();
 function subscribe(listener:()=>void){listeners.add(listener);return ()=>{listeners.delete(listener)}}
-function publish(next?:PreviewWorkspace){active=next;listeners.forEach(listener=>listener())}
+let generation=0,controller=new AbortController();
+function publish(next?:PreviewWorkspace){
+ const prior=controller;
+ controller=new AbortController();generation++;active=next;
+ prior.abort();listeners.forEach(listener=>listener());
+}
 export function configurePreviewStore(options:PreviewWorkspace){
  const session={...options};
  publish(session);
@@ -32,7 +37,8 @@ export function previewSession(scope:string,registration=active){
  }
  const {account,root,localOnly,onWarning}=workspace;
  if(!account||!root||scope!==JSON.stringify([account,root]))return;
- const current=()=>registration===active;
+ const {signal}=controller;
+ const current=()=>!signal.aborted&&registration===active;
  async function cache(key:PreviewKey,value?:string,live=()=>true,warn=onWarning){
   if(!current()||!live())return;
   try{
@@ -47,7 +53,10 @@ export function previewSession(scope:string,registration=active){
    }
   }
  }
- return {current,cache,localOnly,onWarning};
+ // Search never permits idle warming or general comparisons. Explicit one-to-group
+ // checks may only fetch thumbnails for peers in the registered search scope.
+ const permitsCheck=(peer?:string)=>!!peer&&!localOnly&&!workspace.visit&&(!workspace.searchPeers||workspace.searchPeers.has(peer));
+ return {current,cache,generation,signal,permitsCheck,remainingWait:()=>desktop.comparisonWait({account,root}),localOnly:localOnly||!!workspace.searchPeers,onWarning,visit:workspace.visit};
 }
 
 // localCoverKey is minted and rechecked by localVideoCover against the

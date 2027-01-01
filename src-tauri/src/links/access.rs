@@ -43,8 +43,7 @@ fn dialog(groups: &[Value], peer: &str) -> Evidence {
         return Evidence::Unavailable;
     }
     match row["protected"].as_bool() {
-        Some(true) => Evidence::Restricted,
-        Some(false) => Evidence::Allowed,
+        Some(_) => Evidence::Allowed,
         None => Evidence::Unavailable,
     }
 }
@@ -78,7 +77,7 @@ fn directed(
     }
     match event.kind {
         Kind::Result => Ok((Evidence::Allowed, Some(event.data))),
-        Kind::Error if event.data == super::PLATFORM_WAIT => {
+        Kind::Error if matches!(event.data.as_str(), Some(super::PLATFORM_WAIT | "transport_flood")) => {
             db.scan_wait(account, download::wait_seconds(worker))
                 .map_err(|_| "保存冷却失败")?;
             Ok((Evidence::Unavailable, None))
@@ -150,7 +149,6 @@ pub(crate) fn verify_access(
             }
             let rows = crate::workspace::checked_groups_guarded(worker, db, id, verify, |_| {})?;
             match dialog(&rows, &peer) {
-                Evidence::Restricted => Ok(Evidence::Restricted),
                 Evidence::Allowed => {
                     let e = probe(worker, db, t, true)?;
                     if e == Evidence::Allowed {
@@ -250,7 +248,7 @@ pub(super) fn scan_groups(
     }
     rows?;
     if allowed.is_empty() {
-        return Err("会话受保护或暂不可访问，未推进扫描进度");
+        return Err("会话暂不可访问，未推进扫描进度");
     }
     Ok(allowed)
 }
@@ -260,8 +258,20 @@ pub(crate) fn checked_group(
     db: &Store,
     account: i64,
     peer: &str,
+    check: impl FnMut() -> Result<()>,
+    received: impl FnMut(crate::links::idle::meter::Receipt),
+) -> Result<()> {
+    checked_dialog(worker, db, account, peer, check, received, false)
+}
+
+pub(super) fn checked_dialog(
+    worker: &mut Worker,
+    db: &Store,
+    account: i64,
+    peer: &str,
     mut check: impl FnMut() -> Result<()>,
     received: impl FnMut(crate::links::idle::meter::Receipt),
+    targeted: bool,
 ) -> Result<()> {
     check()?;
     let ticket = background(db, account, peer)?;
@@ -272,7 +282,21 @@ pub(crate) fn checked_group(
         }
         Ok(())
     };
-    let rows = crate::workspace::checked_groups_metered(worker, db, account, &mut verify, received);
+    let rows = (|| {
+        if targeted {
+            verify()?;
+            let result = super::query(worker, json!({"method":"cover_dialog","peer":peer}));
+            let row = super::enforce_wait(db, account, worker, result)?;
+            crate::diagnostics::mark("cover-target", u64::from(!row.is_null()), 0);
+            // Only an explicit absence of an address/dialog allows a fresh
+            // snapshot. Never turn a wait, denial or malformed reply into one.
+            if !row.is_null() {
+                if row["id"] != peer { return Err(STALE); }
+                return Ok(vec![row]);
+            }
+        }
+        crate::workspace::checked_groups_metered(worker, db, account, &mut verify, received)
+    })();
     let evidence = match &rows {
         Ok(rows) if verify().is_ok() => {
             if let Some(t) = ticket
@@ -293,7 +317,6 @@ pub(crate) fn checked_group(
     rows?;
     match evidence {
         Evidence::Allowed => check(),
-        Evidence::Restricted => Err("会话禁止保存"),
         _ => Err(STALE),
     }
 }

@@ -79,7 +79,7 @@ impl Store {
                 LEFT JOIN tracking_grants g USING(account,peer)
                 LEFT JOIN tracking_grant_scope s USING(account,peer)
                 LEFT JOIN discovery_state d ON d.account=t.account AND d.peer=t.peer AND g.enabled=1 AND g.revision=d.grant_revision
-                WHERE t.account=? AND t.permission='allowed' AND json_type(t.dialog,'$.protected')='false'
+                WHERE t.account=? AND t.permission='allowed' AND json_type(t.dialog,'$.protected') IN ('false','true')
                 AND json_extract(t.dialog,'$.id')=CAST(t.peer AS TEXT) AND json_extract(t.dialog,'$.kind') IN ('group','supergroup','channel') ORDER BY t.peer")?;
             let groups=q.query_map([account],|r|Ok(Group{peer:r.get(0)?,revision:r.get(1)?,removed:r.get(2)?,grant:r.get(3)?,index_paused:r.get(4)?,gap:r.get(5)?}))?.collect::<rusqlite::Result<_>>()?;
             Ok((scope,cooling,groups))

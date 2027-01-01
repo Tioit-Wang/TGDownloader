@@ -18,7 +18,7 @@ impl Failure {
     pub(super) fn message(self) -> &'static str {
         match self {
             Self::Reply(message) => message,
-            Self::Retry(_) => "保存运行记录失败，重启后核对队列",
+            Self::Retry(_) => "保存运行记录失败，重启后核对下载任务",
         }
     }
 }
@@ -95,7 +95,8 @@ fn submit(
             *reasons.entry(reason).or_insert(0) += 1;
         }
     }
-    let mut reply = format!("可保存 {} 项，新入队 {added} 项", preview["count"]);
+    if added > 0 { download::automatic::wake(); }
+    let mut reply = format!("可保存 {} 项，新增下载任务 {added} 项", preview["count"]);
     for (reason, n) in reasons {
         reply.push_str(&format!("\n跳过 {n} 项：{reason}"));
     }
@@ -160,7 +161,7 @@ pub(crate) fn run(
     } else {
         let result = history::remote_scan(app, db, user, root, proxy, command, pending)?;
         Ok(format!(
-            "本轮新入队 {} 项{}",
+            "本轮新增下载任务 {} 项{}",
             result["added"],
             if result["limited"] != 0 {
                 "，达到上限，可再次发送命令继续"
@@ -225,7 +226,7 @@ mod tests {
         else {
             panic!()
         };
-        let preview=filtered_preview(&text,&Filter::all(),|link|Ok(vec![json!({"id":link.id,"protected":link.id==2,"chat":{"id":"-10","protected":false},"media":{"kind":"photo","id":"photo:77","mime":"image/jpeg","size":125}})])).unwrap();
+        let preview=filtered_preview(&text,&Filter::all(),|link|Ok(vec![json!({"id":link.id,"expiring":link.id==2,"protected":false,"chat":{"id":"-10","protected":false},"media":{"kind":"photo","id":"photo:77","mime":"image/jpeg","size":125}})])).unwrap();
         let send = |id| {
             let update = json!({"update_id":id,"message":{"from":{"id":42,"is_bot":false},"chat":{"id":42,"type":"private"},"text":text}});
             let pending = db
@@ -244,10 +245,10 @@ mod tests {
         };
         let reply = send(1);
         assert!(
-            reply.contains("新入队 1 项") && reply.contains("重复链接") && reply.contains("跳过"),
+            reply.contains("新增下载任务 1 项") && reply.contains("重复链接") && reply.contains("跳过"),
             "{reply}"
         );
-        assert!(send(2).contains("新入队 0 项"));
+        assert!(send(2).contains("新增下载任务 0 项"));
         assert_eq!(db.queue_rows(42, "root".into()).unwrap().len(), 1);
         for (peer, mode) in [(-7, "week"), (-8, "all")] {
             let id = db

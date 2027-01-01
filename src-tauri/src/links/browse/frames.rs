@@ -162,7 +162,7 @@ pub async fn preview_frame(
         let choice = Choice {
             message_id: message.ok_or(STALE)?,
             media_id: media.filter(|s| s.starts_with("document:")).ok_or(STALE)?,
-            size: size.filter(|n| eligible(*n)).ok_or(STALE)?,
+            size: size.filter(|n| eligible(*n)).ok_or("视频大小不符合受限取帧条件")?,
             photo: None,
             identity: None,
         };
@@ -189,6 +189,7 @@ pub async fn preview_frame(
             Default::default(),
             check,
             false,
+            None,
         )?;
         if owner != account as u64 || path.to_str() != Some(&source.root) {
             return Err(STALE);
@@ -348,7 +349,7 @@ mod tests {
     }
 
     #[test]
-    fn reject_protection_and_stale_selection() {
+    fn accept_forwarding_flags_but_reject_expiry_and_stale_selection() {
         let c = Choice {
             message_id: 1,
             media_id: "document:7".into(),
@@ -356,12 +357,13 @@ mod tests {
             photo: None,
             identity: None,
         };
-        let msg = json!({"chat":{"id":"-1","protected":false},"protected":false,"id":1,
+        let msg = json!({"chat":{"id":"-1","protected":true},"protected":true,"expiring":false,"id":1,
             "media":{"kind":"video","mime":"video/mp4","id":"document:7","size":c.size}});
         assert_eq!(validate(&c, "-1", &msg), Ok("video/mp4"));
         for (key, value) in [
-            ("/protected", json!(true)),
-            ("/chat/protected", json!(true)),
+            ("/expiring", json!(true)),
+            ("/protected", Value::Null),
+            ("/chat/protected", Value::Null),
             ("/media/size", json!(c.size + 1)),
             ("/media/id", json!("document:8")),
             ("/id", json!(2)),

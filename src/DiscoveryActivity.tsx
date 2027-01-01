@@ -9,8 +9,8 @@ const labels={discovered:'发现',matched:'匹配',completed:'完成',waiting:'�
 const reasons:Record<string,string>={
  imported:'旧候选，发现时间未知',matched:'符合规则，等待分流',replacement:'匹配已授权的替换版本',catchUp:'恢复后补齐中断期新增',
  kind:'资源类型不符',restricted:'限制保存',excluded:'命中排除词',keyword:'未命中包含词',duration:'时长不符或未知',rendition:'无符合大小、分辨率和画质的来源',
- local:'同版本与画质已有本地文件',reuse:'已有可复用来源',reused:'已核验并复用本地文件',existing:'已有相同来源的任务',similar:'疑似重复，等待人工确认',ignored:'已忽略本次',manual:'已手动选择使用已有文件',routed:'等待转入队列',
- queued:'已入队，等待可用槽位',claimed:'已领取，起传前核验中',transferring:'正在传输',retry:'退避后重试',platform:'等待平台冷却',space:'空间不足',
+ local:'同版本与画质已有本地文件',reuse:'已有可复用来源',reused:'已核验并复用本地文件',existing:'已有相同来源的任务',similar:'疑似重复，等待人工确认',ignored:'已忽略本次',manual:'已手动选择使用已有文件',routed:'等待转入下载',
+ queued:'准备下载',claimed:'正在核验下载来源',transferring:'下载中',retry:'等待自动重试',platform:'等待平台冷却',space:'空间不足',
  paused:'任务暂停',userPaused:'用户暂停',permission:'访问权限待复核',revoked:'订阅授权已撤销',subscriptionPaused:'订阅暂停',
  removed:'移除跟踪，订阅暂停',restoredCatchUp:'恢复订阅并补齐中断期新增',restored:'恢复订阅，不补齐中断期',trackingOnly:'仅恢复跟踪，订阅未恢复',
  rechecked:'规则重检通过',ruleChanged:'不再匹配新规则',completed:'下载已完成',failed:'传输失败',unavailable:'来源或版本不可用',deleted:'远端已确认删除',cancelled:'任务已取消或移除',

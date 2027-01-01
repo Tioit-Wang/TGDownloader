@@ -345,7 +345,7 @@ fn t1d_a3_release_only_live_permission_pause_and_preserve_other_fences() {
     );
     let before = [row(101), row(102)];
     let due = row(104)["available"].clone();
-    access(&db, Evidence::Restricted);
+    access(&db, Evidence::Lost);
     assert_eq!(row(103)["reason"], "群组访问暂停");
     assert!(!db.start_transfer(&lease).unwrap());
     assert!(claim().is_none());
@@ -366,7 +366,7 @@ fn t1d_a3_release_only_live_permission_pause_and_preserve_other_fences() {
     assert!(db.start_transfer(&next).unwrap());
     assert!(claim().is_none());
     println!(
-        "FIXTURE T1d A3 restricted/unavailable/allowed 101=space-offset37 102=user unchanged 103=waiting old-start=0 next-start=1 104=cooldown unchanged 105=write-denied additional leases=0"
+        "FIXTURE T1d A3 lost/unavailable/allowed 101=space-offset37 102=user unchanged 103=waiting old-start=0 next-start=1 104=cooldown unchanged 105=write-denied additional leases=0"
     );
 }
 

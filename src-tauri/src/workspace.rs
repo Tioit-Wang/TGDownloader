@@ -207,6 +207,7 @@ pub async fn pick_root(app: AppHandle, restore: Option<bool>) -> Result<Option<V
         *selected = Some(root);
         drop(selected);
         if restore != Some(true) {
+            crate::links::browse::release_browse();
             crate::links::discovery::watch::stop_all();
         }
         Ok(Some(result))
@@ -291,7 +292,7 @@ fn groups_guarded(
         if frame.id != id || frame.kind != Kind::Result {
             if frame.id == id
                 && frame.kind == Kind::Error
-                && frame.data == crate::links::PLATFORM_WAIT
+                && matches!(frame.data.as_str(), Some(crate::links::PLATFORM_WAIT | "transport_flood"))
             {
                 return Err(crate::links::PLATFORM_WAIT);
             }
@@ -489,12 +490,12 @@ fn account_card_filters_private_fields() {
 #[tauri::command]
 pub async fn list_groups(app: AppHandle, proxy: String) -> Result<Value> {
     tauri::async_runtime::spawn_blocking(move || {
-        let (db, account, _) = crate::links::download::context(&app)?;
+        let (db, account, root) = crate::links::download::context(&app)?;
         if db.cooling(account).map_err(|_| "冷却状态异常")? {
             return Err("平台等待尚未结束");
         }
         let _permit = crate::storage::dispatch::direct(0, crate::storage::dispatch::Work::Updates)?;
-        crate::links::browse::with_desktop_worker(&app, proxy, |worker, user| {
+        crate::links::browse::with_desktop_worker(&app, proxy.clone(), |worker, user| {
             if user != account as u64 {
                 return Err("账号已变更");
             }
@@ -505,6 +506,9 @@ pub async fn list_groups(app: AppHandle, proxy: String) -> Result<Value> {
             )?;
             let mut rows = checked_groups(worker, &db, account)?;
             crate::web::remember_groups(user as i64, &rows);
+            let (_, active, current) = crate::links::download::context(&app)?;
+            if active != account || current != root { return Err("账号或目录已改变"); }
+            crate::links::browse::retain_browse(worker, user, Path::new(&root), &proxy);
             let favorites = db.favorites(account).map_err(|_| "读取本机收藏失败")?;
             for row in &mut rows {
                 row["favorite"] =

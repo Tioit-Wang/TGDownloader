@@ -106,6 +106,7 @@ fn cache_hover_disk_hash_and_real_migration_are_zero_not_idle() {
         seq,
         phase,
         buffered: 9.0,
+        reserve: None,
     };
     let now = Instant::now();
     d.report(sample(1, Phase::Connecting), now).unwrap();

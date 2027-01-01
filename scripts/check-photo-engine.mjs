@@ -9,8 +9,7 @@ const recipe=new URL('./build-engine.mjs',import.meta.url);
 // Resolve the recipe's sibling import before loading it as an in-memory module.
 let text=readFileSync(recipe,'utf8')
   .replaceAll('import.meta.url',JSON.stringify(recipe.href))
-  .replace("'./engine-hints.mjs'",JSON.stringify(new URL('./engine-hints.mjs',recipe).href))
-  .replace("'./engine-playback.mjs'",JSON.stringify(new URL('./engine-playback.mjs',recipe).href));
+  .replace(/'\.\/(engine-[\w-]+\.mjs)'/g, (_, name) => JSON.stringify(new URL(name, recipe).href));
 process.env.ENGINE_TARGET_DIR=join(scratch,'t3a-target');
 process.env.CARGO_NET_OFFLINE='true';
 process.env.TMP=process.env.TEMP=scratch;

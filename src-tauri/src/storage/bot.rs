@@ -76,7 +76,7 @@ impl Store {
             if bot<=0 || root.is_empty() || !tx.query_row("SELECT count(*)=1 AND min(id)=? FROM active_accounts",[account],|r|r.get::<_,bool>(0))? {return Err(Error::WrongAccount)}
             if tx.execute("INSERT INTO bot_seen SELECT ?1,?2,?3 WHERE NOT EXISTS(SELECT 1 FROM bot_pending WHERE account=?1 AND bot=?2 AND update_id=?3) ON CONFLICT DO NOTHING",params![account,bot,id])?==0 {return Ok(None)}
             let reply=match text.as_str(){
-                "/start"|"/help"=>"/queue 最近 20 项；/status 状态汇总；/stats 文件统计；/disk 磁盘空间；/pause /resume /cancel /retry 后跟任务编号，多个编号用空格分隔。继续和重试只改变队列状态。直接发送消息链接或 /add 后跟链接（空格或换行分隔，最多 100 条）。提交只入队，下载在桌面启动；历史资源请在桌面资源页勾选。".into(),
+                "/start"|"/help"=>"/queue 最近 20 项；/status 状态汇总；/stats 文件统计；/disk 磁盘空间；/pause /resume /cancel /retry 后跟任务编号，多个编号用空格分隔。直接发送消息链接或 /add 后跟链接（空格或换行分隔，最多 100 条）。相册内可保存的图片和视频会自动下载；历史资源请在桌面资源页勾选。".into(),
                 "/stats"=>tx.query_row("SELECT count(*),count(*) FILTER(WHERE state='completed'),coalesce(sum(bytes) FILTER(WHERE state='completed'),0) FROM tasks WHERE account=? AND root=? AND state NOT IN ('cancelled','removed')",params![account,root],|r|{
                     let (total,done,bytes)=(r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?);
                     Ok(format!("当前目录：共 {total} 项，完成 {done} 项，完成文件 {bytes} 字节（含复用，非代理计费量）"))
@@ -92,7 +92,7 @@ impl Store {
                     let sql=if text=="/queue"{"SELECT '#'||rowid||' '||state FROM tasks WHERE account=? AND root=? AND state NOT IN ('cancelled','removed') ORDER BY rowid DESC LIMIT 20"}else{"SELECT state||' '||count(*) FROM tasks WHERE account=? AND root=? AND state NOT IN ('cancelled','removed') GROUP BY state ORDER BY state"};
                     let mut stmt=tx.prepare(sql)?;
                     let lines=stmt.query_map(params![account,root],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-                    if lines.is_empty(){"当前目录队列为空".into()}else{lines.join("\n")}
+                    if lines.is_empty(){"当前目录暂无下载任务".into()}else{lines.join("\n")}
                 },
                 _=>if let Some((action,ids))=parse_control(&text){
                     let changed=Self::control_tx(&tx,account,Some(&root),ids,action)?;

@@ -25,6 +25,7 @@ fn empty() -> Session {
         idle: None,
         readers: None,
         hints: None,
+        recent: None,
         acquired: None,
         exclusive: false,
     }
@@ -35,6 +36,43 @@ fn status(w: &mut Worker) -> Value {
     assert_eq!(e.id, id);
     e.data
 }
+#[test]
+fn recent_browse_transport_expires_yields_and_never_rebinds() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let lock = || Profile::acquire(root, NonZeroU64::MIN);
+    for (owner,folder,proxy) in [(43,root,PROXY),(42,Path::new("elsewhere"),PROXY),(42,root,"")] {
+        let mut s = empty();
+        let mut w = with_profile(lock().unwrap(),"shared");
+        assert!(!s.retain_recent(&w,42,root,PROXY,Instant::now()));
+        assert!(s.existing(42,root,PROXY).unwrap().is_none());
+        assert!(s.retain_recent(&w,42,root,PROXY,Instant::now()));
+        let pid=status(&mut w);
+        drop(w);
+        assert_eq!(status(&mut s.existing(42,root,PROXY).unwrap().unwrap().0),pid);
+        assert!(s.existing(owner,folder,proxy).unwrap().is_none());
+        assert!(lock().is_ok());
+    }
+    for release in 0..4 {
+        let session=Mutex::new(empty());
+        let mut s=session.lock().unwrap();
+        let w=with_profile(lock().unwrap(),"shared");
+        s.existing(42,root,PROXY).unwrap();
+        assert!(s.retain_recent(&w,42,root,PROXY,Instant::now()));
+        drop(w);
+        match release {
+            0 => {s.recent.as_mut().unwrap().1=Instant::now(); assert!(s.existing(42,root,PROXY).unwrap().is_none());},
+            1 => {s.handoff().unwrap();},
+            2 => {drop(s);standalone_in(&session,|| {assert!(lock().is_ok());Ok(())}).unwrap();},
+            _ => {
+                let (new,_,_)=s.start(42,root,PROXY,Tuning::new(8,0).unwrap(),||Ok((with_profile(lock().unwrap(),"shared"),root.into(),42))).unwrap();
+                drop(new);s.end();
+            }
+        }
+        assert!(lock().is_ok());
+    }
+}
+
 #[test]
 fn pending_range_survives_close_without_keeping_player_or_stealing_acquisition() {
     let tmp = tempfile::tempdir().unwrap();

@@ -108,6 +108,17 @@ const MIGRATIONS: &[&str] = &[
         header BLOB NOT NULL CHECK(length(header)=32),PRIMARY KEY(account,header)) WITHOUT ROWID, STRICT;
      INSERT OR IGNORE INTO preview_blocks SELECT account,peer,header FROM preview_slots;
      DROP TABLE preview_slots;",
+    "ALTER TABLE tasks ADD COLUMN source_title TEXT;
+     ALTER TABLE tasks ADD COLUMN source_poster TEXT;
+     CREATE TRIGGER clear_download_preview AFTER UPDATE OF state ON tasks
+     WHEN NEW.state IN ('cancelled','removed') BEGIN
+       UPDATE tasks SET source_title=NULL,source_poster=NULL WHERE rowid=NEW.rowid;
+     END;",
+    // Older releases required a second click to start. Never silently run their pending requests.
+    "UPDATE tasks SET state='paused',user_blocked=1,reason='升级前尚未开始，点击恢复即可下载'
+     WHERE origin<>'subscription' AND state IN ('waiting','cooldown') AND resume_space=0
+       AND root IS NOT NULL AND relative IS NOT NULL AND write_authorized=1;",
+
 ];
 pub mod access;
 pub mod sync_center;

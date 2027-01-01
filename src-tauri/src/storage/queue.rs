@@ -70,8 +70,11 @@ impl Store {
             // Hidden tombstones (cancelled/removed) never block a new request.
             // `attempt` is deliberately preserved so a late engine lease can
             // never complete a re-enqueued row that reuses the same rowid.
-            inserted+=tx.execute("INSERT INTO tasks(account,peer,message,media,bytes,root,relative,layout,path_slot,write_authorized,origin,candidate_id)
-                  VALUES(?,?,?,?,?,?,?,?,?,1,?,?) ON CONFLICT(account,peer,message,media) DO UPDATE SET
+            let title = row["title"].as_str().filter(|s| !s.is_empty() && s.len() <= 1024);
+            let poster = row["poster"].as_str().filter(|s| s.starts_with("/9j/") && s.len() <= 12288);
+            inserted+=tx.execute("INSERT INTO tasks(account,peer,message,media,bytes,root,relative,layout,path_slot,write_authorized,origin,candidate_id,source_title,source_poster)
+                  VALUES(?,?,?,?,?,?,?,?,?,1,?,?,?,?) ON CONFLICT(account,peer,message,media) DO UPDATE SET
+                  source_title=excluded.source_title,source_poster=excluded.source_poster,
                   origin=excluded.origin,candidate_id=excluded.candidate_id,started=0,dedup_mark=0,resume_space=0,
                   bytes=excluded.bytes,root=excluded.root,relative=excluded.relative,layout=excluded.layout,path_slot=excluded.path_slot,
                   write_authorized=1,space_blocked=0,user_blocked=0,space_offset=0,state='waiting',reason=NULL,available=0,priority=0,network_failures=0,failed_at=NULL,
@@ -84,7 +87,7 @@ impl Store {
                       AND EXISTS(SELECT 1 FROM valid_candidates c WHERE c.cid=excluded.candidate_id
                           AND c.account=tasks.account AND c.peer=tasks.peer AND c.message=tasks.message
                           AND c.source=tasks.media AND c.root=tasks.root))",
-                  params![account,peer,row["message_id"].as_i64(),row["media_id"].as_str(),row["size"].as_i64(),root,relative,row["layout"].as_str().unwrap_or("{group}/{file}"),slot,origin,candidate])?;
+                  params![account,peer,row["message_id"].as_i64(),row["media_id"].as_str(),row["size"].as_i64(),root,relative,row["layout"].as_str().unwrap_or("{group}/{file}"),slot,origin,candidate,title,poster])?;
         }
         Ok(inserted)
     }
@@ -95,6 +98,14 @@ impl Store {
     }
     pub fn recover_queue(&self, account: i64) -> Result<usize> {
         self.call(move|db|Ok(db.execute("UPDATE tasks SET state='paused',reason='上次下载中断，继续时重新校验文件' WHERE account=? AND state='downloading'",[account])?))
+    }
+    pub(crate) fn remaining_wait(&self, account: i64) -> Result<i64> {
+        self.call(move |db| {
+            Ok(db.query_row(
+                "SELECT max(0,coalesce(max(until_time)-unixepoch(),0)) FROM platform_wait WHERE account=?",
+                [account], |r| r.get(0),
+            )?)
+        })
     }
     pub fn cooling(&self, account: i64) -> Result<bool> {
         self.call(move|db|Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM platform_wait WHERE account=? AND until_time>unixepoch())",[account],|r|r.get(0))?))
@@ -128,7 +139,7 @@ impl Store {
                 AND NOT EXISTS(SELECT 1 FROM tracked_groups g WHERE g.account=tasks.account AND g.peer=tasks.peer
                                AND (g.removed_at IS NOT NULL OR g.permission<>'allowed'))
                 AND NOT EXISTS(SELECT 1 FROM platform_wait WHERE account=?1 AND until_time>unixepoch())
-                AND (NOT ?3 OR origin='subscription' OR resume_space=1)
+                AND (NOT ?3 OR origin<>'legacy' OR resume_space=1)
                 AND (?4 OR origin<>'subscription')
                 AND (origin<>'subscription' OR EXISTS(SELECT 1 FROM valid_candidates c WHERE c.cid=tasks.candidate_id AND c.account=tasks.account AND c.peer=tasks.peer AND c.root=tasks.root AND c.message=tasks.message AND c.source=tasks.media))
                 ORDER BY origin='subscription',priority DESC,rowid LIMIT 1)
@@ -182,10 +193,10 @@ impl Store {
                 "UPDATE tasks SET state='paused',reason='用户暂停',user_blocked=1 WHERE account=? AND rowid=? AND (state IN ('waiting','downloading','cooldown') OR (state='paused' AND space_blocked=1 AND user_blocked=0))"
             }
             Control::Resume => {
-                "UPDATE tasks SET user_blocked=0,state=CASE WHEN space_blocked=1 THEN 'paused' WHEN available>unixepoch() THEN 'cooldown' ELSE 'waiting' END,reason=CASE WHEN space_blocked=1 THEN '磁盘空间不足，已暂停写入' END WHERE account=? AND rowid=? AND state='paused' AND write_authorized=1"
+                "UPDATE tasks SET user_blocked=0,resume_space=1,state=CASE WHEN space_blocked=1 THEN 'paused' WHEN available>unixepoch() THEN 'cooldown' ELSE 'waiting' END,reason=CASE WHEN space_blocked=1 THEN '磁盘空间不足，已暂停写入' END WHERE account=? AND rowid=? AND state='paused' AND write_authorized=1"
             }
             Control::Retry => {
-                "UPDATE tasks SET state='waiting',reason=NULL,network_failures=0 WHERE account=? AND rowid=? AND state IN ('failed','skipped') AND reason IS NOT '远端已删除'"
+                "UPDATE tasks SET state='waiting',reason=NULL,resume_space=1,network_failures=0 WHERE account=? AND rowid=? AND state IN ('failed','skipped') AND reason IS NOT '远端已删除'"
             }
             Control::Cancel => {
                 "UPDATE tasks SET state='cancelled' WHERE account=? AND rowid=? AND state IN ('waiting','downloading','paused','cooldown','failed','skipped')"
@@ -242,11 +253,19 @@ impl Store {
         })
     }
     pub fn queue_rows(&self, account: i64, root: String) -> Result<Vec<Value>> {
+        self.download_rows(account, root, Vec::new())
+    }
+    pub(crate) fn download_rows(&self, account: i64, root: String, known_posters: Vec<i64>) -> Result<Vec<Value>> {
         self.call(move|db|{
+            let known = serde_json::to_string(&known_posters).map_err(|_| Error::StalePage)?;
             // Cancelled rows stay as internal lease tombstones and removed rows
             // as hidden history, but neither is part of the visible queue.
-            let mut query=db.prepare("SELECT rowid,state,CASE WHEN state='completed' THEN COALESCE((SELECT r.path FROM receipts r WHERE r.account=t.account AND r.peer=CAST(t.peer AS TEXT) AND r.message=t.message AND r.media=t.media AND (t.receipt_path IS NULL OR r.path=t.receipt_path) ORDER BY r.finished DESC,r.rowid DESC LIMIT 1),relative) ELSE relative END,bytes,reason,attempt,available,peer,message,t.media,space_blocked,user_blocked,space_offset,write_authorized,origin,started,dedup_mark FROM tasks t WHERE account=? AND root=? AND state NOT IN ('cancelled','removed') ORDER BY state='downloading' DESC,state IN ('completed','skipped') ASC,priority DESC,rowid DESC")?;
-            let rows=query.query_map(params![account,root],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"state":r.get::<_,String>(1)?,"path":r.get::<_,String>(2)?,"bytes":r.get::<_,i64>(3)?,"reason":r.get::<_,Option<String>>(4)?,"attempt":r.get::<_,i64>(5)?,"available":r.get::<_,i64>(6)?,"peer":r.get::<_,i64>(7)?.to_string(),"message":r.get::<_,i32>(8)?,"media_id":r.get::<_,Option<String>>(9)?,"spaceBlocked":r.get::<_,bool>(10)?,"userBlocked":r.get::<_,bool>(11)?,"spaceOffset":r.get::<_,i64>(12)?,"writeAuthorized":r.get::<_,bool>(13)?,"origin":r.get::<_,String>(14)?,"started":r.get::<_,bool>(15)?,"dedupMark":r.get::<_,bool>(16)?})))?;
+            let mut query=db.prepare("SELECT rowid,state,CASE WHEN state='completed' THEN COALESCE((SELECT r.path FROM receipts r WHERE r.account=t.account AND r.peer=CAST(t.peer AS TEXT) AND r.message=t.message AND r.media=t.media AND (t.receipt_path IS NULL OR r.path=t.receipt_path) ORDER BY r.finished DESC,r.rowid DESC LIMIT 1),relative) ELSE relative END,bytes,reason,attempt,available,peer,message,t.media,space_blocked,user_blocked,space_offset,write_authorized,origin,started,dedup_mark,
+                COALESCE((SELECT json_extract(g.dialog,'$.title') FROM tracked_groups g WHERE g.account=t.account AND g.peer=t.peer AND json_valid(g.dialog)),source_title),
+                CASE WHEN t.rowid NOT IN (SELECT value FROM json_each(?3)) THEN source_poster END
+                FROM tasks t WHERE account=?1 AND root=?2 AND state NOT IN ('cancelled','removed') ORDER BY state='downloading' DESC,state IN ('completed','skipped') ASC,priority DESC,rowid DESC")?;
+            let rows=query.query_map(params![account,root,known],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"state":r.get::<_,String>(1)?,"path":r.get::<_,String>(2)?,"bytes":r.get::<_,i64>(3)?,"reason":r.get::<_,Option<String>>(4)?,"attempt":r.get::<_,i64>(5)?,"available":r.get::<_,i64>(6)?,"peer":r.get::<_,i64>(7)?.to_string(),"message":r.get::<_,i32>(8)?,"media_id":r.get::<_,Option<String>>(9)?,"spaceBlocked":r.get::<_,bool>(10)?,"userBlocked":r.get::<_,bool>(11)?,"spaceOffset":r.get::<_,i64>(12)?,"writeAuthorized":r.get::<_,bool>(13)?,"origin":r.get::<_,String>(14)?,"started":r.get::<_,bool>(15)?,"dedupMark":r.get::<_,bool>(16)?,
+                "groupTitle":r.get::<_,Option<String>>(17)?,"poster":r.get::<_,Option<String>>(18)?})))?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
     }

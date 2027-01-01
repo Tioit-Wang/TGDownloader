@@ -86,6 +86,7 @@ struct Binding {
     task_root: String,
     path: String,
     bytes: i64,
+    digest: String,
 }
 
 fn binding(db: &Connection, t: Ticket, k: &FileKey) -> Result<Option<Binding>> {
@@ -94,11 +95,11 @@ fn binding(db: &Connection, t: Ticket, k: &FileKey) -> Result<Option<Binding>> {
         return Ok(None);
     }
     Ok(db.query_row(
-        "SELECT c.local_id,c.attempt,c.receipt_copy,c.task_root,c.path,c.bytes
+        "SELECT c.local_id,c.attempt,c.receipt_copy,c.task_root,c.path,c.bytes,c.digest
          FROM catalog_matched c JOIN catalog_files f USING(resource,version,source,root,relative,digest)
          WHERE c.account=? AND c.peer=? AND c.message=? AND c.media=? AND c.version=? AND c.root=?",
         params![t.account,t.peer,k.key.message,k.source,k.version,root],
-        |r| Ok(Binding { id:r.get(0)?,attempt:r.get(1)?,copy:r.get(2)?,task_root:r.get(3)?,path:r.get(4)?,bytes:r.get(5)? }),
+        |r| Ok(Binding { id:r.get(0)?,attempt:r.get(1)?,copy:r.get(2)?,task_root:r.get(3)?,path:r.get(4)?,bytes:r.get(5)?,digest:r.get(6)? }),
     ).optional()?)
 }
 
@@ -112,6 +113,13 @@ pub(crate) struct Playback {
 }
 
 impl Playback {
+    pub(super) fn image(&self, db: &Store, account: i64, root: &str) -> std::result::Result<String, &'static str> {
+        let (path, _) = self.validate(db, account, root).ok_or("本地引用已变化")?;
+        let image = crate::media::render_thumb(path, &self.receipt.digest, true)?;
+        self.validate(db, account, root).ok_or("本地引用已变化")?;
+        Ok(image)
+    }
+
     pub(crate) fn validate(&self, db: &Store, account: i64, root: &str) -> Option<(&Path, u64)> {
         if account != self.ticket.account
             || root != self.receipt.task_root
@@ -246,25 +254,47 @@ mod tests {
         .unwrap()
     }
     fn finish(db: &Store, root: &Path, source: &str) -> i64 {
-        let path = root.join("clip.mp4");
-        fs::write(&path, b"abc").unwrap();
+        finish_file(db, root, source, "clip.mp4", b"abc")
+    }
+    fn finish_file(db: &Store, root: &Path, source: &str, name: &str, bytes: &[u8]) -> i64 {
+        let path = root.join(name);
+        fs::write(&path, bytes).unwrap();
         let root = root.to_str().unwrap().to_owned();
-        let row = json!({"peer":"-10","message_id":1,"media_id":source,"size":3,"path":"clip.mp4"});
+        let row = json!({"peer":"-10","message_id":1,"media_id":source,"size":bytes.len(),"path":name});
         // Preserve the old fixed-path fixture across the destination schema upgrade.
         assert_eq!(db.enqueue_legacy_fixture(1, root.clone(), vec![row]).unwrap(), 1);
         let job = db.claim_next(1, root).unwrap().unwrap();
         let id = job.id;
-        let hash: String = Sha256::digest(b"abc")
+        let hash: String = Sha256::digest(bytes)
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
         let receipt =
-            json!({"file":path.canonicalize().unwrap(),"sha256":hash,"bytes":3,"reused":0,"ms":1});
+            json!({"file":path.canonicalize().unwrap(),"sha256":hash,"bytes":bytes.len(),"reused":0,"ms":1});
         assert!(db.complete_job(job, receipt).unwrap());
         id
     }
     fn local(db: &Store, t: Ticket) -> Local {
         db.catalog_list(t, None, None, 1).unwrap()[0].local.clone()
+    }
+
+    #[test]
+    fn local_image_requires_a_live_verified_receipt_even_after_cache_hit() {
+        let (dir, db, t) = fixture();
+        let t = index(&db, t, "photo:1", &["photo:1"]);
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode_image(&image::RgbImage::new(360, 260)).unwrap();
+        finish_file(&db, dir.path(), "photo:1", "photo.jpg", &jpeg);
+        let root = dir.path().to_str().unwrap();
+        let lease = db.catalog_playback(t, key("photo:1", "photo:1")).unwrap().unwrap();
+        let image = lease.image(&db, 1, root).unwrap();
+        assert!(image.starts_with("data:image/jpeg;base64,"));
+        assert!(lease.image(&db, 2, root).is_err());
+        assert!(lease.image(&db, 1, "other").is_err());
+        db.call(|db| { db.execute("DELETE FROM receipts", [])?; Ok(()) }).unwrap();
+        assert!(lease.image(&db, 1, root).is_err());
+        assert!(db.catalog_playback(t, key("photo:1", "photo:1")).unwrap().is_none());
     }
 
     #[test]

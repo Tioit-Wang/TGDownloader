@@ -6,6 +6,32 @@ use std::sync::{
 };
 const FLOOR: u64 = 5 * GIB;
 #[test]
+fn creating_output_parent_resamples_but_removing_it_stops_the_write() {
+    let tmp = tempfile::tempdir().unwrap();
+    let parent = tmp.path().join("group");
+    let target = parent.join("clip.mp4");
+    let mut calls = 0;
+    let (volume, free) = probe_space(&target, |_| {
+        calls += 1;
+        if calls == 1 {
+            std::fs::create_dir(&parent).unwrap();
+            return Ok(200);
+        }
+        Ok(100)
+    })
+    .unwrap();
+    assert_eq!((calls, free), (2, 100));
+    assert_eq!(volume, identity(&parent.canonicalize().unwrap()).unwrap());
+    assert_eq!(
+        probe_space(&target, |_| {
+            std::fs::remove_dir(&parent).unwrap();
+            Ok(100)
+        }),
+        Err(LOST)
+    );
+}
+
+#[test]
 fn policy_roundtrip_real_volume_and_unknown() {
     let tmp = tempfile::tempdir().unwrap();
     let dbpath = tmp.path().join("db");

@@ -28,8 +28,11 @@ function send(method, params = {}) {
 }
 try {
   vite = await viteServer({configFile: false, envFile: false, cacheDir: join(work, 'cache'),
-    plugins: [{name: 'feed-water', transformIndexHtml(html) {
-      return html.replace('/src/main.tsx', '/scripts/feed-water-fixture.mjs');
+    resolve: {dedupe:['react','react-dom']},
+    optimizeDeps: {include:['react','react-dom/client','react/jsx-runtime','react/jsx-dev-runtime','@tauri-apps/api/core','@tauri-apps/api/event']},
+    plugins: [{name: 'feed-water', transformIndexHtml(html,ctx) {
+      const entry=ctx.originalUrl?.includes('?crossCheck')?'cross-check':ctx.originalUrl?.includes('?searchCovers')?'search-cover':ctx.originalUrl?.includes('?pipeline')?'cover-pipeline':'feed-water';
+      return html.replace('/src/main.tsx', `/scripts/${entry}-fixture.mjs`);
     }}],
     server: {middlewareMode: true, hmr: false, watch: null}, logLevel: 'silent'});
   http = createServer((req, res) => {
@@ -57,7 +60,7 @@ try {
     const {id, method, params, ...message} = JSON.parse(data);
     if (id) { pending.get(id)?.(message); pending.delete(id); return; }
     if (method === 'Page.loadEventFired') loaded = true;
-    if (method === 'Runtime.exceptionThrown') errors.push('page-exception');
+    if (method === 'Runtime.exceptionThrown') errors.push(params.exceptionDetails.exception?.description?.split('\n').slice(0,4).join(' ')??'page-exception');
     if (method === 'Fetch.requestPaused') {
       const {requestId, request} = params;
       const local = new URL(request.url).origin === origin;
@@ -70,7 +73,8 @@ try {
   await send('Page.enable');
   await send('Runtime.enable');
   await send('Fetch.enable', {patterns: [{urlPattern: 'http*'}]});
-  for (const mode of ['restore','switch12','exact200','mixed12','skip','timeout','ready','cool','water','speed','visit']) {
+  const pipeline=['pipeline200','pipeline1000','pipeline5000','pipelineBackoff'];
+  for (const mode of (process.argv.includes('--cross-only')?['crossCheck']:process.argv.includes('--scroll-only')?['scroll']:process.argv.includes('--pipeline-only')?pipeline:process.argv.includes('--search-only')?['searchCovers']:['crossCheck','scroll','searchCovers',...pipeline,'gridWait','restore','switch12','exact200','mixed12','skip','timeout','ready','cool','water','speed','visit'])) {
     // Isolate scenarios. The same-library reopen occurs inside exact200, before this reset.
     loaded = false;
     await send('Page.navigate', {url: 'about:blank'});
@@ -85,9 +89,15 @@ try {
       if (i >= 300) throw Error('page load timeout');
       await delay(100);
     }
-    const {result} = await send('Runtime.evaluate', {expression: 'window.exerciseWater()',
+    // A late about:blank load event is not evidence that the ESM fixture ran.
+    for(let i=0;i<200;i++){
+      const {result}=await send('Runtime.evaluate',{expression:`location.search==='?${mode}'&&typeof window.exerciseWater==='function'`});
+      if(result.value)break;
+      await delay(50);
+    }
+    const {result,exceptionDetails} = await send('Runtime.evaluate', {expression: 'window.exerciseWater()',
       awaitPromise: true, returnByValue: true, userGesture: true});
-    const {trace, failures, fixture} = result.value ?? {trace: [], failures: [], fixture: ['evaluation']};
+    const {trace, failures, fixture} = result.value ?? {trace: [], failures: [], fixture: [exceptionDetails?.exception?.description?.split('\n')[0]??'evaluation']};
     fixture.push(...errors);
     for(const fact of trace)console.log('FIXTURE '+JSON.stringify(fact));
     const failed = failures.length || fixture.length;

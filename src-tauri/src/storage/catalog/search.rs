@@ -10,6 +10,8 @@ use serde_json::{Value, json};
 
 use rusqlite::types::Value as Sql;
 
+mod messages;
+
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Status {
@@ -61,7 +63,7 @@ const CATEGORIES: [&str; 10] = [
 // Join exactly one current version; source and receipt fanout must not change cardinality.
 pub(super) const ITEMS: &str = "WITH raw AS (
  SELECT i.id,i.message,i.item,i.published,i.current_version,i.remote,i.kind,i.title,
- t.peer,t.removed_at,t.permission,json_extract(t.dialog,'$.title') source_title,
+ t.peer,t.removed_at,t.permission,json_extract(t.dialog,'$.title') source_title,json_extract(t.dialog,'$.protected') protected,
  d.metadata,json_extract(d.metadata,'$.name') filename,json_extract(d.metadata,'$.size') bytes,
  min(json_extract(d.metadata,'$.width'),json_extract(d.metadata,'$.height')) edge
  FROM tracked_groups t JOIN catalog_groups g USING(account,peer)
@@ -141,6 +143,9 @@ pub struct Cursor {
 pub struct Query {
     pub(super) peer: Option<String>,
     include_removed: bool,
+    messages: bool,
+    blocked_media: Vec<String>,
+    caption_only: bool,
     text: String,
     limit: Option<usize>,
     favorite_keys: Option<Vec<(String, i32, String)>>,
@@ -168,6 +173,25 @@ pub(super) struct Filter {
 }
 
 pub(super) fn filter(
+    account: i64,
+    input: &mut Query,
+    epoch: i64,
+    generation: i64,
+) -> Result<Filter> {
+    let mut result = attachment_filter(account, input, epoch, generation)?;
+    let fields = if input.filters.filename_only {
+        "coalesce(filename,'')"
+    } else {
+        "coalesce(filename,'')||char(10)||title||char(10)||coalesce(json_extract(metadata,'$.title'),'')||char(10)||coalesce(json_extract(metadata,'$.caption'),'')||char(10)||coalesce(json_extract(metadata,'$.description'),'')"
+    };
+    for term in input.text.split_whitespace() {
+        result.predicate.push_str(&format!(" AND instr(lower({fields}),lower(?))>0"));
+        result.args.push(term.to_owned().into());
+    }
+    Ok(result)
+}
+
+fn attachment_filter(
     account: i64,
     input: &mut Query,
     epoch: i64,
@@ -205,15 +229,6 @@ pub(super) fn filter(
         && matches!(f.status, Status::Favorite)
     {
         args.push(json!(keys).to_string().into());
-    }
-    let fields = if f.filename_only {
-        "coalesce(filename,'')"
-    } else {
-        "coalesce(filename,'')||char(10)||title||char(10)||coalesce(json_extract(metadata,'$.title'),'')||char(10)||coalesce(json_extract(metadata,'$.caption'),'')||char(10)||coalesce(json_extract(metadata,'$.description'),'')"
-    };
-    for term in input.text.split_whitespace() {
-        predicate.push_str(&format!(" AND instr(lower({fields}),lower(?))>0"));
-        args.push(term.to_owned().into());
     }
     let rank = match f.sort.as_str() {
         "largest" => "coalesce(bytes,-1)",
@@ -310,6 +325,9 @@ pub(super) fn feed_cards(
 
 pub(crate) fn search(db: &Connection, account: i64, root: &str, mut input: Query) -> Result<Value> {
     let (epoch, generation) = fence(db, account, root)?;
+    if input.messages {
+        return messages::page(db, account, input, epoch, generation);
+    }
     let mut filter = filter(account, &mut input, epoch, generation)?;
     let peer = peer_id(input.peer.as_deref())?;
     let limit = input.limit.unwrap_or(80).clamp(1, 200);
@@ -346,11 +364,7 @@ pub(crate) fn search(db: &Connection, account: i64, root: &str, mut input: Query
         predicate.push_str(&format!(" AND ({rank},id)<(?,?)"));
         args.extend([Sql::from(a.rank), a.id.into()]);
     }
-    let sql=format!("{ITEMS} SELECT id,{rank},metadata,peer,message,item,current_version,published,category,source_title,removed_at IS NOT NULL,CASE WHEN remote='deleted' THEN remote WHEN permission='unknown' THEN 'unknown' WHEN permission<>'allowed' THEN 'denied' ELSE remote END,title,
- (SELECT count(*) FROM catalog_versions WHERE resource=c.id),
- (SELECT max(CASE WHEN root<>r.root THEN 1 WHEN missing THEN 2 ELSE 3 END) FROM catalog_files WHERE resource=c.id AND version=current_version),
- (SELECT json_group_array(source) FROM catalog_files f WHERE resource=c.id AND version=current_version AND f.root=r.root AND missing=0)
- FROM classified c JOIN catalog_roots r ON r.account=?1 {predicate} ORDER BY {rank} DESC,id DESC LIMIT {}",limit+1);
+    let sql = format!("{ITEMS} SELECT id,{rank},{ROW_COLUMNS},protected FROM classified c JOIN catalog_roots r ON r.account=?1 {predicate} ORDER BY {rank} DESC,id DESC LIMIT {}", limit + 1);
     let mut stmt = db.prepare(&sql)?;
     let mut found = stmt.query(rusqlite::params_from_iter(&args))?;
     let mut rows = Vec::new();
@@ -367,56 +381,71 @@ pub(crate) fn search(db: &Connection, account: i64, root: &str, mut input: Query
             epoch,
             generation,
         });
-        let mut row: Value = serde_json::from_str(
-            &r.get::<_, Option<String>>(2)?
-                .unwrap_or_else(|| "{}".into()),
-        )
-        .map_err(|_| Error::StalePage)?;
-        if !row.is_object() {
-            return Err(Error::StalePage);
-        }
-        let peer = r.get::<_, i64>(3)?.to_string();
-        let version: String = r.get(6)?;
-        let kind: String = r.get(8)?;
-        row["line"] = json!(rows.len() + 1);
-        row["peer"] = json!(peer);
-        row["message_id"] = json!(r.get::<_, i32>(4)?);
-        if row["media_id"].is_null() {
-            row["media_id"] = json!(version);
-        }
-        row["date"] = json!(r.get::<_, i64>(7)?);
-        row["kind"] = json!(match kind.as_str() {
-            "image" => "photo",
-            "video" | "audio" | "gif" => &kind,
-            _ => "file",
-        });
-        row["sourceTitle"] = json!(
-            r.get::<_, Option<String>>(9)?
-                .filter(|s| !s.is_empty())
-                .unwrap_or(peer)
-        );
-        row["removed"] = json!(r.get::<_, bool>(10)?);
-        if row["name"].as_str().is_none_or(|s| s.trim().is_empty()) {
-            row["name"] = json!("未命名资源");
-        }
-        if row["title"].is_null() {
-            row["title"] = json!(r.get::<_, String>(12)?);
-        }
-        let local = match r.get::<_, Option<i64>>(14)? {
-            Some(3) => Local::Available,
-            Some(2) => Local::Missing,
-            Some(1) => Local::OtherDirectory,
-            _ => Local::None,
-        };
-        let sources: Vec<String> =
-            serde_json::from_str(&r.get::<_, String>(15)?).map_err(|_| Error::StalePage)?;
-        row["catalog"] = json!({"item":r.get::<_,i32>(5)?,"version":version,"versions":r.get::<_,i64>(13)?,"remote":r.get::<_,String>(11)?,"local":local,"sources":sources});
+        let mut row = search_row(r, rows.len() + 1)?;
+        // The flat list is read-only for downloads, not for playback. Keep
+        // any original source restriction separate from this UI restriction.
+        row["previewAllowed"] = json!(r.get_ref(16)? == rusqlite::types::ValueRef::Integer(0)
+            && row["downloadBlocked"].is_null() && row["size"].as_u64().is_some_and(|n| n > 0)
+            && row["removed"] == false
+            && matches!(row["catalog"]["remote"].as_str(), Some("normal" | "replaced")));
         row["downloadBlocked"] = json!("请定位到原群核验后下载");
         rows.push(row);
     }
     Ok(
         json!({"rows":rows,"matched":counts[&f.category],"counts":counts,"after":cursor.filter(|_|more),"total":total,"complete":complete}),
     )
+}
+
+const ROW_COLUMNS: &str = "metadata,peer,message,item,current_version,published,category,source_title,removed_at IS NOT NULL,CASE WHEN remote='deleted' THEN remote WHEN permission='unknown' THEN 'unknown' WHEN permission<>'allowed' THEN 'denied' ELSE remote END,title,
+ (SELECT count(*) FROM catalog_versions WHERE resource=c.id),
+ (SELECT max(CASE WHEN root<>r.root THEN 1 WHEN missing THEN 2 ELSE 3 END) FROM catalog_files WHERE resource=c.id AND version=current_version),
+ (SELECT json_group_array(source) FROM catalog_files f WHERE resource=c.id AND version=current_version AND f.root=r.root AND missing=0)";
+
+fn search_row(r: &rusqlite::Row<'_>, line: usize) -> Result<Value> {
+    let mut row: Value = serde_json::from_str(
+        &r.get::<_, Option<String>>(2)?.unwrap_or_else(|| "{}".into()),
+    )
+    .map_err(|_| Error::StalePage)?;
+    if !row.is_object() {
+        return Err(Error::StalePage);
+    }
+    let peer = r.get::<_, i64>(3)?.to_string();
+    let version: String = r.get(6)?;
+    let kind: String = r.get(8)?;
+    row["line"] = json!(line);
+    row["peer"] = json!(peer);
+    row["message_id"] = json!(r.get::<_, i32>(4)?);
+    if row["media_id"].is_null() {
+        row["media_id"] = json!(version);
+    }
+    row["date"] = json!(r.get::<_, i64>(7)?);
+    row["kind"] = json!(match kind.as_str() {
+        "image" => "photo",
+        "video" | "audio" | "gif" => &kind,
+        _ => "file",
+    });
+    row["sourceTitle"] = json!(
+        r.get::<_, Option<String>>(9)?
+            .filter(|s| !s.is_empty())
+            .unwrap_or(peer)
+    );
+    row["removed"] = json!(r.get::<_, bool>(10)?);
+    if row["name"].as_str().is_none_or(|s| s.trim().is_empty()) {
+        row["name"] = json!("未命名资源");
+    }
+    if row["title"].is_null() {
+        row["title"] = json!(r.get::<_, String>(12)?);
+    }
+    let local = match r.get::<_, Option<i64>>(14)? {
+        Some(3) => Local::Available,
+        Some(2) => Local::Missing,
+        Some(1) => Local::OtherDirectory,
+        _ => Local::None,
+    };
+    let sources: Vec<String> =
+        serde_json::from_str(&r.get::<_, String>(15)?).map_err(|_| Error::StalePage)?;
+    row["catalog"] = json!({"item":r.get::<_,i32>(5)?,"version":version,"versions":r.get::<_,i64>(13)?,"remote":r.get::<_,String>(11)?,"local":local,"sources":sources});
+    Ok(row)
 }
 
 fn preferences(
@@ -487,6 +516,32 @@ pub(super) fn local<T: Send + 'static>(
     })
     .map_err(|_| "本地索引范围或条件已改变，请重试")
 }
+// Keep the full-catalog scan off the connection used by the download dispatcher.
+// Capture the trusted profile path and fence on the owning connection, then recheck
+// account, workspace and group visibility before returning the read-only snapshot.
+fn message_search(app: tauri::AppHandle, account: String, root: String, query: Query) -> Ipc<Value> {
+    static READER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static LATEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    use std::sync::atomic::Ordering;
+    const STALE: &str = "消息索引范围已改变，请重新查询";
+    let ticket = LATEST.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    let _reader = READER.lock().map_err(|_| STALE)?;
+    if ticket != LATEST.load(Ordering::SeqCst) { return Err(STALE); }
+    let (store, user, selected) = crate::links::download::context(&app)?;
+    if account != user.to_string() || selected != root { return Err(STALE); }
+    let canonical = Path::new(&root).canonicalize().ok()
+        .and_then(|p| p.into_os_string().into_string().ok()).ok_or(STALE)?;
+    let path = crate::workspace::data_dir(&app)?.join("tasks.db");
+    let check_root = canonical.clone();
+    let expected = store.call(move |db| messages::snapshot(db, user, &check_root)).map_err(|_| STALE)?;
+    let value = messages::read_snapshot(&path, user, &canonical, &expected, query).map_err(|_| STALE)?;
+    if ticket != LATEST.load(Ordering::SeqCst) ||
+        store.call(move |db| messages::snapshot(db, user, &canonical)).map_err(|_| STALE)? != expected {
+        return Err(STALE);
+    }
+    Ok(value)
+}
+
 #[tauri::command]
 pub async fn catalog_search(
     app: tauri::AppHandle,
@@ -495,6 +550,7 @@ pub async fn catalog_search(
     query: Query,
 ) -> Ipc<Value> {
     tauri::async_runtime::spawn_blocking(move || {
+        if query.messages { return message_search(app, account, root, query); }
         local(app, account, root, move |db, user, path| {
             search(db, user, path, query)
         })

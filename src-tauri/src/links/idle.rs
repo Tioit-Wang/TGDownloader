@@ -309,7 +309,7 @@ impl Batch<'_> {
         let allowed: std::collections::HashSet<_> = dialogs
             .iter()
             .filter(|g| {
-                g["protected"] == false
+                g["protected"].is_boolean()
                     && matches!(g["kind"].as_str(), Some("channel" | "group" | "supergroup"))
             })
             .filter_map(|g| g["id"].as_str())

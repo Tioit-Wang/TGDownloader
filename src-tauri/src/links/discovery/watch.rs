@@ -123,7 +123,7 @@ pub(crate) fn eligible(
         let mut q=tx.prepare("SELECT t.peer,t.revision,g.revision,d.revision FROM tracked_groups t JOIN tracking_grants g USING(account,peer)
             JOIN discovery_state d USING(account,peer) JOIN tracking_grant_scope s USING(account,peer) JOIN catalog_roots r USING(account)
             WHERE t.account=? AND t.removed_at IS NULL AND t.permission='allowed' AND g.enabled=1 AND g.revision=d.grant_revision
-              AND json_type(t.dialog,'$.protected')='false' AND json_extract(t.dialog,'$.id')=CAST(t.peer AS TEXT)
+              AND json_type(t.dialog,'$.protected') IN ('false','true') AND json_extract(t.dialog,'$.id')=CAST(t.peer AS TEXT)
               AND d.pause_head IS NULL AND r.root=s.root AND d.watermark>=s.baseline")?;
         let peers=q.query_map([account],|r|Ok((r.get(0)?,(r.get(1)?,r.get(2)?,r.get(3)?))))?.collect::<rusqlite::Result<_>>()?;
         Ok(Scope{epoch,peers})

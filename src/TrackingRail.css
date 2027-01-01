@@ -1,5 +1,10 @@
-.track-query,.track-heading,.removed-tracking>div{display:flex;align-items:center;gap:6px;justify-content:space-between}
-.track-query input{flex:1;min-width:0}.track-query button{width:36px;height:36px;font-size:22px;padding:0}
+.track-heading,.removed-tracking>div{display:flex;align-items:center;gap:6px;justify-content:space-between}
+.track-actions{display:flex;align-items:center;gap:2px}
+.desk .track-actions button{display:grid;place-items:center;width:29px;height:29px;padding:0;border-radius:9px;font-size:19px}
+.desk .track-actions button:is([aria-expanded=true],[data-active=true]){background:var(--accent-soft);color:var(--accent-ink)}
+.track-filters{display:grid;gap:7px;grid-template-columns:minmax(0,1fr)}
+.track-filters :is(input,select){min-width:0;width:100%}
+.group-column>.sync-center{margin-top:auto;flex:none;padding-top:8px}
 .track-heading h2{font-size:14px}.track-heading .plain,.removed-tracking button.plain{font-size:12px;padding:5px;white-space:nowrap}
 .group-entry.tracked-entry{grid-template-columns:minmax(0,1fr) auto 20px;padding-left:7px;gap:3px}
 .tracked-entry[draggable=true]{cursor:grab}.desk .tracked-entry .track-read{font-size:11px;padding:3px 5px;border-radius:20px;min-width:20px;background:var(--accent-soft);color:var(--accent-ink)}

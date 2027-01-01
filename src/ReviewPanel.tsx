@@ -79,7 +79,7 @@ function Panel({account, root, proxy}: Props) {
         if (seq.current !== token) {stop(proxy, remote); return;}
         current.current = {revision, local, remote}; setPair(current.current); local = undefined;
       } else {
-        setNotice({download: '本次已放行，等待队列派发。', manual: '已记录本次人工复用，未判定正文一致。', ignored: '已忽略本次，不影响以后订阅。'}[action]);
+        setNotice({download: '本次已放行，已加入下载。', manual: '已记录本次人工复用，未判定正文一致。', ignored: '已忽略本次，不影响以后订阅。'}[action]);
       }
     } catch (error) {
       if (seq.current === token) setNotice(typeof error === 'string' ? error : '操作未确认，请刷新并重新核验。');

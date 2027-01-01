@@ -19,7 +19,7 @@ impl History for Fake<'_> {
 }
 fn dialogs(count: i64) -> Vec<Value> {
     (1..=count)
-        .map(|id| json!({"id":(-id).to_string(),"kind":"group","protected":false}))
+        .map(|id| json!({"id":(-id).to_string(),"kind":"group","protected":id == 1}))
         .collect()
 }
 fn reply(req: &Value, lo: i32, hi: i32) -> Value {
@@ -342,14 +342,14 @@ fn proxy_disk_and_dialog_checks_fail_closed() {
         Err(volume::LOW)
     );
     let mut denied = dialogs(1);
-    denied[0]["protected"] = json!(true);
+    denied[0]["protected"] = Value::Null;
     f.batch()
-        .run(|_| Ok((denied, Fake(&|_| panic!("read protected chat")))))
+        .run(|_| Ok((denied, Fake(&|_| panic!("read malformed chat")))))
         .unwrap();
     f.tick();
     assert!(f.progress(-1).covered.is_empty());
     println!(
-        "FIXTURE proxy/root/generation mismatches rejected; at reserve=0 opens; protected=0 history"
+        "FIXTURE proxy/root/generation mismatches rejected; at reserve=0 opens; malformed=0 history"
     );
 }
 

@@ -57,9 +57,9 @@ impl Event {
             Some("cleanup") => Self::Cleanup,
             Some("read") => match command["args"]["method"].as_str() {
                 Some("history") => Self::History,
-                Some("dialogs") => Self::Dialogs,
+                Some("dialogs" | "cover_dialog") => Self::Dialogs,
                 Some("video_part") => Self::VideoPart,
-                Some("media_cover") => Self::Cover,
+                Some("media_cover" | "cover_batch") => Self::Cover,
                 Some("catalog_review" | "catalog_counts" | "messages" | "album") => Self::Catalog,
                 _ => Self::Engine,
             },

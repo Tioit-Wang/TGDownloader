@@ -41,7 +41,10 @@ document.head.append(style);
 const cv=document.createElement('canvas');cv.width=320;cv.height=180;
 const pixel=cv.toDataURL('image/jpeg').split(',')[1];
 const paged=['water','speed'].includes(mode);
-let cooling=mode==='cool',count=paged?112:['cool','visit','restore'].includes(mode)?16:0;
+const batches=[],motion=[];
+if(mode==='scroll')window.addEventListener('scroll',()=>motion.push(['scroll',Math.round(performance.now()),$('main').scrollTop]),true);
+let cooling=mode==='cool',count=mode==='scroll'?200:mode==='gridWait'?40:paged?112:['cool','visit','restore'].includes(mode)?16:0;
+let resumeAt=0,early=0;
 let next=paged?889:null,head=1000,serial=0,reads=0;
 if(mixed){count=96;next=head-count+1} // cached 24 videos + 72 photos, ready to measure before head refresh
 const page=()=>({root,cooling,next,count,bytes:count*4096,anchor:null,newest:count?head:null,
@@ -64,7 +67,18 @@ window.__TAURI_INTERNALS__={async invoke(cmd,args={}){
   return {rows:[],after:null,matched:count,counts:{all:count,video,image:count-video,files:0,gif:0},complete:exact,total:mixed?580:exact||count?200:null};
  }
  if(cmd==='preview_cache')return args.value??null;
+ if(cmd==='comparison_wait'&&mode==='gridWait')return 1;
  if(cmd==='media_covers'){
+  if(mode==='gridWait'){
+   if(!resumeAt)resumeAt=performance.now()+990;
+   if(performance.now()<resumeAt){early++;throw '平台等待尚未结束'}
+   covers.push(...args.choices.map(c=>c.message_id));return args.choices.map(()=>pixel);
+  }
+  if(mode==='scroll'){
+   motion.push(['batch',Math.round(performance.now()),$('main').scrollTop]);
+   const ids=args.choices.map(c=>head-c.message_id);batches.push(ids);covers.push(...ids);
+   await sleep(100);return ids.map(()=>pixel);
+  }
   if(cooling)failures.push('cool-cover');
   if(mode==='visit'&&args.visit!=='synthetic')failures.push('cover-visit');
   return args.choices.map(({message_id})=>{covers.push(message_id);return mode==='ready'?pixel:null});
@@ -125,11 +139,34 @@ function open(){
   h('main',{className:'desk-pane'},h(GroupFeed,{key:++serial,account,scope,args:{root,group,proxy:''},active:true,busy:false,visit:mode==='visit'?'synthetic':undefined,enqueue:()=>blocked.push('enqueue')}))));
 }
 function select(label,value){const el=$(`[aria-label="${label}"]`);el.value=value;el.dispatchEvent(new Event('change',{bubbles:true}))}
-const refresh=()=>Array.from(document.querySelectorAll('button')).find(x=>x.textContent==='刷新');
+const refresh=()=>$('.feed-sync button[aria-label="刷新当前群组"]');
 window.exerciseWater=async()=>{
  try{
   open();await wait(()=>$('.candidate-shell'),'shell');
   if(!mixed)select('网格列数','4');
+  if(mode==='gridWait'){
+   await wait(()=>early>0,'first stalled batch');await sleep(500);
+   eq('no grid retries during cooldown',true,early<=2&&covers.length===0);
+   await wait(()=>cards()[0]?.querySelector('img')?.naturalWidth,'grid recovered');
+   eq('grid automatically resumed',true,early<=2&&covers.length>0);
+  }else
+  if(mode==='scroll'){
+   await wait(()=>cards().length===200&&covers.length,'cold grid');await sleep(1350);
+   const main=$('main'),jump=i=>{main.scrollTop+=cards()[i].getBoundingClientRect().top-main.getBoundingClientRect().top-20};
+   batches.length=covers.length=0;
+   for(const i of [56,72,88,104,120,136]){jump(i);await sleep(48)}
+   const started=performance.now();
+   const y=main.getBoundingClientRect().top;
+   const indexes=cards().flatMap((card,i)=>{const r=card.getBoundingClientRect();return r.bottom>y+40&&r.top<y+main.clientHeight-40?[i]:[]});
+   await wait(()=>indexes.every(i=>cards()[i].querySelector('img')?.naturalWidth),'visible painted');
+   const elapsed=Math.round(performance.now()-started);await sleep(1150);
+   trace.push({elapsed,indexes,batches,motion});
+   eq('no requests for intermediate viewports',0,covers.filter(i=>i>=48&&i<104).length);
+   eq('prefetch one screen above and below',true,[128,132,144,148].every(i=>covers.includes(i)));
+   eq('first batch serves visible viewport',true,batches[0]?.some(i=>indexes.includes(i)));
+   eq('visible covers ready promptly',true,elapsed<650);
+   eq('bounded consolidated batches',true,Math.max(...batches.map(b=>b.length))>=4);
+  }else
   if(exact){
    await wait(()=>ready()&&requests.length===1&&deadline,'cold start');
    gate.resolve();await wait(()=>ready()?.innerText.includes('视频 24'),'first batch');
@@ -207,6 +244,7 @@ window.exerciseWater=async()=>{
    main.scrollTop+=cards()[72].getBoundingClientRect().top-main.getBoundingClientRect().top+5;
    await wait(()=>cards().length===232,'target-144');await sleep(1800);
    eq('fast refill to 18 screens in 40-item pages',[null,889,849,809],requests);
+   eq('same day merged across pages',[1,'232 项'],[document.querySelectorAll('.feed-day').length,$('.feed-day small')?.textContent]);
    eq('visible ahead after refill',152,cards().length-Number($('.candidate-shell').dataset.first)-8);
   }else if(mode==='visit'){
    await wait(()=>requests.length&&covers.length,'visit-head');eq('removed sync all',false,!!$('.sync-all'));
@@ -219,7 +257,8 @@ window.exerciseWater=async()=>{
    await sleep(90);const before=pin.getBoundingClientRect().top;refresh().click();
    await wait(()=>cards().length===116,'added');await sleep(100);
    trace.push({before,after:pin.getBoundingClientRect().top});eq('head +4 anchor within 0.5px',true,Math.abs(before-pin.getBoundingClientRect().top)<=.5);
-   eq('new count',true,main.innerText.includes('有 4 条新媒体'));
+   eq('new head keeps floating navigation only',true,!!$('.feed-top')&&!main.innerText.includes('条新媒体'));
+   eq('same day count after head update','116 项',$('.feed-day small')?.textContent);
    tick(100);main.scrollTop+=cards()[76].getBoundingClientRect().top-main.getBoundingClientRect().top+5;
    await wait(()=>requests.length>=3,'low');const d=$('.candidate-shell').dataset;
    eq('screen, ahead, fast',[8,32,'true'],[+d.screen,116-d.first-d.screen,d.fast]);

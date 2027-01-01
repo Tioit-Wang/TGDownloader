@@ -55,6 +55,9 @@ impl Dispatcher {
             self.retry.clear();
             self.level = 1;
             self.fast = 0;
+            self.cover_window = COVER_START;
+            self.cover_streak = 0;
+            self.cover_epoch = self.cover_epoch.wrapping_add(1);
         }
         let paused = policy(db, account)?;
         self.revoke(|r| {

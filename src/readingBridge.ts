@@ -7,7 +7,7 @@ export type DateSpan={from:number;to:number};
 export type Slot={message:number;item:number;published:number};
 export type Fence={epoch:number;generation:number};
 export type Reading={fence:Fence;target:Slot|null;offset:number;seen:number;newCount:number;after:SearchCursor|null;exact:boolean;needsFetch:boolean;matched:number};
-export type GridReading={jump:{target:Slot|null;offset:number;top?:boolean};report:(slot:Slot,offset:number,save:boolean)=>void};
+export type GridReading={jump:{target:Slot|null;offset:number;top?:boolean;highlight?:boolean};report:(slot:Slot,offset:number,save:boolean)=>void};
 export type FilteredPage=Preview & {anchor:null;after:SearchCursor|null;cooling?:boolean;gaps?:{lo:number;hi:number}[]};
 
 // Keep group exit and rapid reentry ordered, including across React lifetimes.
@@ -20,9 +20,9 @@ export function saveReading(scope:ReadingScope,slot:Slot,offset:number,seen:numb
  pending.set(key,job);
  return job;
 }
-export async function resolveReading(scope:ReadingScope,query:SearchQuery,span?:DateSpan){
+export async function resolveReading(scope:ReadingScope,query:SearchQuery,span?:DateSpan,slot?:Pick<Slot,'message'|'item'>){
  await pending.get(JSON.stringify(scope))?.catch(()=>{});
- const request={root:scope.root,op:span?'date':'restore',query,...span};
+ const request=slot?{root:scope.root,op:'locate',query,key:slot}:{root:scope.root,op:span?'date':'restore',query,...span};
  return invoke<Reading>('catalog_anchor',{account:scope.account,peer:scope.peer,request});
 }
 export function nearby(scope:ReadingScope,span:DateSpan,proxy:string,visit?:string){

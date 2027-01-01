@@ -1,11 +1,11 @@
 import type {MutateAction} from './desktop';
 
 export const STATE_LABEL: Record<string, string> = {
-  waiting: '等待中',
+  waiting: '准备下载',
   downloading: '下载中',
   paused: '已暂停',
-  cooldown: '冷却中',
-  failed: '失败',
+  cooldown: '正在重试',
+  failed: '下载失败',
   completed: '已完成',
   removed: '文件已删除',
   cancelled: '已取消',
@@ -23,16 +23,16 @@ export function allowsQueueAction(action: MutateAction, job: {state: string; rea
   return ACTION_STATES[action].has(job.state) && !(action === 'retry' && job.reason === '远端已删除');
 }
 export const ACTIONS: {key: MutateAction; label: string; title: string; tone?: 'danger'}[] = [
-  {key: 'pause', label: '暂停', title: '暂停所选等待、下载中或冷却中的任务'},
-  {key: 'resume', label: '继续', title: '继续所选已暂停任务'},
-  {key: 'retry', label: '重试', title: '重试所选失败任务'},
-  {key: 'raise', label: '提优先级', title: '提高所选等待、已暂停或冷却任务的优先级'},
+  {key: 'pause', label: '暂停', title: '暂停所选准备下载、下载中或正在重试的任务'},
+  {key: 'resume', label: '恢复', title: '恢复所选已暂停任务'},
+  {key: 'retry', label: '重试', title: '重试所选下载失败的任务'},
+  {key: 'raise', label: '提优先级', title: '提高所选准备下载、已暂停或正在重试任务的优先级'},
   {key: 'cancel', label: '取消', title: '取消所选任务', tone: 'danger'},
 ];
 export const RUNNING_ACTIONS: ReadonlySet<MutateAction> = new Set(['pause', 'cancel']);
 export const ACTION_DONE: Record<MutateAction, string> = {
   pause: '已暂停',
-  resume: '已继续',
+  resume: '已恢复',
   retry: '已重试',
   cancel: '已取消',
   raise: '已提高优先级',
@@ -49,6 +49,7 @@ export function stateLabelOf(state: string) {
 export function stateSummary(rows: readonly {state: string}[]) {
   const counts: Record<string, number> = {};
   for (const row of rows) counts[row.state] = (counts[row.state] ?? 0) + 1;
+  // 每个状态使用独立标签与计数；skipped 不并入 failed。
   return STATE_KEYS.filter(key => counts[key]).map(key => `${STATE_LABEL[key]} ${counts[key]}`).join(' · ');
 }
 
@@ -65,7 +66,7 @@ export function formatBytes(bytes: number) {
   return `${value >= 100 ? value.toFixed(0) : value.toFixed(1)} ${units[unit]}`;
 }
 
-/* ---------- 队列卡片（QD1）：纯数据规则，便于单独核对筛选、显示状态与文案 ---------- */
+/* ---------- 下载卡片（QD1）：纯数据规则，便于单独核对筛选、显示状态与文案 ---------- */
 
 export type QueueTab = 'all' | 'active' | 'done' | 'issue';
 
@@ -83,10 +84,10 @@ const TAB_STATES: Record<QueueTab, ReadonlySet<string> | null> = {
   issue: new Set(['failed', 'skipped']),
 };
 
-/** 卡片上不出现的状态：取消成功和文件已删除的记录都从队列、计数与选择中移除。 */
+/** 卡片上不出现的状态：取消成功和文件已删除的记录都从列表、计数与选择中移除。 */
 const HIDDEN_STATES: ReadonlySet<string> = new Set(['cancelled', 'removed']);
 
-/** 这些状态下即使还有迟到的进度更新，也不能把卡片显示成“下载中”（冷却中的重试秒数只显示等待文案）。 */
+/** 这些状态下即使还有迟到的进度更新，也不能把卡片显示成“下载中”（正在重试的等待秒数只显示等待文案）。 */
 const BLOCKING_STATES: ReadonlySet<string> = new Set(['paused', 'cooldown', 'cancelled', 'failed', 'completed', 'skipped', 'removed']);
 
 /** 卡片内“就近操作”的按钮顺序；completed 用打开文件夹/删除，不在此表。 */
@@ -99,11 +100,11 @@ export const QUICK_ACTIONS: Record<string, readonly MutateAction[]> = {
   skipped: ['retry', 'cancel'],
 };
 
-export const SKIPPED_HINT = '已跳过：可修复原因后重试，或取消此任务以从队列移除；重新提交来源也可再次入队。';
+export const SKIPPED_HINT = '已跳过：可修复原因后重试，或取消此任务以从列表移除；重新提交来源后可再次下载。';
 
 export function actionMeta(key: MutateAction) {
   const found = ACTIONS.find(action => action.key === key);
-  if (!found) throw Error(`未知队列操作：${key}`);
+  if (!found) throw Error(`未知下载操作：${key}`);
   return found;
 }
 

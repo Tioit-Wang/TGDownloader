@@ -34,11 +34,11 @@ modules['./Cover']={coversIdle:()=>true,warmCover:async(scope,proxy,row,start)=>
  if(start())covers.push([row.peer,row.message_id]);
 }};
 const {warmGroups,warmPlan}=load('browseWarm.ts');
-const start=(ids,plan=warmPlan())=>warmGroups(plan,ids.map(id=>({id,protected:id==='blocked'})),['selected'],'u','root','proxy');
+const start=(ids,plan=warmPlan())=>warmGroups(plan,ids.map(id=>({id,protected:id==='invalid'?null:id==='0'})),['selected'],'u','root','proxy');
 const activity=detail=>win.dispatchEvent(Object.assign(new Event('media-activity'),{detail}));
 const plan=warmPlan();
 heads.set(key('cached'),{at:now,value:page('cached')});
-let stop=start(['blocked','selected','cached',...Array.from({length:20},(_,i)=>String(i))],plan);
+let stop=start(['invalid','selected','cached',...Array.from({length:20},(_,i)=>String(i))],plan);
 activity(true);await tick();await tick();activity(false);doc.hidden=true;await tick();await tick();doc.hidden=false;
 let release;
 const busy=cache.serialized(()=>new Promise(resolve=>{release=resolve}));
@@ -65,4 +65,4 @@ const failed=warmPlan();desktop.preview=async()=>{throw Error('平台等待尚�
 stop=start(['fail','later'],failed);await tick();await tick();
 assert.ok(failed.coolUntil-now>=900000);stop();assert.equal(timers.size,0);
 console.log('browse warm: offline checks passed');
-console.log('UI_ASSERT warm idle flag; heads=11, covers=10; selected/protected excluded, cancelled late head discarded, gap preserved, cooling >=900s');
+console.log('UI_ASSERT warm idle flag; heads=11, covers=10; protected included, selected/invalid excluded, cancelled late head discarded, gap preserved, cooling >=900s');

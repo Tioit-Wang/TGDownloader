@@ -119,7 +119,7 @@ fn a2_parallel_fast_and_batch_add_is_account_scoped() {
     );
 }
 #[test]
-fn a3_changed_or_unknown_permission_fails_closed() {
+fn a3_protected_channel_is_trackable_but_invalid_dialogs_fail_closed() {
     let (_dir, db) = fixture();
     let epoch = db.tracking(1).unwrap().generation;
     assert!(checked_dialog("-7", Some(&dialog())).is_ok());
@@ -137,12 +137,12 @@ fn a3_changed_or_unknown_permission_fails_closed() {
             ],
         )
         .unwrap();
-    assert_eq!(results[0].status, Status::Restricted);
+    assert_eq!(results[0].status, Status::Added);
     assert_eq!(results.len(), 6);
     assert!(results[1..].iter().all(|r| r.status == Status::Unavailable));
-    assert_eq!(counts(&db), (0, 0, 0, 0));
-    assert!(db.tracking_pending(1, epoch).unwrap().is_empty());
-    println!("FIXTURE A3 restricted=1 unavailable=5 preparation=0 jobs=0");
+    assert_eq!(counts(&db), (1, 0, 1, 0));
+    assert_eq!(db.tracking_pending(1, epoch).unwrap(), [(-7, 1)]);
+    assert_eq!(db.tracking(1).unwrap().groups[0].dialog["protected"], true);
 }
 #[test]
 fn a4_removed_requires_explicit_restore() {
@@ -208,8 +208,8 @@ fn a7_prepare_retries_offline_and_fences_late_directory_then_stops() {
     assert!(view.groups[0].pending);
     let epoch = view.generation;
     let page = json!({"items":[
-        {"id":10,"date":20,"chat":{"id":"-7","protected":false},"protected":false,"media":{"kind":"document","mime":"video/mp4","id":"document:5","size":99}},
-        {"id":9,"date":19,"chat":{"id":"-7","protected":false},"protected":true,"media":{"kind":"photo","id":"photo:1","size":9}},
+        {"id":10,"date":20,"chat":{"id":"-7","protected":true},"protected":true,"expiring":false,"media":{"kind":"document","mime":"video/mp4","id":"document:5","size":99}},
+        {"id":9,"date":19,"chat":{"id":"-7","protected":false},"protected":true,"expiring":true,"media":{"kind":"photo","id":"photo:1","size":9}},
         {"id":8,"date":18,"chat":{"id":"-7","protected":false},"protected":false}
     ],"next_cursor":8});
     assert_eq!(

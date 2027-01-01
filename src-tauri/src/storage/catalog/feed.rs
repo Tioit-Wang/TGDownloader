@@ -198,6 +198,27 @@ pub async fn catalog_folder(
 }
 
 #[tauri::command]
+pub async fn catalog_image(
+    app: tauri::AppHandle,
+    account: String,
+    peer: String,
+    root: String,
+    file: FileKey,
+) -> Ipc<String> {
+    let permit = crate::media::DECODE.acquire().await.map_err(|_| "缩略图服务关闭")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _permit = permit;
+        let (db, t) = context(&app, &account, &peer, &root)?;
+        db.catalog_playback(t, file)
+            .map_err(|_| "本地引用已变化")?
+            .ok_or("本地文件缺失或校验失败")?
+            .image(&db, t.account, &root)
+    })
+    .await
+    .map_err(|_| "读取本地图片异常")?
+}
+
+#[tauri::command]
 pub async fn catalog_local(
     app: tauri::AppHandle,
     account: String,

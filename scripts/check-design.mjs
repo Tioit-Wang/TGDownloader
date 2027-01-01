@@ -12,7 +12,10 @@ const exe = ['C:/Program Files/Google/Chrome/Application/chrome.exe', 'C:/Progra
 assert(exe, 'Chrome or Edge required');
 const fixture = (await import('./design-fixture.mjs')).default;
 const profile = mkdtempSync(join(process.env.PI_SCRATCH_DIR || tmpdir(), 'design-'));
-const server = await createServer({configFile: false, esbuild: {jsx: 'automatic'}, server: {host: '127.0.0.1', port: 0, hmr: false}});
+const server = await createServer({configFile:false,envDir:false,optimizeDeps:{entries:['src/main.tsx']},esbuild:{jsx:'automatic'},server:{host:'127.0.0.1',port:0,watch:null,hmr:false},
+  plugins:[{name:'design-empty-page',configureServer(vite){
+    vite.middlewares.use('/design-blank',(_req,res)=>{res.setHeader('Content-Type','text/html');res.end('<!doctype html><meta charset="utf-8"><body></body>')});
+  }}]});
 await server.listen();
 const base = server.resolvedUrls.local[0];
 const browser = spawn(exe, ['--headless=new', '--disable-background-networking', '--no-first-run', '--disable-extensions', '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank'], {stdio: ['ignore', 'ignore', 'pipe']});
@@ -101,17 +104,18 @@ try {
   await send('Runtime.enable');
   await media([{name: 'prefers-color-scheme', value: 'light'}]);
   await metrics(1040, 700, 1);
-  await navigate(base + 'src/desktop.ts?raw');
+  await navigate(base + 'design-blank');
 
   if(process.argv.includes('--network')){
     await evaluate(`(${fixture.toString()})('network')`);
     await waitFor(`document.querySelector('.rail-network')?.textContent.includes('下载2.0MB/s上传32KB/s')`, 'aggregate rates');
     await evaluate('window.__networkIdle = [100000000,20000000]');
     await waitFor(`document.querySelector('.rail-network')?.textContent.includes('下载0B/s上传0B/s')`, 'idle rates');
-    for(const [width,height] of [[1040,700],[800,600]]){
+    for(const [width,height] of [[1040,700],[800,600],[640,500]]){
       await metrics(width,height,1);
       await settle(50);
-      assert.equal(await evaluate(`(()=>{const rail=document.querySelector('.desk-rail');return rail.scrollWidth<=rail.clientWidth && rail.scrollHeight<=rail.clientHeight && rail.querySelectorAll('button').length===6})()`),true);
+      const nav=await evaluate(`(()=>{const rail=document.querySelector('.desk-rail');return {fits:rail.scrollWidth<=rail.clientWidth && rail.scrollHeight<=rail.clientHeight,labels:[...rail.querySelectorAll('button')].map(b=>b.ariaLabel)}})()`);
+      assert.deepEqual(nav,{fits:true,labels:['工作台','搜索','下载中心','媒体库','我的收藏','观看历史','设置']},`navigation at ${width}x${height}`);
     }
     assert.deepEqual(exceptions,[]);
     console.log('PASS navigation aggregate download/upload, idle reset, rail layout');
@@ -430,7 +434,7 @@ try {
   console.log('PASS simulated first run: proxy failure, address invalidation, code retry, 2FA, saved account, 50 GB boundary and 25 GB headroom');
 
   // ---------- 主题持久化：新文档仅加载 theme.ts ----------
-  await navigate(base + 'src/desktop.ts?raw');
+  await navigate(base + 'design-blank');
   const persisted = await evaluate(`(async()=>{const theme=await import('/src/theme.ts'); const resolved=theme.initTheme(); return {theme:document.documentElement.dataset.theme,preference:document.documentElement.dataset.themePreference,resolved,stored:localStorage.getItem('tgd.theme'),scheme:document.documentElement.style.colorScheme}})()`);
   assert.equal(persisted.theme, 'dark');
   assert.equal(persisted.preference, 'dark');

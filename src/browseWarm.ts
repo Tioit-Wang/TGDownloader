@@ -13,7 +13,7 @@ let inFlight=false;
 
 export function warmGroups(plan:ReturnType<typeof warmPlan>,groups:Group[],selected:string[],user:string,root:string,proxy:string){
  const workspace=JSON.stringify([user,root]);
- const peers=groups.filter(g=>g.protected===false&&g.id&&!selected.includes(g.id)&&!plan.seen.has(g.id)).map(g=>g.id);
+ const peers=groups.filter(g=>typeof g.protected==='boolean'&&g.id&&!selected.includes(g.id)&&!plan.seen.has(g.id)).map(g=>g.id);
  let live=true,quietAt=Date.now()+3000,index=0;
  const interrupt=()=>{quietAt=Date.now()+3000};
  const events=['pointerdown','keydown','scroll','wheel','visibilitychange','media-activity'];

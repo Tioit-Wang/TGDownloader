@@ -6,7 +6,8 @@ fn subscription_start_remote_outcomes_and_yield() {
         ("deleted", "skipped"), ("wrong", "cooldown"), ("unknown", "cooldown"),
         ("network", "cooldown"), ("flood_wait", "cooldown"),
         ("channel_private", "paused"), ("content_protected", "paused"),
-        ("chatBlocked", "paused"), ("itemBlocked", "paused"), ("missingFlag", "cooldown"),
+        ("chatProtected", "completed"), ("itemProtected", "completed"),
+        ("legacyProtected", "paused"), ("expiring", "paused"), ("missingFlag", "cooldown"),
         ("yield", "waiting"), ("present", "completed"),
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -46,10 +47,10 @@ fn subscription_start_remote_outcomes_and_yield() {
         let (state,reason):(String,Option<String>)=db.call(|c|Ok(c.query_row("SELECT state,reason FROM tasks WHERE origin='subscription'",[],|r|Ok((r.get(0)?,r.get(1)?)))?)).unwrap();
         assert_eq!(state,expected,"{mode}: {reason:?}");
         let permission:String=db.call(|c|Ok(c.query_row("SELECT permission FROM tracked_groups WHERE peer=-10",[],|r|r.get(0))?)).unwrap();
-        assert_eq!(permission,match mode {"channel_private"=>"lost","chatBlocked"=>"restricted",_=>"allowed"},"{mode}");
+        assert_eq!(permission,if mode=="channel_private" {"lost"} else {"allowed"},"{mode}");
         assert_eq!(reason.as_deref()==Some(remote::DELETED),mode=="deleted");
         assert_eq!(db.cooling(1).unwrap(),mode=="flood_wait");
-        assert_eq!(db.quota(1,None).unwrap()["today"],if mode=="present" {3}else{0},"{mode}");
+        assert_eq!(db.quota(1,None).unwrap()["today"],if expected=="completed" {3}else{0},"{mode}");
         assert_eq!(std::fs::read(path).unwrap(),b"222");
         assert_eq!(subscriptions::stage(&db,1,raw.clone()).unwrap(),0);
         if mode!="yield" {assert!(db.claim_scoped(1,raw,true).unwrap().is_none());}

@@ -55,7 +55,7 @@ pub async fn source<'a>(
     let e::Message::Message(raw) = &message.raw else {
         return Err("not_video");
     };
-    if raw.noforwards || raw.ttl_period.is_some() {
+    if raw.ttl_period.is_some() {
         return Err("content_protected");
     }
     let raw_media = raw.media.as_ref().ok_or("not_video")?;

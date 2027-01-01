@@ -13,7 +13,8 @@ const work=mkdtempSync(join(process.env.PI_SCRATCH_DIR,'cover-')),profile=join(w
 const entry='/scripts/cover-fixture.mjs';
 const source=`import {createElement as h} from 'react';
 import {createRoot} from 'react-dom/client';
-import Cover,{cache,coverKey,warmCover,coversIdle} from '/src/Cover.tsx';
+import Cover,{cache,coverKey,warmCover,coversIdle,comparisonBatch} from '/src/Cover.tsx';
+import {useComparisonCovers} from '/src/useComparisonCovers.ts';
 import {MediaContext} from '/src/mediaContext.ts';
 import {configurePreviewStore} from '/src/previewStore.ts';
 import {remember,snapshot} from '/src/browseCache.ts';
@@ -29,6 +30,8 @@ function send(method,params={}){
 }
 try{
  server=await createServer({configFile:false,envFile:false,cacheDir:join(work,'vite'),logLevel:'silent',
+  resolve:{dedupe:['react','react-dom']},
+  optimizeDeps:{include:['react','react-dom/client','react/jsx-runtime','react/jsx-dev-runtime','@tauri-apps/api/core']},
   plugins:[{name:'fixture',resolveId(id){if(id===entry)return id},load(id){if(id===entry)return source},
    transformIndexHtml(html){return html.replace('/src/main.tsx',entry)}}],
   server:{host:'127.0.0.1',port:0,hmr:false,watch:null,headers:{'Content-Security-Policy':"default-src 'self'; img-src data: blob:; style-src 'self' 'unsafe-inline'"}}});
@@ -154,6 +157,40 @@ async function exercise(reload){
   hold='preview_cache';release=undefined;await show({...row,message_id:39},true);await until(()=>release,'stale warning');
   const count=warnings.length;await show({...row,message_id:40},true);rejectHeld('旧目录不可用');await sleep(80);
   check(warnings.length===count&&!img().title,'late cache failure not reported');
+  const grid=(r,n=1)=>app.render(h(MediaContext.Provider,{value:{scope,proxy:''}},
+   ...Array.from({length:n},(_,i)=>h('div',{key:i,style:{width:240,height:150}},h(Cover,{row:r,ahead:800})))));
+  const compare=(r,local=false)=>comparisonBatch(scope,'',[r],local,new AbortController().signal,()=>{});
+  const quality={...row,message_id:42},start=remote(),latest=()=>calls.filter(c=>c.cmd==='media_covers').at(-1);
+  grid(quality,2);await until(()=>document.querySelectorAll('#root img[src]').length===2,'shared thumbnails');
+  check(remote()===start+1&&latest().small&&latest().choices.length===1,'two mounted grid consumers share one small request');
+  const smallKey=calls.filter(c=>c.cmd==='preview_cache'&&c.value).at(-1).key.resource;
+  check(!(await compare(quality,true))[0]&&smallKey!==coverKey(scope,quality),'small document cache cannot satisfy comparison');
+  check((await compare(quality))[0]===jpeg&&latest().comparison&&!latest().small&&remote()===start+2,'HD comparison fetch uses separate key');
+  app.render(null);await until(()=>!img(),'hide small cards');
+  sessionStorage.removeItem(JSON.stringify([account,{...first.key,resource:smallKey}]));
+  grid(quality);await until(ready,'HD reused in grid');
+  check(remote()===start+2,'grid reuses HD cache without network');
+  const shared={...row,message_id:43};hold='media_covers';release=undefined;
+  const high=compare(shared);await until(()=>release,'comparison in flight');
+  grid(shared);await sleep(120);check(remote()===start+3,'grid adopts in-flight HD comparison');
+  release([bytes]);await high;await until(ready,'shared HD decoded');
+  const late={...row,message_id:44};hold='media_covers';release=undefined;
+  grid(late);await until(()=>release,'grid in flight');grid(late,2);await sleep(100);
+  release([bytes]);await until(()=>document.querySelectorAll('#root img[src]').length===2&&coversIdle(),'late duplicate joined');
+  check(remote()===start+4,'late-mounted duplicate does not dispatch again after first batch');
+  app.render(null);await until(()=>!img(),'hide shared card');
+  clean();clean=configurePreviewStore({account,root,visit:'first-visit'});
+  check(!(await compare(quality,true))[0],'new visit cannot read an earlier access scope');
+  await compare(quality);clean();clean=configurePreviewStore({account,root,visit:'other-visit'});
+  check(!(await compare(quality,true))[0]&&latest().visit==='first-visit','distinct visit keys and request authorization');
+  const items=Array.from({length:65},(_,i)=>({key:String(i),previewable:true,row:{...row,message_id:100+i,media_id:'document:'+(100+i)}}));
+  let status;
+  function Scan(){status=useComparisonCovers(items,false).progress;return null}
+  const beforeScan=remote();
+  app.render(h(MediaContext.Provider,{value:{scope,proxy:''}},h(Scan)));
+  await until(()=>status?.phase==='done','65 comparisons');
+  const scan=calls.filter(c=>c.cmd==='media_covers').slice(beforeScan);
+  check(status.downloaded===65&&scan.every(c=>c.comparison&&!c.small&&c.visit==='other-visit')&&scan.map(c=>c.choices.length).join()==='32,32,1','65 comparison misses submitted in 32,32,1 batches');
   app.render(null);await until(()=>!img(),'unmount');clean();
   const before=calls.length;
   await warmCover(scope,'',{...row,message_id:41},()=>true,()=>true);

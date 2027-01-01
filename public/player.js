@@ -6,6 +6,13 @@ const $ = selector => document.querySelector(selector);
 let video = $('video'), gen = -1, dragging = false;
 let heartbeat, pendingSeek, seekId = 0;
 let surface, nativeFrame;
+let pausedByUser = false;
+let renderChrome;
+window.connectPlayer = render => {
+  renderChrome = render;
+  post('ready');
+  return post;
+};
 window.addEventListener('pagehide', () => surface?.dispose());
 function bufferedAhead() {
   if (nativeFrame) return dragging || nativeFrame.waiting ? 0 : Math.max(0,nativeFrame.bufferedUntil-nativeFrame.position);
@@ -19,7 +26,8 @@ function bufferedAhead() {
   } catch { /* Source detached during sampling. */ }
   return 0;
 }
-const post = (type, value) => channel.postMessage({type, value, gen, seekId, time:nativeFrame?.position ?? video.currentTime,
+const post = (type, value, revision) => channel.postMessage({type, value, revision, gen, seekId, time:nativeFrame?.position ?? video.currentTime,
+  adaptive:nativeFrame?.adaptive,
   buffered:type === 'playing' || type === 'buffer' ? bufferedAhead() : 0,
   duration:nativeFrame?.duration ?? video.duration, rate:video.playbackRate, at:performance.now()});
 function paintSeek() {
@@ -57,6 +65,11 @@ function reset() {
   video = next;
   $('img').removeAttribute('src');
 }
+function playVideo(el) {
+  el.play().catch(error => {
+    if (video === el && !pausedByUser && error.name !== 'AbortError') post('error');
+  });
+}
 function prefs(s) {
   if (surface) {
     if (s.volume !== video.volume) surface.control('volume',s.volume);
@@ -66,17 +79,25 @@ function prefs(s) {
   video.volume = s.volume;
   video.muted = s.muted;
   video.playbackRate = s.speed;
-  $('#volume').value = s.volume;
-  $('#rate').value = s.speed;
-  $('[data-action=mute]').ariaPressed = String(s.muted);
 }
 channel.onmessage = ({data:s}) => {
   if (s.stop) { reset(); document.body.replaceChildren(); channel.close(); return; }
-  if ('pinned' in s) $('[data-action=pin]').ariaPressed = String(s.pinned);
+  if ('pause' in s) {
+    if (s.gen !== gen) return;
+    pausedByUser = s.pause;
+    if (surface) surface.control('pause', Number(pausedByUser));
+    else if (pausedByUser) video.pause();
+    else if (video.readyState) playVideo(video);
+    return;
+  }
+  if ('measure' in s) { if (s.gen === gen) surface?.measure(s.measure); return; }
+  if (s.skipBuffer) { if (s.gen === gen && nativeFrame?.adaptive?.enhanced) surface?.control('skipBuffer',1); return; }
+  if ('pinned' in s || 'playlist' in s || 'title' in s) renderChrome(s);
   if (s.reset) { reset(); gen = -1; }
   if ('title' in s) {
-    $('strong').textContent = s.title;
-    $('[data-action=toggle]').textContent = s.paused ? '播放' : '暂停';
+    const stage = $('main');
+    stage.dataset.sideways = String(!!(s.turn % 2));
+    stage.style.setProperty('--orientation', `scaleX(${s.mirror ? -1 : 1}) rotate(${(s.turn || 0) * 90}deg)`);
     $('output').textContent = s.note;
     $('#seek').max = s.duration;
     $('#seek').disabled = !s.duration;
@@ -105,6 +126,7 @@ channel.onmessage = ({data:s}) => {
   if (!s.src) return;
   reset();
   gen = s.gen;
+  pausedByUser = !!s.paused;
   seekId = 0;
   const el = video;
   // TimeRanges can change well before the throttled progress event.
@@ -129,6 +151,7 @@ channel.onmessage = ({data:s}) => {
   for (const name of ['playing','seeking','waiting','ended','error','pause','timeupdate']) {
     el.addEventListener(name, () => {
       if (el !== video) return;
+      if (name === 'pause' && (pausedByUser || !el.paused)) { clearInterval(heartbeat); return; }
       if (name !== 'timeupdate') clearInterval(heartbeat);
       if (name === 'playing') {
         if (el.paused || el.seeking) return;
@@ -145,7 +168,8 @@ channel.onmessage = ({data:s}) => {
     if (el !== video) return;
     const start = pendingSeek ?? s.start;
     if (start > 0) el.currentTime = start;
-    el.play().catch(() => { if (video === el) post('error'); });
+    post('frameReady');
+    if (!pausedByUser) playVideo(el);
   };
   prefs(s);
   const fallback = () => {
@@ -158,14 +182,21 @@ channel.onmessage = ({data:s}) => {
   let last = 0;
   try {
     surface = window.tgdMpv.open($('canvas'), {
-      id:s.id,start:s.start,volume:s.volume,muted:s.muted,speed:s.speed,paused:false,
+      id:s.id,start:s.start,volume:s.volume,muted:s.muted,speed:s.speed,paused:pausedByUser,
+      remote:s.remote,bytes:s.bytes,bitrate:s.bitrate,level:s.level,throughput:s.throughput,
     }, state => {
       if (el !== video) return;
-      const resumed = !nativeFrame || nativeFrame.waiting;
+      const resumed = !nativeFrame || nativeFrame.waiting || nativeFrame.paused;
       nativeFrame = state;
       paintSeek();
       if (state.ended) { post('ended'); surface?.dispose(); return; }
-      if (state.waiting) { if (!resumed || state.first) post('waiting'); return; }
+      if (state.first) post('frameReady');
+      if (state.paused || pausedByUser) return;
+      if (state.waiting) {
+        if (!resumed || state.first) post('waiting');
+        else if (state.adaptive) post('recovery');
+        return;
+      }
       if (dragging) return;
       if (resumed || performance.now()-last > 900) {
         post(resumed ? 'playing' : 'buffer');
@@ -175,20 +206,13 @@ channel.onmessage = ({data:s}) => {
     }, fallback);
   } catch { fallback(); }
 };
-for (const b of document.querySelectorAll('button')) b.onclick = () => post(b.dataset.action);
-for (const id of ['seek','rate','volume']) $('#' + id).onchange = e => { dragging = false; post(id, Number(e.target.value)); };
+$('#seek').onchange = e => { dragging = false; post('seek', Number(e.target.value)); };
 $('#seek').oninput = () => {
   if (!dragging) post('seeking');
   dragging = true;
   paintSeek();
 };
 $('#seek').onblur = () => { dragging = false; paintSeek(); };
-$('main').onclick = () => post('toggle');
-window.onkeydown = e => {
-  if (e.target.closest('button,input,select')) return;
-  if (e.key === ' ') post('toggle');
-  if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') post(e.key === 'ArrowLeft' ? 'prev' : 'next');
-  if (e.key === 'j' || e.key === 'l') post('seek', (nativeFrame?.position ?? video.currentTime) + (e.key === 'j' ? -10 : 10));
-  if (e.key === 'Escape') post('dock');
+$('main').onclick = e => {
+  if (!e.target.closest('button') && ['video','audio'].includes(document.body.dataset.kind)) post('toggle');
 };
-post('ready');

@@ -69,6 +69,8 @@ pub(crate) struct Permit<'a> {
     id: u64,
     started: Instant,
     sample: Option<Option<u64>>,
+    cover_epoch: u64,
+    transfer_elapsed: Option<Duration>,
     cancelled: Arc<AtomicBool>,
     work: Work,
     idle_scope: Option<(i64, i64)>,
@@ -102,6 +104,12 @@ impl Permit<'_> {
             }
         }
         self.current(check)
+    }
+    pub(crate) fn begin_transfer(&mut self) {
+        self.started = Instant::now();
+    }
+    pub(crate) fn end_transfer(&mut self) {
+        self.transfer_elapsed = Some(self.started.elapsed());
     }
     pub(crate) fn success(&mut self, bytes: u64) {
         self.sample = Some(Some(bytes));
@@ -137,6 +145,12 @@ impl Drop for Permit<'_> {
             }
             if !ended.cancelled.load(Ordering::Acquire) {
                 match self.sample {
+                    Some(sample) if self.work == Work::PreparedCover => {
+                        if self.cover_epoch == d.cover_epoch {
+                            let elapsed = self.transfer_elapsed.unwrap_or_else(|| self.started.elapsed());
+                            d.sample_cover(sample, elapsed);
+                        }
+                    }
                     Some(Some(bytes)) => d.sample(bytes, self.started.elapsed()),
                     Some(None) => d.slow(),
                     None => (),
@@ -195,6 +209,8 @@ fn acquire(
         id,
         started: Instant::now(),
         sample: None,
+        cover_epoch: d.cover_epoch,
+        transfer_elapsed: None,
         cancelled,
         work: request.work,
         idle_scope,

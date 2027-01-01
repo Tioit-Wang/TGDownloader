@@ -14,7 +14,8 @@ fn setup() -> (tempfile::TempDir, Store, i64) {
     let generation = db.tracking(1).unwrap().generation;
     let ids = [-7, -8, -9, -10];
     let mut dialogs = ids.map(sample).to_vec();
-    dialogs[3]["protected"] = json!(true);
+    dialogs[2]["protected"] = json!(true);
+    dialogs[3]["protected"] = Value::Null;
     let results = db
         .add_checked(1, generation, ids.map(|i| i.to_string()).to_vec(), dialogs)
         .unwrap();
@@ -24,7 +25,7 @@ fn setup() -> (tempfile::TempDir, Store, i64) {
             Status::Added,
             Status::Added,
             Status::Added,
-            Status::Restricted
+            Status::Unavailable
         ]
     );
     for i in &ids[..3] {
@@ -126,7 +127,7 @@ fn a3_drag_pinned_and_both_restores_keep_order_files_and_preferences() {
         assert!(db.catalog_progress(ticket).is_err());
         assert!(db.tracking(1).unwrap().groups.last().unwrap().removed);
         let mut denied = sample(-9);
-        denied["protected"] = json!(true);
+        denied["protected"] = Value::Null;
         assert!(
             db.manage_tracking(
                 1,

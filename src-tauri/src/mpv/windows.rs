@@ -2,6 +2,8 @@
 //! process lifetime. A Client owns all callback lifetimes until terminate_destroy.
 use super::{Arc, AtomicBool, Ordering, Session, Settings};
 mod render;
+#[cfg(test)]
+mod throttled;
 use std::{
     ffi::{CString, c_char, c_void},
     os::windows::ffi::OsStrExt,
@@ -206,6 +208,19 @@ fn run(source: Arc<Source>, s: Settings, player: &Session) -> Result<()> {
     ] {
         option(k, v)?;
     }
+    if s.remote {
+        // Our custom protocol is seekable and not classified as a network URL by mpv.
+        option("cache", "yes")?;
+        option("cache-secs", "0")?;
+        option("cache-pause", "yes")?;
+        option("cache-pause-initial", "no")?;
+        option(
+            "demuxer-readahead-secs",
+            &(10. * s.speed.max(1.)).to_string(),
+        )?;
+        option("demuxer-max-bytes", "16MiB")?;
+        option("cache-pause-wait", &(1.5 * s.speed.max(1.)).to_string())?;
+    }
     option("start", &format!("{:.3}", s.start))?;
     option("volume", &(s.volume * 100.).to_string())?;
     option("mute", if s.muted { "yes" } else { "no" })?;
@@ -221,7 +236,7 @@ fn run(source: Arc<Source>, s: Settings, player: &Session) -> Result<()> {
             open,
         ))?;
     }
-    render::play(api, handle, player)
+    render::play(api, handle, player, s.remote)
 }
 
 pub(super) fn play(
@@ -317,6 +332,7 @@ mod tests {
             muted: true,
             speed: 1.,
             paused: true,
+            remote: false,
         };
         let worker = player.clone();
         let thread = std::thread::spawn(move || run(source, s, &worker));

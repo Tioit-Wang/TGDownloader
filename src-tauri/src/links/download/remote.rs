@@ -34,9 +34,7 @@ pub(super) fn validate(worker: &mut Worker, db: &Store, job: &Job) -> Result<()>
         match entry["state"].as_str() {
             Some("deleted") if entry.get("message").is_none() => Err(DELETED),
             Some("present") if msg["id"] == message && msg["chat"]["id"] == peer => {
-                if msg["chat"]["protected"] == true { return Err("会话禁止保存") }
-                if msg["protected"] == true { return Err("消息禁止保存") }
-                if msg["protected"] != false || msg["chat"]["protected"] != false { return Err(NETWORK) }
+                check_message(msg)?;
                 paths::validate(row, msg)
             }
             _ => Err(NETWORK),
@@ -44,8 +42,7 @@ pub(super) fn validate(worker: &mut Worker, db: &Store, job: &Job) -> Result<()>
     })();
     let evidence = match result {
         Err(DENIED) => Evidence::Lost,
-        Err("会话禁止保存") => Evidence::Restricted,
-        Err(NETWORK | PLATFORM_WAIT | "资源访问待核验" | crate::workspace::EXPIRED) => Evidence::Unavailable,
+        Err(NETWORK | PLATFORM_WAIT | EXPIRY_UNKNOWN | "资源访问待核验" | crate::workspace::EXPIRED) => Evidence::Unavailable,
         _ => Evidence::Allowed,
     };
     let finished = ticket.finish(db, evidence);

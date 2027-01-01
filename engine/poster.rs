@@ -1,5 +1,5 @@
 //! Inline posters from the stripped thumbnails already present in messages.
-//! No network request, no cache and no bytes from protected content.
+//! No network request, no cache and no bytes from expiring content.
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use grammers_client::{media::PhotoSize, tl::enums as e};
 

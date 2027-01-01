@@ -6,6 +6,7 @@ import {tmpdir} from 'node:os';
 import assert from 'node:assert/strict';
 import injectPlayback from './engine-playback.mjs';
 import injectHints from './engine-hints.mjs';
+import injectCoverBatch from './engine-cover-batch.mjs';
 const work=mkdtempSync(join(tmpdir(),'tgd-engine-'));
 const args=process.argv.slice(2);
 const release=args.includes('--release');
@@ -142,8 +143,13 @@ fn retryable(error: &str) -> bool {`],
                 Some(item) => item.map_err(|_| "dialog_buffer")?,
                 None => self.pool.control_rpc(|| dialogs.next()).await.map_err(control_error)?,
             };`]]);
-  // Match the engine's no-forward / expiring message policy before showing a selectable row.
-  modify('src/user/dto.rs', [['result.protected |= m.noforwards;', 'result.protected |= m.noforwards || m.ttl_period.is_some();']]);
+  // Keep upstream forwarding metadata intact. Expiry is a separate read constraint.
+  modify('src/user/dto.rs', [['result.protected |= m.noforwards;', `result.protected |= m.noforwards;
+            result.expiring = m.ttl_period.is_some() || match m.media.as_ref() {
+                Some(e::MessageMedia::Photo(p)) => p.ttl_seconds.is_some(),
+                Some(e::MessageMedia::Document(d)) => d.ttl_seconds.is_some(),
+                _ => false,
+            };`]]);
   copyFileSync(new URL('../engine/dialogs.rs',import.meta.url),join(build,'src/user/dialogs.rs'));
   copyFileSync(new URL('../engine/pace.rs',import.meta.url),join(build,'src/ipc/pace.rs'));
   copyFileSync(new URL('../engine/poster.rs',import.meta.url),join(build,'src/user/poster.rs'));
@@ -236,7 +242,7 @@ fn retryable(error: &str) -> bool {`],
             },`]]);
   modify('src/ipc/download.rs', [
     ['telegram::Source::from_peer(user.client, pool, d.reference, item.message_id).await?', 'telegram::Source::for_media(user.client, pool, d.reference, item.message_id, &item.media_id, item.size).await?'],
-    [`        if d.chat.id != item.peer {\n            return Err("wrong_peer");\n        }`, `        if d.chat.id != item.peer {\n            return Err("wrong_peer");\n        }\n        if d.chat.protected {\n            return Err("content_protected");\n        }`]]);
+  ]);
   // Keep the old flat download command. Bound downloads never adopt an
   // existing target, even if a legacy checksum would have allowed a skip.
   copyFileSync(new URL('../engine/download_proof.rs',import.meta.url),join(build,'src/ipc/download/proof.rs'));
@@ -341,7 +347,10 @@ mod poster;`],
     CatalogReview { peer: String, ids: Vec<i32> },
     CatalogCounts { peer: String },
     VideoPart { peer: String, message_id: i32, media_id: String, size: u64, offset: u64, #[serde(default)] sequential: bool },
-    MediaCover { peer: String, message_id: i32, media_id: String, size: u64, #[serde(default)] photo: Option<tdl_rust::telegram::photo::Request> },`],
+    CoverBatch { peer: String, ids: Vec<i32> },
+    MediaCover { peer: String, message_id: i32, media_id: String, size: u64,
+        #[serde(default)] photo: Option<tdl_rust::telegram::photo::Request>,
+        #[serde(default)] batch: Option<u64>, #[serde(default)] small: bool },`],
     ['Query::Identity => json!(user.me.chat),',`Query::Identity => {
                 use base64::Engine;
                 let mut me = json!(user.me.chat);
@@ -350,13 +359,13 @@ mod poster;`],
             },
             Query::Dialogs { cursor, limit } => user.dialogs(cursor.as_deref(), limit).await?,`]]);
   modify('src/user/dto.rs', [
-    [`    pub media: Option<Media>,\n}`, `    pub media: Option<Media>,\n    #[serde(skip_serializing_if = "Option::is_none")]\n    pub poster: Option<String>,\n}`],
-    [`            media: None,\n        };`, `            media: None,\n            poster: None,\n        };`],
+    [`    pub media: Option<Media>,\n}`, `    pub media: Option<Media>,\n    pub expiring: bool,\n    #[serde(skip_serializing_if = "Option::is_none")]\n    pub poster: Option<String>,\n}`],
+    [`            media: None,\n        };`, `            media: None,\n            expiring: false,\n            poster: None,\n        };`],
     [`    pub title: Option<String>,\n    pub performer: Option<String>,\n}`, `    pub title: Option<String>,\n    pub performer: Option<String>,\n    #[serde(skip)]\n    pub source_kind: &'static str,\n    pub variants: Vec<crate::telegram::selection::Variant>,\n}`],
     [`                    title: None,\n                    performer: None,\n                })`, `                    title: None,\n                    performer: None,\n                    source_kind: "photo",\n                    variants: crate::telegram::selection::variants(raw),\n                })`],
     [`                    title: None,\n                    performer: None,\n                };`, `                    title: None,\n                    performer: None,\n                    source_kind: "document",\n                    variants: crate::telegram::selection::variants(raw),\n                };`],
     [`                if let Some(kind) = special {\n                    info.kind = kind;\n                }\n                Some(info)`, `                if let Some(kind) = special {\n                    info.kind = kind;\n                }\n                info.source_kind = info.kind;\n                info.kind = crate::telegram::selection::kind(info.kind, &info.mime);\n                Some(info)`],
-    [`            if let Some(raw) = m.media.as_ref() {\n                result.media = Media::from_tl(raw);\n                result.unsupported = result\n                    .media\n                    .as_ref()\n                    .is_none_or(|m| matches!(m.kind, "animation" | "sticker"))\n                    && !matches!(raw, e::MessageMedia::Empty | e::MessageMedia::WebPage(_));\n            }`, `            if let Some(raw) = m.media.as_ref() {\n                result.media = Media::from_tl(raw);\n                result.unsupported = (result.media.is_none()\n                    || crate::telegram::selection::unsupported(raw))\n                    && !matches!(raw, e::MessageMedia::Empty | e::MessageMedia::WebPage(_));\n            }\n            if !result.protected && m.ttl_period.is_none() {\n                result.poster = super::poster::poster(m.media.as_ref());\n            }`],
+    [`            if let Some(raw) = m.media.as_ref() {\n                result.media = Media::from_tl(raw);\n                result.unsupported = result\n                    .media\n                    .as_ref()\n                    .is_none_or(|m| matches!(m.kind, "animation" | "sticker"))\n                    && !matches!(raw, e::MessageMedia::Empty | e::MessageMedia::WebPage(_));\n            }`, `            if let Some(raw) = m.media.as_ref() {\n                result.media = Media::from_tl(raw);\n                result.unsupported = (result.media.is_none()\n                    || crate::telegram::selection::unsupported(raw))\n                    && !matches!(raw, e::MessageMedia::Empty | e::MessageMedia::WebPage(_));\n            }\n            if !result.expiring {\n                result.poster = super::poster::poster(m.media.as_ref());\n            }`],
   ]);
   modify('src/user/delivery.rs', [
     ['if !dest.permissions.media.contains(&meta.kind) {', 'if !dest.permissions.media.contains(&meta.source_kind) {'],
@@ -366,7 +375,7 @@ mod poster;`],
     ['mod desktop;', `mod desktop;\npub mod cover;\npub mod photo;\npub mod selection;\npub mod video;`],
     [`use grammers_client::{\n    Client, InvocationError,\n    media::{Downloadable, Media},\n    tl,\n};`, `use grammers_client::{Client, InvocationError, tl};`],
     [`async fn resolve(\n    client: &Client,\n    pool: &FilePool,\n    peer: PeerRef,\n    message_id: i32,\n) -> Result<(String, u64, Reference)> {`, `async fn resolve(\n    client: &Client,\n    pool: &FilePool,\n    peer: PeerRef,\n    message_id: i32,\n    want: Option<(&str, u64)>,\n) -> Result<(String, u64, Reference)> {`],
-    [`    let media = message.media().ok_or("no_media")?;\n    let size = media.size().filter(|n| *n > 0).ok_or("unknown_size")? as u64;\n    let id = match &media {\n        Media::Photo(p) => format!("photo:{}", p.id()),\n        Media::Document(d) => format!("document:{}", d.id()),\n        Media::Sticker(s) => format!("document:{}", s.document.id()),\n        _ => return Err("unsupported_media"),\n    };\n    Ok((\n        id,\n        size,\n        Reference {\n            location: media.to_raw_input_location().ok_or("no_location")?,\n            dc: media.dc_id().ok_or("no_dc")?,\n            revision: 0,\n        },\n    ))`, `    let tl::enums::Message::Message(raw) = &message.raw else {\n        return Err("unsupported_media");\n    };\n    if raw.noforwards || raw.ttl_period.is_some() {\n        return Err("content_protected");\n    }\n    let media = raw.media.as_ref().ok_or("no_media")?;\n    let selected = selection::resolve(media, want)?;\n    Ok((\n        selected.identity,\n        selected.size,\n        Reference {\n            location: selected.location,\n            dc: selected.dc,\n            revision: 0,\n        },\n    ))`],
+    [`    let media = message.media().ok_or("no_media")?;\n    let size = media.size().filter(|n| *n > 0).ok_or("unknown_size")? as u64;\n    let id = match &media {\n        Media::Photo(p) => format!("photo:{}", p.id()),\n        Media::Document(d) => format!("document:{}", d.id()),\n        Media::Sticker(s) => format!("document:{}", s.document.id()),\n        _ => return Err("unsupported_media"),\n    };\n    Ok((\n        id,\n        size,\n        Reference {\n            location: media.to_raw_input_location().ok_or("no_location")?,\n            dc: media.dc_id().ok_or("no_dc")?,\n            revision: 0,\n        },\n    ))`, `    let tl::enums::Message::Message(raw) = &message.raw else {\n        return Err("unsupported_media");\n    };\n    if raw.ttl_period.is_some() {\n        return Err("content_protected");\n    }\n    let media = raw.media.as_ref().ok_or("no_media")?;\n    let selected = selection::resolve(media, want)?;\n    Ok((\n        selected.identity,\n        selected.size,\n        Reference {\n            location: selected.location,\n            dc: selected.dc,\n            revision: 0,\n        },\n    ))`],
     [`    pub async fn from_peer(\n        client: &'a Client,\n        pool: &'a FilePool,\n        peer: PeerRef,\n        message_id: i32,\n    ) -> Result<Self> {\n        let resolved = pool\n            .control_timeout(\n                Duration::from_secs(60),\n                resolve(client, pool, peer, message_id),\n            )\n            .await\n            .map_err(|e| e.stage("resolve_timeout"))??;\n        Ok(Self::build(client, pool, peer, message_id, resolved))\n    }`, `    pub async fn from_peer(\n        client: &'a Client,\n        pool: &'a FilePool,\n        peer: PeerRef,\n        message_id: i32,\n    ) -> Result<Self> {\n        Self::lookup(client, pool, peer, message_id, None).await\n    }\n\n    pub async fn for_media(\n        client: &'a Client,\n        pool: &'a FilePool,\n        peer: PeerRef,\n        message_id: i32,\n        media_id: &str,\n        size: u64,\n    ) -> Result<Self> {\n        Self::lookup(client, pool, peer, message_id, Some((media_id, size))).await\n    }\n\n    async fn lookup(\n        client: &'a Client,\n        pool: &'a FilePool,\n        peer: PeerRef,\n        message_id: i32,\n        want: Option<(&str, u64)>,\n    ) -> Result<Self> {\n        let resolved = pool\n            .control_timeout(\n                Duration::from_secs(60),\n                resolve(client, pool, peer, message_id, want),\n            )\n            .await\n            .map_err(|e| e.stage("resolve_timeout"))??;\n        Ok(Self::build(client, pool, peer, message_id, resolved))\n    }`],
     [`    async fn refresh(&self, generation: u32) -> Result<()> {\n        self.refresh_with(\n            generation,\n            resolve(self.client, self.pool, self.peer, self.message_id),\n        )\n        .await\n    }`, `    async fn refresh(&self, generation: u32) -> Result<()> {\n        let want = (self.identity.clone(), self.size);\n        self.refresh_with(\n            generation,\n            resolve(\n                self.client,\n                self.pool,\n                self.peer,\n                self.message_id,\n                Some((&want.0, want.1)),\n            ),\n        )\n        .await\n    }`],
   ]);
@@ -380,7 +389,14 @@ mod poster;`],
   modify('src/ipc/mod.rs', [
     ['async fn read(&self, query: Query) -> Result<Value> {', 'async fn read(&self, id: u64, query: Query) -> Result<Value> {'],
     ['result=self.read(q)=>result,', 'result=self.read(id, q)=>result,'],
-    [`            Query::Dialogs { cursor, limit } => user.dialogs(cursor.as_deref(), limit).await?,`, `            Query::Dialogs { cursor, limit } => user.dialogs(cursor.as_deref(), limit).await?,\n            Query::VideoPart { peer, message_id, media_id, size, offset, sequential } => {\n                tokio::time::timeout(Duration::from_secs(34), video_part::read(self, id, &peer, message_id, &media_id, size, offset, sequential)).await.map_err(|_| "rpc_timeout")??\n            }\n            Query::MediaCover { peer, message_id, media_id, size, photo } => {\n                media_cover::read(self, id, &peer, message_id, &media_id, size, photo).await?\n            }`],
+    [`            Query::Dialogs { cursor, limit } => user.dialogs(cursor.as_deref(), limit).await?,`, `            Query::Dialogs { cursor, limit } => user.dialogs(cursor.as_deref(), limit).await?,
+            Query::VideoPart { peer, message_id, media_id, size, offset, sequential } => {
+                tokio::time::timeout(Duration::from_secs(34), video_part::read(self, id, &peer, message_id, &media_id, size, offset, sequential)).await.map_err(|_| "rpc_timeout")??
+            }
+            Query::CoverBatch { peer, ids } => user.cover_batch(id, &peer, &ids).await?,
+            Query::MediaCover { peer, message_id, media_id, size, photo, batch, small } => {
+                media_cover::read(self, id, &peer, message_id, &media_id, size, photo, batch, small).await?
+            }`],
   ]);
   modify('src/ipc/wire.rs', [['    "cleanup",', `    "cleanup",\n    "video_part",\n    "media_cover",\n    "photo_meter_v1",`]]);
   writeFileSync(join(build,'src/ipc/mod.rs'),`\n#[test]
@@ -455,6 +471,7 @@ fn desktop_command_contract() {
     assert!(serde_json::from_value::<Command>(json!({"method":"status"})).is_err());
 }\n`,{flag:'a'});
   injectMetadataMeter(modify,build);
+  injectCoverBatch(modify,build);
   const sender = 'third_party/grammers/grammers-mtsender/src';
   copyFileSync(new URL('../engine/network_meter.rs',import.meta.url),join(build,sender,'network_meter.rs'));
   modify(`${sender}/lib.rs`, [['mod sender_pool;', 'mod sender_pool;\npub mod network_meter;']]);

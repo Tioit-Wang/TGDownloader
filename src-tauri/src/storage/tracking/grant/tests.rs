@@ -45,8 +45,8 @@ fn rows(db: &Store) -> (i64, i64, i64, i64) {
     db.call(|c|Ok(c.query_row("SELECT (SELECT count(*) FROM tracking_grants), (SELECT count(*) FROM tracking_grant_scope), (SELECT count(*) FROM catalog_groups), (SELECT count(*) FROM catalog_replacement_policy)",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?)).unwrap()
 }
 #[test]
-fn latest_requires_one_unprotected_consistent_message_and_strict_request() {
-    let valid = json!({"items":[{"id":100,"chat":{"id":"-7","protected":false},"protected":false}],"next_cursor":100});
+fn latest_requires_one_consistent_message_and_strict_request() {
+    let valid = json!({"items":[{"id":100,"chat":{"id":"-7","protected":true},"protected":true,"expiring":false}],"next_cursor":100});
     assert_eq!(head("-7", valid.clone()), Ok(100));
     let mut first = valid.clone();
     first["items"][0]["id"] = json!(1);
@@ -58,8 +58,8 @@ fn latest_requires_one_unprotected_consistent_message_and_strict_request() {
         ("/items/0/id", json!(-1)),
         ("/items/0/id", json!(2147483648_i64)),
         ("/items/0/chat/id", json!("-8")),
-        ("/items/0/chat/protected", json!(true)),
-        ("/items/0/protected", json!(true)),
+        ("/items/0/chat/protected", Value::Null),
+        ("/items/0/protected", json!("false")),
         ("/items/0/protected", Value::Null),
         ("/next_cursor", json!(0)),
         ("/next_cursor", json!(101)),

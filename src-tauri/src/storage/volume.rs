@@ -111,13 +111,29 @@ fn identity(path: &Path) -> Result<String> {
 }
 
 fn probe(target: &Path) -> Result<(String, u64)> {
-    let dir = directory(target)?;
+    probe_space(target, |dir| fs2::available_space(dir).map_err(|_| UNKNOWN))
+}
+
+fn probe_space(
+    target: &Path,
+    mut available: impl FnMut(&Path) -> Result<u64>,
+) -> Result<(String, u64)> {
+    let mut dir = directory(target)?;
     let id = identity(&dir)?;
-    let free = fs2::available_space(&dir).map_err(|_| UNKNOWN)?;
-    if directory(target)? != dir || identity(&dir)? != id {
-        return Err(LOST);
+    // The engine can create the destination's missing parents while we sample.
+    // Each retry must descend on the same volume. Bound retries by path depth.
+    for _ in target.ancestors() {
+        let free = available(&dir)?;
+        let current = directory(target)?;
+        if !current.starts_with(&dir) || identity(&current)? != id {
+            return Err(LOST);
+        }
+        if current == dir {
+            return Ok((id, free));
+        }
+        dir = current;
     }
-    Ok((id, free))
+    Err(LOST)
 }
 
 use std::{

@@ -1,8 +1,11 @@
+import {BufferNotice} from './BufferNotice';
 /*
  * 全局非模态浮动播放器（软件内）：浮动 / 迷你 / 全屏，视频流式播放、图片缩放、混合列表、快捷键与切源。
  * 设计契约与交互说明见 FloatingPlayer.css 顶部注释与 docs 报告；仅依赖 desktop / serialized / queue / Cover / quality / mediaContext 的公开契约。
  */
-import {useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode} from 'react';
+import {useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent} from 'react';
+import {PlayerHeading, PlayerButtons, PlayerList, Icon, kindIcon, fmtTime, SPEEDS, MAX_ZOOM, MODES, MODE_LABEL,
+  type MediaKind, type OpenMenu, type PlayMode, type ChromeState} from './PlayerChrome';
 import {useLayoutEffect} from 'react';
 import {nativePlayer, type PlayerEvent} from './nativePlayer';
 import {attemptId,monitor,trace} from './mediaTrace';
@@ -47,11 +50,8 @@ type PlayerRow = Row & {
   duration?: number | null;
   kind?: string | null;
 };
-type MediaKind = 'video' | 'image' | 'audio' | 'other';
 type MediaInfo = {kind: MediaKind; note?: string};
 type Phase = 'idle' | 'opening' | 'ready' | 'error';
-type PlayMode = 'single' | 'order' | 'repeat-one' | 'loop' | 'shuffle';
-type OpenMenu = 'quality' | 'speed' | 'mode' | null;
 type Mode = 'float' | 'mini' | 'full';
 type Session = {
   rect: Rect | null;
@@ -63,18 +63,8 @@ type Session = {
   list: boolean;
 };
 
-const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2];
 const SLIDESHOW_MS = 4200;
 const OPEN_TIMEOUT_MS = 30000;
-const MAX_ZOOM = 8;
-const MODES: {id: PlayMode; label: string; hint: string}[] = [
-  {id: 'single', label: '单播', hint: '只播放当前项，结束后停止'},
-  {id: 'order', label: '顺序', hint: '依次播放，到末尾停止'},
-  {id: 'repeat-one', label: '单循环', hint: '当前项循环播放'},
-  {id: 'loop', label: '列表循环', hint: '依次播放，到末尾后从头继续'},
-  {id: 'shuffle', label: '随机', hint: '随机切换到列表中的其它项'},
-];
-const MODE_LABEL: Record<PlayMode, string> = {single: '单播', order: '顺序', 'repeat-one': '单循环', loop: '列表循环', shuffle: '随机'};
 const KIND_LABEL: Record<MediaKind, string> = {video: '视频', image: '图片', audio: '音频', other: '文件'};
 const STREAM_EXT = new Set(['mp4', 'webm', 'mkv', 'mov']);
 const VIDEO_EXT = new Set(['mp4', 'webm', 'mkv', 'm4v', 'mov', 'avi', 'ts', 'flv', 'wmv', 'mpg', 'mpeg', '3gp', 'ogv', 'm2ts']);
@@ -98,14 +88,6 @@ function errorText(reason: unknown) {
   } catch {
     return '未知错误';
   }
-}
-function fmtTime(seconds: number) {
-  if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
-  const total = Math.floor(seconds);
-  const h = Math.floor(total / 3600);
-  const m = Math.floor((total % 3600) / 60);
-  const s = total % 60;
-  return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}` : `${m}:${String(s).padStart(2, '0')}`;
 }
 function keyOf(row: PlayerRow) {
   if (row.localId !== undefined && row.localId !== null) return `local:${row.localId}`;
@@ -193,253 +175,6 @@ function isSpaceOwned(target: EventTarget | null) {
   return !!target.closest('button, a[href], summary, input[type="checkbox"], input[type="radio"], [role="button"], [role="menuitemradio"]');
 }
 
-/* 线性图标：24 网格、1.8 描边、currentColor。 */
-function Icon({name, size = 18}: {name: string; size?: number}) {
-  let body: ReactNode;
-  switch (name) {
-    case 'play':
-      body = <path d="M8 5.2v13.6L19 12z" fill="currentColor" stroke="none" />;
-      break;
-    case 'pause':
-      body = (
-        <>
-          <rect x="6.6" y="5" width="3.8" height="14" rx="1.3" fill="currentColor" stroke="none" />
-          <rect x="13.6" y="5" width="3.8" height="14" rx="1.3" fill="currentColor" stroke="none" />
-        </>
-      );
-      break;
-    case 'prev':
-      body = (
-        <>
-          <path d="M19 6.2v11.6L10 12z" fill="currentColor" stroke="none" />
-          <path d="M6.2 6v12" strokeWidth="2.2" />
-        </>
-      );
-      break;
-    case 'next':
-      body = (
-        <>
-          <path d="M5 6.2v11.6L14 12z" fill="currentColor" stroke="none" />
-          <path d="M17.8 6v12" strokeWidth="2.2" />
-        </>
-      );
-      break;
-    case 'vol':
-      body = (
-        <>
-          <path d="M4 9.5v5h3.2L12 18.5v-13L7.2 9.5z" />
-          <path d="M15.4 9.2a4 4 0 0 1 0 5.6" />
-          <path d="M17.9 6.8a7.4 7.4 0 0 1 0 10.4" />
-        </>
-      );
-      break;
-    case 'vol-low':
-      body = (
-        <>
-          <path d="M4 9.5v5h3.2L12 18.5v-13L7.2 9.5z" />
-          <path d="M15.4 9.2a4 4 0 0 1 0 5.6" />
-        </>
-      );
-      break;
-    case 'mute':
-      body = (
-        <>
-          <path d="M4 9.5v5h3.2L12 18.5v-13L7.2 9.5z" />
-          <path d="M15.5 9.5l5 5M20.5 9.5l-5 5" />
-        </>
-      );
-      break;
-    case 'star':
-      body = <path d="M12 3.8l2.55 5.2 5.7.8-4.15 4.05.98 5.7L12 16.85 6.92 19.55l.98-5.7L3.75 9.8l5.7-.8z" />;
-      break;
-    case 'star-on':
-      body = <path d="M12 3.8l2.55 5.2 5.7.8-4.15 4.05.98 5.7L12 16.85 6.92 19.55l.98-5.7L3.75 9.8l5.7-.8z" fill="currentColor" />;
-      break;
-    case 'download':
-      body = (
-        <>
-          <path d="M12 4v10.5" />
-          <path d="M7.6 10.6L12 15l4.4-4.4" />
-          <path d="M5 19.5h14" />
-        </>
-      );
-      break;
-    case 'list':
-      body = (
-        <>
-          <path d="M8.5 6.5h11M8.5 12h11M8.5 17.5h11" />
-          <circle cx="4.6" cy="6.5" r="1.1" fill="currentColor" stroke="none" />
-          <circle cx="4.6" cy="12" r="1.1" fill="currentColor" stroke="none" />
-          <circle cx="4.6" cy="17.5" r="1.1" fill="currentColor" stroke="none" />
-        </>
-      );
-      break;
-    case 'mini':
-      body = (
-        <>
-          <rect x="3" y="4.5" width="18" height="15" rx="3" />
-          <rect x="12" y="11" width="6.5" height="5" rx="1.3" fill="currentColor" stroke="none" />
-        </>
-      );
-      break;
-    case 'expand':
-      body = (
-        <>
-          <rect x="3" y="4.5" width="18" height="15" rx="3" />
-          <path d="M9 15l6-6M10.2 9H15v4.8" />
-        </>
-      );
-      break;
-    case 'full':
-      body = <path d="M4.5 9.5V4.5h5M19.5 9.5V4.5h-5M4.5 14.5v5h5M19.5 14.5v5h-5" />;
-      break;
-    case 'compress':
-      body = <path d="M9.5 4.5v5h-5M14.5 4.5v5h5M9.5 19.5v-5h-5M14.5 19.5v-5h5" />;
-      break;
-    case 'close':
-      body = <path d="M6.2 6.2l11.6 11.6M17.8 6.2L6.2 17.8" />;
-      break;
-    case 'chevron':
-      body = <path d="M6.5 9.2l5.5 5.6 5.5-5.6" />;
-      break;
-    case 'check':
-      body = <path d="M5 12.6l4.4 4.4L19 7.4" />;
-      break;
-    case 'zoom-in':
-      body = (
-        <>
-          <circle cx="10.6" cy="10.6" r="6.4" />
-          <path d="M10.6 7.8v5.6M7.8 10.6h5.6" />
-          <path d="M15.4 15.4L20 20" />
-        </>
-      );
-      break;
-    case 'zoom-out':
-      body = (
-        <>
-          <circle cx="10.6" cy="10.6" r="6.4" />
-          <path d="M7.8 10.6h5.6" />
-          <path d="M15.4 15.4L20 20" />
-        </>
-      );
-      break;
-    case 'fit':
-      body = (
-        <>
-          <path d="M4.5 9V4.5h5M19.5 9V4.5h-5M4.5 15v4.5h5M19.5 15v4.5h-5" />
-          <rect x="8.6" y="8.6" width="6.8" height="6.8" rx="1.2" />
-        </>
-      );
-      break;
-    case 'mode-single':
-      body = (
-        <>
-          <path d="M7 5.5v13l9-6.5z" fill="currentColor" stroke="none" />
-          <path d="M18.6 6v12" strokeWidth="2.2" />
-        </>
-      );
-      break;
-    case 'mode-order':
-      body = <path d="M4 12h15M13.6 6.5L19.2 12l-5.6 5.5" />;
-      break;
-    case 'mode-repeat-one':
-      body = (
-        <>
-          <path d="M17 3.6L20 6.6l-3 3" />
-          <path d="M4 11V9.6a3 3 0 0 1 3-3h13" />
-          <path d="M7 20.4l-3-3 3-3" />
-          <path d="M20 13v1.4a3 3 0 0 1-3 3H4" />
-          <path d="M12 9.6l1.6-1v6.2" strokeWidth="1.9" />
-        </>
-      );
-      break;
-    case 'mode-loop':
-      body = (
-        <>
-          <path d="M17 3.6L20 6.6l-3 3" />
-          <path d="M4 11V9.6a3 3 0 0 1 3-3h13" />
-          <path d="M7 20.4l-3-3 3-3" />
-          <path d="M20 13v1.4a3 3 0 0 1-3 3H4" />
-        </>
-      );
-      break;
-    case 'mode-shuffle':
-      body = (
-        <>
-          <path d="M4 7h3.2c2 0 3.3 1 4.3 2.6" />
-          <path d="M12.8 14.4c1 1.6 2.3 2.6 4.3 2.6H20" />
-          <path d="M17 14l3 3-3 3" />
-          <path d="M4 17h3.2c1 0 1.9-.3 2.6-.8" />
-          <path d="M12.2 7.8c1-.5 1.9-.8 2.9-.8H20" />
-          <path d="M17 4l3 3-3 3" />
-        </>
-      );
-      break;
-    case 'video':
-      body = (
-        <>
-          <rect x="3" y="4.8" width="18" height="14.4" rx="3" />
-          <path d="M10.2 9.2l4.8 2.8-4.8 2.8z" fill="currentColor" stroke="none" />
-        </>
-      );
-      break;
-    case 'image':
-      body = (
-        <>
-          <rect x="3" y="4.5" width="18" height="15" rx="3" />
-          <circle cx="8.6" cy="9.6" r="1.5" />
-          <path d="M4 17l4.8-4 3.4 2.6L15.6 12l4.4 4.4" />
-        </>
-      );
-      break;
-    case 'audio':
-      body = (
-        <>
-          <path d="M9 17.6V6l10-2v11.6" />
-          <circle cx="6.4" cy="17.6" r="2.6" />
-          <circle cx="16.4" cy="15.6" r="2.6" />
-        </>
-      );
-      break;
-    case 'file':
-      body = (
-        <>
-          <path d="M6 3.8h7.4L18 8.4v11.8H6z" />
-          <path d="M13.2 3.8v4.8H18" />
-        </>
-      );
-      break;
-    case 'alert':
-      body = (
-        <>
-          <path d="M12 4.2L2.9 19.4h18.2z" />
-          <path d="M12 10v4.6" />
-          <circle cx="12" cy="17" r="0.95" fill="currentColor" stroke="none" />
-        </>
-      );
-      break;
-    case 'refresh':
-      body = (
-        <>
-          <path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3" />
-          <path d="M19.6 4.6v4.2h-4.2" />
-        </>
-      );
-      break;
-    default:
-      body = <circle cx="12" cy="12" r="8" />;
-  }
-  return (
-    <svg className="fp-icon" viewBox="0 0 24 24" width={size} height={size} fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
-      {body}
-    </svg>
-  );
-}
-
-function kindIcon(kind: MediaKind) {
-  return kind === 'video' ? 'video' : kind === 'image' ? 'image' : kind === 'audio' ? 'audio' : 'file';
-}
-
 function videoErrorCopy(code: number | undefined, audio: boolean) {
   const what = audio ? '音频' : '视频';
   if (code === 2) return {title: `读取${what}失败`, text: '读取数据中途断开。文件可能已移动、删除，或网络与代理暂时不可用。'};
@@ -478,6 +213,14 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
   const [outside, setOutside] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const surface = useRef<MpvSurface | null>(null);
+  const [recovery,setRecovery] = useState('');
+  const streamPolicy = useRef({key:'',level:0,proxy,rate:0,at:-Infinity});
+  function applyBuffer(status?:BufferStatus) {
+    if (!status) return;
+    streamPolicy.current.level = status.level;
+    signal.current?.reserve(status.reserve);
+    setRecovery(status.enhanced ? `正在多缓冲 · ${status.ahead.toFixed(1)} / ${Math.ceil(status.target)} 秒` : '');
+  }
   const independent = useRef(false);
   const remoteEvent = useRef<(e:PlayerEvent)=>void>(()=>{});
   const media = useMedia();
@@ -525,6 +268,14 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
   } catch {
     manual = false;
   }
+  const multiple = variantCount > 1;
+  const qualities: VariantInfo[] = variantCount ? row.variants! : [{
+    media_id: row.media_id ?? '', size: row.size ?? 0, width: row.width ?? 0, height: row.height ?? 0,
+  }];
+  const qualityName = (item: VariantInfo) => item.width && item.height ? qualityLabel(item) : '原画';
+  const qualityMode = multiple ? (manual ? '手选' : '自动') : '画质';
+  const currentQuality = qualityName(variant ?? qualities[0]);
+  const qualityIndex = multiple && !manual ? -1 : Math.max(0, qualities.findIndex(v => v.media_id === variantId));
 
   /* ---------- UI 状态 ---------- */
   const [mode, setMode] = useState<Mode>('float');
@@ -544,7 +295,6 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
   });
   const [dragging, setDragging] = useState(false);
   const [snap, setSnap] = useState<{x: 0 | 1 | 2; y: 0 | 1 | 2}>({x: 0, y: 0});
-  const [idle, setIdle] = useState(false);
 
   const [phase, setPhaseState] = useState<Phase>('idle');
   const [buffering, setBuffering] = useState(false);
@@ -562,6 +312,19 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
   const [imgState, setImgState] = useState<'loading' | 'ready' | 'error'>('ready');
   const [imgNonce, setImgNonce] = useState(0);
   const [view, setView] = useState({z: 1, x: 0, y: 0});
+  const [orientation, setOrientation] = useState({turn:0, mirror:false});
+  const {turn, mirror} = orientation;
+  useLayoutEffect(() => setOrientation({turn:0, mirror:false}), [activeKey]);
+  function orient(action: 'left' | 'right' | 'mirror') {
+    if (kind !== 'video') return;
+    setOrientation(previous => {
+      if (action === 'mirror') return {...previous, mirror:!previous.mirror};
+      // Mirroring is in screen coordinates, so it reverses the local turn direction.
+      const delta = (action === 'left' ? -1 : 1) * (previous.mirror ? -1 : 1);
+      return {...previous, turn:(previous.turn + delta + 4) % 4};
+    });
+  }
+  const pictureStyle = {transform:`scaleX(${mirror ? -1 : 1}) rotate(${turn * 90}deg)`};
   const [panning, setPanning] = useState(false);
   const [slideTick, setSlideTick] = useState(0);
   const [speed, setSpeedState] = useState(session.rate);
@@ -616,8 +379,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
   const winRef = useRef<HTMLElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
   const naturalRef = useRef({w: 0, h: 0});
-  const itemsRef = useRef<HTMLOListElement>(null);
-  const activeItemRef = useRef<HTMLButtonElement>(null);
+  const listRevision = useRef(0);
   const menuRef = useRef<HTMLDivElement>(null);
   const menuTriggerRef = useRef<HTMLElement | null>(null);
   const restoreFocusRef = useRef<Element | null>(null);
@@ -698,14 +460,12 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
     setOpenMenu(null);
     if (next === 'full') {
       if (mode === 'full') return;
-      setIdle(false);
       setMode('full');
       return;
     }
     if (next === 'mini') {
       setMiniState(pos => clampMini(pos, vp));
       setMode('mini');
-      setIdle(false);
       return;
     }
     setRectState(current => fitRect(current, vp, listOpen));
@@ -863,7 +623,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
       /* 忽略 */
     }
   }
-  /* 拆源：暂停、断开读取并释放流占用（暂停断读 / 切换 / 关闭）。 */
+  /* 关闭、切源或交接时释放流；普通暂停保留画面和预读。 */
   function teardownSource(recordIt: boolean) {
     pendingSignal.current?.end();
     const el = videoRef.current;
@@ -968,14 +728,11 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
     }
     setPaused(true);
     if (record) saveProgress(target, timeRef.current, durationRef.current);
-    const remote = localIdRef.current === null;
-    if (remote || independent.current || phaseRef.current === 'opening') {
-      teardownSource(false);
-      setBuffering(false);
-      if (phaseRef.current !== 'error') setPhase('idle');
+    setBuffering(false);
+    if (independent.current) {
+      bridge.current?.send({gen:genRef.current, pause:true});
     } else if (surface.current) {
       surface.current.control('pause', 1);
-      setBuffering(false);
     } else if (el) {
       try {
         el.pause();
@@ -998,10 +755,19 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
     }
     const el = videoRef.current;
     setPaused(false);
+    wantPlayRef.current = true;
+    if (independent.current && !detachedRef.current) {
+      connectSignal();
+      bridge.current?.send({gen:genRef.current, pause:false});
+      return;
+    }
     if (surface.current) {
-      wantPlayRef.current = true;
       connectSignal();
       surface.current.control('pause', 0);
+      return;
+    }
+    if (!detachedRef.current && phaseRef.current === 'opening' && !el?.readyState) {
+      connectSignal();
       return;
     }
     if (el && el.getAttribute('src') && !detachedRef.current) {
@@ -1223,6 +989,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
 
   /* ---------- 切源（清晰度 / 版本） ---------- */
   function chooseVariant(next: VariantInfo | undefined) {
+    if (!multiple) { setOpenMenu(null); return; }
     const target = rowRef.current;
     try {
       selectPlayback(target as Row, next as Parameters<typeof selectPlayback>[1]);
@@ -1244,7 +1011,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
     if (nextId !== prevId && kindRef.current === 'video') {
       stopNative();
       // A failed source also sets paused, but explicitly picking a different
-      // source is a retry. A deliberate pause must still defer all reads.
+      // source is a retry. Otherwise keep the current position and play intent.
       if (phaseRef.current === 'error') retryLoad();
       else {
         if (!pausedRef.current) prepareSignal();
@@ -1293,7 +1060,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
     try {
       const result = await mediaRef.current.download([target], locked);
       if (result?.status === 'added' && result.count > 0 && locked) flash(`已加入下载：${label}`);
-      else flash(result?.message || '未收到入队结果，请检查队列');
+      else flash(result?.message || '未收到下载结果，请稍后重试');
     } catch (reason) {
       flash('下载失败：' + errorText(reason));
     } finally {
@@ -1779,7 +1546,9 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
   handoffRef.current = () => {
     if (localIdRef.current !== null || !['video','audio'].includes(kindRef.current)) return;
     pausePlayback(true);
-    flash('已保留播放位置，队列执行结束后可继续播放');
+    teardownSource(false);
+    if (phaseRef.current !== 'error') setPhase('idle');
+    flash('已保留播放位置，下载完成后可继续播放');
   };
   const autoAdvanceRef = useRef<(from: 'ended' | 'slide') => void>(() => {});
   autoAdvanceRef.current = autoAdvance;
@@ -1800,8 +1569,8 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
     setTime(at);
     setPhase('idle');
     setBuffering(false);
-    if (play && (next || !document.hidden)) {
-      pendingRef.current = {at, play:true};
+    if (next || !document.hidden) {
+      pendingRef.current = {at, play};
       setAttempt(n => n + 1);
     } else setPaused(true);
   }
@@ -1814,17 +1583,35 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
         bridge.current = null;
         return flash('无法打开独立窗口');
       case 'dock': return transfer(false);
+      case 'close': return requestClose();
+      case 'favorite': return toggleFavorite();
+      case 'download': return downloadCurrent();
+      case 'mode': if (Number.isInteger(e.value) && MODES[e.value]) setPlayMode(MODES[e.value].id); return;
+      case 'select':
+        if (e.revision === listRevision.current && Number.isInteger(e.value)) chooseFromList(e.value);
+        return;
       case 'toggle': return togglePlayback();
       case 'prev': return step(-1);
       case 'next': return step(1);
       case 'seek': return seekTo(e.value);
       case 'rate': return setRate(e.value);
+      case 'quality':
+        if (e.gen !== genRef.current || !multiple || !Number.isInteger(e.value) || e.value < -1 || e.value >= variantCount) return;
+        return chooseVariant(e.value === -1 ? undefined : qualities[e.value]);
       case 'volume': return changeVolume(e.value);
       case 'mute': return toggleMute();
+      case 'left': case 'right': case 'mirror': return orient(e.type);
     }
     if (e.gen !== genRef.current || !independent.current) return;
+    if (e.type === 'skipBuffer') return bridge.current?.send({gen:e.gen,skipBuffer:true});
+    if (['playing','buffer','waiting','recovery'].includes(e.type)) applyBuffer(e.adaptive);
     if (Number.isFinite(e.duration) && e.duration > 0) setDuration(e.duration);
     switch (e.type) {
+      case 'frameReady':
+        window.clearTimeout(timerRef.current);
+        timerRef.current = undefined;
+        setPhase('ready');
+        return;
       case 'playing':
         if (detachedRef.current || pausedRef.current) return;
         connectSignal().playing(e.buffered);
@@ -1845,12 +1632,6 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
         }
     }
   };
-  useEffect(() => {
-    if (!outside) return;
-    const image = kind === 'image' ? row.imageUrl || stageRef.current?.querySelector('img')?.src : undefined;
-    const note = error?.title || info.note || (kind==='image'&&!image?'暂无图片':localId!==null?(phase==='opening'?'打开本地文件…':''):networkNote);
-    bridge.current?.send({title, paused, time, duration, volume, muted, speed, image, note});
-  }, [outside, activeKey, title, paused, time, duration, volume, muted, speed, kind, phase, row.imageUrl, error, info.note, imgState, networkNote, localId]);
   useLayoutEffect(() => {
     const dispose = () => {
       stopNative();
@@ -2011,13 +1792,20 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
       return;
     }
     // 暂停且已拆源时不提前联网；恢复播放（attempt 变化）或换源时再加载。
-    if (pausedRef.current && detachedRef.current) {
+    if (pausedRef.current && detachedRef.current && !pendingRef.current) {
       pendingSignal.current?.end();
       pendingRef.current = null;
       return;
     }
-    connectSignal();
+    if (!pausedRef.current) connectSignal();
     const gen = ++genRef.current;
+    setRecovery('');
+    const policy = streamPolicy.current;
+    const sourceKey = JSON.stringify([activeKey,variantId]);
+    if (policy.key !== sourceKey || policy.proxy !== proxy) policy.level = 0;
+    if (policy.proxy !== proxy) policy.rate = 0;
+    policy.proxy = proxy;
+    policy.key = sourceKey;
     const job = pendingRef.current;
     pendingRef.current = null;
     let startAt = job ? (job.at === null ? resumeFor(target) : job.at) : resumeFor(target);
@@ -2055,19 +1843,30 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
     const attemptToken=attemptId();trace('player-open',attemptToken);
     const unwatch=el?monitor(el,attemptToken):undefined;
     setNetworkRate('');setResolved(false);setConnecting(false);
-    const meter=streamMeter(attemptToken,value=>{if(gen===genRef.current)setNetworkRate(value)});
+    const meter=streamMeter(attemptToken,value=>{if(gen===genRef.current)setNetworkRate(value)},rate=>{
+      if (gen !== genRef.current) return;
+      const now = performance.now();
+      policy.rate = policy.rate && now-policy.at < 45000 ? .65*policy.rate + .35*rate : rate;
+      policy.at = now;
+      if (independent.current) bridge.current?.send({gen,measure:policy.rate});
+      else surface.current?.measure(policy.rate);
+    });
     const attach = (url: string) => {
       if (gen !== genRef.current || !el) return;
       const id = streamIdRef.current ?? localIdRef.current;
       const useMpv = k === 'video' && desktop.embeddedVideo() && id !== null && id > 0;
-      const prefs = {start:pendingSeekRef.current, volume:volumeRef.current, muted:mutedRef.current, speed:rateRef.current};
+      const bytes = variantRef.current?.size || target.size || 0;
+      const prefs = {start:pendingSeekRef.current, volume:volumeRef.current, muted:mutedRef.current, speed:rateRef.current,
+        remote:id !== null && id >= 2**52, bytes, bitrate:guess>0 ? bytes/guess : 0, level:policy.level,
+        throughput:performance.now()-policy.at < 45000 ? policy.rate : 0};
       if (independent.current) {
-        bridge.current?.send({src:url, ...prefs, gen, id:useMpv ? id : undefined});
+        bridge.current?.send({src:url, ...prefs, gen, paused:!wantPlayRef.current, id:useMpv ? id : undefined});
         return;
       }
       const browser = () => {
         if (gen !== genRef.current || detachedRef.current) return;
         surface.current = null;
+        setRecovery('');
         pendingSeekRef.current = timeRef.current;
         wantPlayRef.current = !pausedRef.current;
         setPhase('opening');
@@ -2085,6 +1884,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
       try {
         surface.current = window.tgdMpv.open(canvasRef.current, {id, ...prefs, paused:!wantPlayRef.current}, state => {
           if (gen !== genRef.current || detachedRef.current) return;
+          applyBuffer(state.adaptive);
           if (state.duration > 0) setDuration(state.duration);
           if (state.first) {
             window.clearTimeout(timerRef.current);
@@ -2139,6 +1939,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
           if (gen !== genRef.current) throw new Error('播放请求已取消');
           setConnecting(true);trace('resolve',attemptToken);
           return desktop.stream(proxy, streamRow, undefined, sample => {
+            if (gen !== genRef.current) return;
             if (timerRef.current !== undefined) armOpening();
             meter.part(sample);
           });
@@ -2221,31 +2022,13 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [kind, paused, activeKey, playMode, list.length, slideTick]);
 
-  // 全屏：播放中 2.8 秒无操作后隐藏标题栏与控制栏（暂停 / 菜单打开时常显）。
-  useEffect(() => {
-    if (mode !== 'full' || paused || openMenu) {
-      setIdle(false);
-      return;
-    }
-    let timer: number | undefined;
-    const wake = () => {
-      setIdle(false);
-      if (timer !== undefined) window.clearTimeout(timer);
-      timer = window.setTimeout(() => setIdle(true), 2800);
-    };
-    wake();
-    window.addEventListener('pointermove', wake);
-    window.addEventListener('pointerdown', wake);
-    window.addEventListener('keydown', wake);
-    window.addEventListener('focusin', wake);
-    return () => {
-      if (timer !== undefined) window.clearTimeout(timer);
-      window.removeEventListener('pointermove', wake);
-      window.removeEventListener('pointerdown', wake);
-      window.removeEventListener('keydown', wake);
-      window.removeEventListener('focusin', wake);
-    };
-  }, [mode, paused, openMenu]);
+  // Only active video owns the idle timer. Menu, seek and window gestures pin the UI.
+  const immersive = kind === 'video' && phase === 'ready' && !paused && !outside &&
+    mode !== 'mini' && !openMenu && !buffering && scrub === null && !dragging;
+  useLayoutEffect(() => {
+    const root = winRef.current?.parentElement;
+    if (immersive && root && stageRef.current) return window.tgdPlayerIdle?.(root, stageRef.current);
+  }, [immersive, activeKey, mode]);
 
   // 弹出菜单：聚焦菜单并从外部按下时收起。
   useEffect(() => {
@@ -2264,18 +2047,6 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
     window.addEventListener('pointerdown', onDown, true);
     return () => window.removeEventListener('pointerdown', onDown, true);
   }, [openMenu]);
-
-  // 列表：当前项变化时滚动到可见位置。
-  useEffect(() => {
-    if (!listOpen || mode === 'mini') return;
-    const box = itemsRef.current;
-    const item = activeItemRef.current;
-    if (!box || !item) return;
-    const br = box.getBoundingClientRect();
-    const er = item.getBoundingClientRect();
-    if (er.top < br.top) box.scrollTop -= br.top - er.top + 8;
-    else if (er.bottom > br.bottom) box.scrollTop += er.bottom - br.bottom + 8;
-  }, [activeKey, listOpen, mode, list.length]);
 
   /* ---------- 渲染派生值 ---------- */
   const size = miniSize(vp);
@@ -2317,9 +2088,26 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
     ext ? ext.toUpperCase() : '',
     typeof row.size === 'number' && row.size > 0 ? formatBytes(row.size) : '',
   ].filter(Boolean);
-  const stepHint = kind === 'image' || mode !== 'full' ? '← / →' : 'Ctrl+← / Ctrl+→';
   const seekValue = duration > 0 ? clamp(displayTime, 0, duration) : 0;
-  const modeMenuLabel = MODE_LABEL[playMode];
+  const chrome: ChromeState = {title, meta:metaParts.join(' · '), kind, paused, isFav, downloadBusy, canPrev, canNext,
+    volume, muted, mirror, speed, playMode, qualityIndex, qualityMode, currentQuality,
+    qualities:kind === 'video' ? qualities.map(v => ({label:qualityName(v), detail:variantDetail(v)})) : []};
+  const playlist = useMemo(() => list.map(item => {
+    const dur = durationOfRow(item);
+    const meta = [dur > 0 && fmtTime(dur), mediaSizeLabel(item), item.size && item.size > 0 && formatBytes(item.size)].filter(Boolean).join(' · ');
+    return {title:titleOf(item), kind:classify(item).kind, meta, poster:item.imageUrl || undefined};
+  }), [list]);
+  useLayoutEffect(() => {
+    if (outside) bridge.current?.send({playlist, revision:++listRevision.current});
+  }, [outside, playlist]);
+  useEffect(() => {
+    if (!outside) return;
+    const image = kind === 'image' ? row.imageUrl || stageRef.current?.querySelector('img')?.src : undefined;
+    const note = error?.title || info.note || (kind==='image'&&!image?'暂无图片':localId!==null?(phase==='opening'?'打开本地文件…':''):networkNote);
+    bridge.current?.send({...chrome, index, time, duration, image, note, turn, feedback, buffering, recovery,
+      playingVideo: kind === 'video' && phase === 'ready' && !paused});
+  }, [outside, activeKey, index, playlist, title, paused, time, duration, volume, muted, speed, kind, phase, row.imageUrl,
+    error, info.note, imgState, networkNote, localId, turn, mirror, qualityRev, row.variants, playMode, isFav, downloadBusy, feedback, buffering, recovery]);
   const miniProgress = isTimeMedia ? playedPct : ((index >= 0 ? index + 1 : 1) / total) * 100;
 
   /* ---------- 渲染 ---------- */
@@ -2333,7 +2121,6 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
       className="fp-root"
       hidden={outside}
       data-mode={mode}
-      data-idle={idle ? 'true' : undefined}
       data-dragging={dragging ? 'true' : undefined}
       data-list={listOpen ? 'open' : 'closed'}
       data-kind={kind}
@@ -2352,100 +2139,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
         data-snap-y={snap.y || undefined}
       >
         <header className="fp-head" onPointerDown={onHeadPointerDown} onClick={onHeadClick} onDoubleClick={onHeadDoubleClick}>
-          <div className="fp-titles">
-            <h2 className="fp-title" title={title}>
-              {title}
-            </h2>
-            <p className="fp-meta">{metaParts.join(' · ')}</p>
-          </div>
-          <div className="fp-actions">
-            {kind === 'video' && variantCount > 1 ? (
-              <div className="fp-menu-wrap fp-hide-mini">
-                <button
-                  type="button"
-                  className="fp-chip"
-                  aria-haspopup="menu"
-                  aria-expanded={openMenu === 'quality'}
-                  aria-label={`播放版本：${manual ? '手选' : '自动'} ${qualityLabel(variant)}`}
-                  title="选择播放版本（手选仅本次运行有效）"
-                  onClick={() => {
-                    menuTriggerRef.current = openMenu === 'quality' ? null : (document.activeElement as HTMLElement | null);
-                    setOpenMenu(openMenu === 'quality' ? null : 'quality');
-                  }}
-                >
-                  <span className="fp-chip-kind">{manual ? '手选' : '自动'}</span>
-                  <span className="fp-chip-value">{qualityLabel(variant)}</span>
-                  <Icon name="chevron" size={13} />
-                </button>
-                {openMenu === 'quality' ? (
-                  <div className="fp-menu fp-menu-quality" role="menu" aria-label="播放版本" tabIndex={-1} ref={menuRef}>
-                    <p className="fp-menu-title">播放版本</p>
-                    <button type="button" role="menuitemradio" aria-checked={!manual} className="fp-menu-item" onClick={() => chooseVariant(undefined)}>
-                      <span className="fp-menu-main">
-                        <b>自动选源</b>
-                        <small>按设置与可用版本自动挑选{!manual && variant ? ` · 当前 ${qualityLabel(variant)}` : ''}</small>
-                      </span>
-                      <span className="fp-menu-check">{!manual ? <Icon name="check" size={15} /> : null}</span>
-                    </button>
-                    {(row.variants ?? []).map((item, i) => {
-                      const checked = manual && variant?.media_id === item.media_id;
-                      return (
-                        <button
-                          key={`${item.media_id}:${i}`}
-                          type="button"
-                          role="menuitemradio"
-                          aria-checked={checked}
-                          className="fp-menu-item"
-                          onClick={() => chooseVariant(item)}
-                        >
-                          <span className="fp-menu-main">
-                            <b>
-                              {qualityLabel(item)}
-                              {i === 0 ? <em className="fp-tag">主源</em> : null}
-                            </b>
-                            <small>{variantDetail(item)}</small>
-                          </span>
-                          <span className="fp-menu-check">{checked ? <Icon name="check" size={15} /> : null}</span>
-                        </button>
-                      );
-                    })}
-                    <p className="fp-menu-note">手选跨视频保留到本次运行结束；“下载”在手动选源时锁定该版本。</p>
-                  </div>
-                ) : null}
-              </div>
-            ) : null}
-            <button
-              className="fp-btn fp-hide-mini"
-              type="button"
-              data-act="fav"
-              aria-pressed={isFav}
-              aria-label={isFav ? '取消收藏' : '收藏'}
-              title={`${isFav ? '取消收藏' : '收藏'}（C）`}
-              data-on={isFav ? 'true' : undefined}
-              onClick={toggleFavorite}
-            >
-              <Icon name={isFav ? 'star-on' : 'star'} />
-            </button>
-            <button
-              className="fp-btn fp-hide-mini"
-              type="button"
-              disabled={downloadBusy}
-              aria-label="下载当前项"
-              title="下载当前项（D）"
-              onClick={downloadCurrent}
-            >
-              {downloadBusy ? <span className="fp-spinner fp-spinner-sm" aria-hidden="true" /> : <Icon name="download" />}
-            </button>
-            <button
-              className="fp-btn fp-hide-mini"
-              type="button"
-              aria-pressed={listOpen}
-              aria-label={listOpen ? '收起列表' : '展开列表'}
-              title={`${listOpen ? '收起列表' : '展开列表'}（E）`}
-              onClick={() => toggleList()}
-            >
-              <Icon name="list" />
-            </button>
+          <PlayerHeading state={chrome} listOpen={listOpen} toggleList={toggleList} toggleFavorite={toggleFavorite} downloadCurrent={downloadCurrent}>
             {desktop.available() && <button className="fp-btn fp-hide-mini" type="button" title="独立窗口" aria-label="独立窗口" onClick={() => {
               if (!bridge.current) bridge.current = nativePlayer(event => remoteEvent.current(event));
             }}><Icon name="expand"/></button>}
@@ -2473,11 +2167,12 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
             <button className="fp-btn fp-btn-close" type="button" aria-label="关闭播放器" title="关闭播放器（Esc）" onClick={requestClose}>
               <Icon name="close" />
             </button>
-          </div>
+          </PlayerHeading>
         </header>
 
         <div
           className="fp-stage"
+          data-sideways={turn % 2 === 1}
           ref={stageRef}
           onClick={e => {
             const target = e.target as Element | null;
@@ -2486,7 +2181,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
           }}
         >
           <div className="fp-backdrop" aria-hidden="true" />
-          <canvas className="fp-mpv" ref={canvasRef} aria-hidden="true" />
+          <canvas className="fp-mpv" ref={canvasRef} style={pictureStyle} aria-hidden="true" />
 
           <video
             key={JSON.stringify([activeKey, proxy, sourceRev])}
@@ -2502,6 +2197,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
               }
             }}
             className="fp-video"
+            style={pictureStyle}
             data-visible={kind === 'video' ? 'true' : 'false'}
             playsInline
             preload="auto"
@@ -2657,10 +2353,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
           ) : null}
 
           {isTimeMedia && !error && phase === 'ready' && buffering && !paused ? (
-            <div className="fp-buffering" role="status" aria-live="polite">
-              <span className="fp-spinner fp-spinner-sm" aria-hidden="true" />
-              {networkNote}
-            </div>
+            <BufferNotice recovery={recovery} note={networkNote} skip={()=>surface.current?.control('skipBuffer',1)}/>
           ) : null}
 
           {kind === 'image' && row.imageUrl && imgState === 'loading' ? (
@@ -2758,180 +2451,9 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
             </div>
           )}
 
-          <div className="fp-buttons">
-            <div className="fp-group fp-transport">
-              <button
-                className="fp-btn fp-btn-primary"
-                type="button"
-                disabled={kind === 'other'}
-                aria-label={transportTitle.replace(/（.*）/, '')}
-                aria-pressed={paused}
-                title={transportTitle}
-                onClick={togglePlayback}
-              >
-                <Icon name={paused ? 'play' : 'pause'} />
-              </button>
-              <button
-                className="fp-btn"
-                type="button"
-                disabled={!canPrev}
-                aria-label="上一项"
-                title={canPrev ? `上一项（${stepHint}）` : '已在列表开头'}
-                onClick={() => step(-1)}
-              >
-                <Icon name="prev" />
-              </button>
-              <button
-                className="fp-btn"
-                type="button"
-                disabled={!canNext}
-                aria-label="下一项"
-                title={canNext ? `下一项（${stepHint}）` : '已在列表末尾'}
-                onClick={() => step(1)}
-              >
-                <Icon name="next" />
-              </button>
-            </div>
-
-            {isTimeMedia ? (
-              <div className="fp-group fp-volume">
-                <button
-                  className="fp-btn"
-                  type="button"
-                  aria-label={muted || volume <= 0 ? '取消静音' : '静音'}
-                  aria-pressed={muted || volume <= 0}
-                  title={`${muted || volume <= 0 ? '取消静音' : '静音'}（M）`}
-                  onClick={toggleMute}
-                >
-                  <Icon name={muted || volume <= 0 ? 'mute' : volume < 0.5 ? 'vol-low' : 'vol'} />
-                </button>
-                <input
-                  className="fp-vol"
-                  type="range"
-                  min={0}
-                  max={1}
-                  step={0.05}
-                  value={muted ? 0 : volume}
-                  aria-label="音量"
-                  aria-valuetext={`${Math.round((muted ? 0 : volume) * 100)}%`}
-                  style={{'--fp-played': `${Math.round((muted ? 0 : volume) * 100)}%`} as CSSProperties}
-                  onChange={e => changeVolume(Number(e.currentTarget.value))}
-                />
-              </div>
-            ) : null}
-
-            {kind === 'image' ? (
-              <div className="fp-group fp-zoom">
-                <button className="fp-btn" type="button" aria-label="缩小" title="缩小（-）" disabled={view.z <= 1.0001} onClick={() => zoomStep(-1)}>
-                  <Icon name="zoom-out" />
-                </button>
-                <span className="fp-zoom-val" aria-label={`缩放 ${Math.round(view.z * 100)}%`}>
-                  {Math.round(view.z * 100)}%
-                </span>
-                <button className="fp-btn" type="button" aria-label="放大" title="放大（+）" disabled={view.z >= MAX_ZOOM - 0.0001} onClick={() => zoomStep(1)}>
-                  <Icon name="zoom-in" />
-                </button>
-                <button className="fp-btn" type="button" aria-label="适应窗口" title="适应窗口（0）" disabled={view.z <= 1.0001} onClick={resetZoom}>
-                  <Icon name="fit" />
-                </button>
-              </div>
-            ) : null}
-
-            <div className="fp-spacer" />
-
-            {isTimeMedia ? (
-              <div className="fp-menu-wrap">
-                <button
-                  className="fp-btn fp-btn-text fp-speed-btn"
-                  type="button"
-                  aria-haspopup="menu"
-                  aria-expanded={openMenu === 'speed'}
-                  aria-label={`播放速度 ${speed} 倍`}
-                  title="播放速度（[ 减速 · ] 加速）"
-                  onClick={() => {
-                    menuTriggerRef.current = openMenu === 'speed' ? null : (document.activeElement as HTMLElement | null);
-                    setOpenMenu(openMenu === 'speed' ? null : 'speed');
-                  }}
-                >
-                  {speed}×
-                </button>
-                {openMenu === 'speed' ? (
-                  <div className="fp-menu fp-menu-speed" role="menu" aria-label="播放速度" tabIndex={-1} ref={menuRef}>
-                    <p className="fp-menu-title">播放速度</p>
-                    {SPEEDS.map(item => {
-                      const checked = Math.abs(speed - item) < 0.001;
-                      return (
-                        <button
-                          key={item}
-                          type="button"
-                          role="menuitemradio"
-                          aria-checked={checked}
-                          className="fp-menu-item fp-menu-item-row"
-                          onClick={() => {
-                            setRate(item);
-                            setOpenMenu(null);
-                            flash(`倍速 ${item}×`);
-                          }}
-                        >
-                          <span className="fp-menu-main">
-                            <b>{item}×</b>
-                          </span>
-                          <span className="fp-menu-check">{checked ? <Icon name="check" size={15} /> : null}</span>
-                        </button>
-                      );
-                    })}
-                    <p className="fp-menu-note">快捷键 [ 减速 · ] 加速</p>
-                  </div>
-                ) : null}
-              </div>
-            ) : null}
-
-            <div className="fp-menu-wrap">
-              <button
-                className="fp-btn fp-btn-text fp-mode-btn"
-                type="button"
-                aria-haspopup="menu"
-                aria-expanded={openMenu === 'mode'}
-                aria-label={`播放模式：${modeMenuLabel}`}
-                title={`播放模式：${modeMenuLabel}（R 切换）`}
-                onClick={() => {
-                  menuTriggerRef.current = openMenu === 'mode' ? null : (document.activeElement as HTMLElement | null);
-                  setOpenMenu(openMenu === 'mode' ? null : 'mode');
-                }}
-              >
-                <Icon name={`mode-${playMode}`} size={16} />
-                <span className="fp-btn-label">{modeMenuLabel}</span>
-              </button>
-              {openMenu === 'mode' ? (
-                <div className="fp-menu fp-menu-mode" role="menu" aria-label="播放模式" tabIndex={-1} ref={menuRef}>
-                  <p className="fp-menu-title">播放模式</p>
-                  {MODES.map(item => {
-                    const checked = playMode === item.id;
-                    return (
-                      <button
-                        key={item.id}
-                        type="button"
-                        role="menuitemradio"
-                        aria-checked={checked}
-                        className="fp-menu-item"
-                        onClick={() => setPlayMode(item.id)}
-                      >
-                        <span className="fp-menu-icon">
-                          <Icon name={`mode-${item.id}`} size={16} />
-                        </span>
-                        <span className="fp-menu-main">
-                          <b>{item.label}</b>
-                          <small>{item.hint}</small>
-                        </span>
-                        <span className="fp-menu-check">{checked ? <Icon name="check" size={15} /> : null}</span>
-                      </button>
-                    );
-                  })}
-                  <p className="fp-menu-note">快捷键 R 依次切换</p>
-                </div>
-              ) : null}
-            </div>
-          </div>
+          <PlayerButtons state={chrome} full={mode === 'full'} zoom={view.z} {...{zoomStep,resetZoom,togglePlayback,step,toggleMute,
+            changeVolume,orient,setRate,setPlayMode,flash,openMenu,setOpenMenu,menuRef,menuTriggerRef}}
+            chooseVariant={i => chooseVariant(i < 0 ? undefined : qualities[i])} />
         </div>
 
         <span className="fp-mini-bar" style={{'--fp-progress': `${miniProgress}%`} as CSSProperties} aria-hidden="true">
@@ -2951,74 +2473,8 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
         </div>
       ) : null}
 
-      {listOpen && mode !== 'mini' ? (
-        <aside className="fp-list" aria-label="播放列表" data-float-side={mode === 'full' ? 'full' : placement.mode} style={listStyle}>
-          <div className="fp-list-head">
-            <b>播放列表</b>
-            <span className="fp-list-count">
-              {index >= 0 ? index + 1 : 1} / {total}
-            </span>
-            <button className="fp-btn fp-btn-sm" type="button" aria-label="收起列表" title="收起列表（E）" onClick={() => toggleList(false)}>
-              <Icon name="close" size={14} />
-            </button>
-          </div>
-          {list.length === 0 ? (
-            <p className="fp-list-empty">暂无可播放的项目。</p>
-          ) : (
-            <ol className="fp-items" ref={itemsRef}>
-              {list.map((item, i) => {
-                const active = i === index;
-                const itemInfo = classify(item);
-                const itemTitle = titleOf(item);
-                const poster = item.imageUrl || '';
-                const meta: string[] = [];
-                const itemDur = durationOfRow(item);
-                if (itemDur > 0) meta.push(fmtTime(itemDur));
-                const rectText = mediaSizeLabel(item);
-                if (rectText) meta.push(rectText);
-                if (typeof item.size === 'number' && item.size > 0) meta.push(formatBytes(item.size));
-                return (
-                  <li key={`${keyOf(item)}:${i}`} style={{'--fp-i': Math.min(i, 12)} as CSSProperties}>
-                    <button
-                      ref={active ? activeItemRef : undefined}
-                      type="button"
-                      className="fp-item"
-                      aria-current={active ? 'true' : undefined}
-                      data-active={active ? 'true' : undefined}
-                      title={itemTitle}
-                      onClick={() => chooseFromList(i)}
-                    >
-                      <span className="fp-item-no" aria-hidden="true">
-                        {i + 1}
-                      </span>
-                      <span className="fp-item-thumb" data-kind={itemInfo.kind} aria-hidden="true">
-                        {poster ? <img src={poster} alt="" loading="lazy" draggable={false} /> : <Icon name={kindIcon(itemInfo.kind)} size={16} />}
-                      </span>
-                      <span className="fp-item-text">
-                        <b>{itemTitle}</b>
-                        <small>{meta.join(' · ') || '—'}</small>
-                      </span>
-                      {active ? (
-                        <span className="fp-item-state" aria-hidden="true">
-                          {paused ? (
-                            <Icon name="pause" size={12} />
-                          ) : (
-                            <span className="fp-eq">
-                              <i />
-                              <i />
-                              <i />
-                            </span>
-                          )}
-                        </span>
-                      ) : null}
-                    </button>
-                  </li>
-                );
-              })}
-            </ol>
-          )}
-        </aside>
-      ) : null}
+      {listOpen && !outside && mode !== 'mini' && <PlayerList list={playlist} index={index} paused={paused}
+        collapse={() => toggleList(false)} chooseFromList={chooseFromList} side={mode === 'full' ? 'full' : placement.mode} style={listStyle} />}
     </div>,
     document.body,
   );

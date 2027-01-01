@@ -226,7 +226,7 @@ async fn teloxide_owner_duplicate_reply_offset() {
  let req=exchange(&server,"getupdates",json!([{"update_id":8,"message":message(7)},own,own])).await;
  assert_eq!(req["timeout"],25);
  let reply=exchange(&server,"sendmessage",message(42)).await;
- assert_eq!(reply["chat_id"],42);assert_eq!(reply["text"],"当前目录队列为空");
+ assert_eq!(reply["chat_id"],42);assert_eq!(reply["text"],"当前目录暂无下载任务");
  quality.send_replace("720".into());
  let link=|id|{let mut msg=message(id);msg["text"]=json!("t.me/news/7");msg};
  let mine=json!({"update_id":11,"message":link(42)});

@@ -89,6 +89,9 @@ fn real_version_only() {
     assert!(resolve_version(&m, "document:77").is_err());
     let mut locked = current;
     locked["protected"] = json!(true);
+    locked["expiring"] = json!(false);
+    assert!(media(&locked).is_ok());
+    locked["expiring"] = json!(true);
     assert!(media(&locked).is_err());
 }
 
@@ -135,7 +138,7 @@ fn browse_categories_do_not_grant_download_permission() {
         assert_eq!(row["kind"], expected);
         assert!(row["downloadBlocked"].is_string());
         assert!(Filter::all().select(&m).is_err());
-        m["protected"] = json!(true);
+        m["expiring"] = json!(true);
         assert!(Filter::browsing().select(&m).is_err());
     }
 }

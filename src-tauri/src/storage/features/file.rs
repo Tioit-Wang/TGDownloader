@@ -1,10 +1,48 @@
 use super::*;
 #[cfg(windows)]
-fn identity(file: &File) -> Option<String> {
+fn change_sequence(file: &File) -> Option<i64> {
+    use std::{mem::offset_of, os::windows::io::AsRawHandle, ptr};
+    use windows_sys::Win32::System::{
+        IO::DeviceIoControl,
+        Ioctl::{FSCTL_READ_FILE_USN_DATA, USN_RECORD_V2, USN_RECORD_V3},
+    };
+    // Two writes can share all FILE_BASIC_INFO timestamps. Read only this
+    // handle's change sequence, not the volume journal. Some volumes lack USNs.
+    let mut buf = [0u8; 1024];
+    let mut len = 0;
+    // SAFETY: synchronous call on a borrowed handle with a live output buffer.
+    let ok = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_READ_FILE_USN_DATA,
+            ptr::null(),
+            0,
+            buf.as_mut_ptr().cast(),
+            buf.len() as u32,
+            &mut len,
+            ptr::null_mut(),
+        )
+    };
+    if ok == 0 || len < 8 {
+        return None;
+    }
+    let offset = match u16::from_le_bytes([buf[4], buf[5]]) {
+        2 => offset_of!(USN_RECORD_V2, Usn),
+        3 => offset_of!(USN_RECORD_V3, Usn),
+        _ => return None,
+    };
+    let record = buf.get(..len as usize)?;
+    Some(i64::from_le_bytes(
+        record.get(offset..offset + 8)?.try_into().ok()?,
+    ))
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_identity(file: &File, independent: bool) -> Option<String> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandle,
-        GetFileInformationByHandleEx,
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FileBasicInfo,
+        GetFileInformationByHandle, GetFileInformationByHandleEx,
     };
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     let mut basic = FILE_BASIC_INFO::default();
@@ -21,10 +59,23 @@ fn identity(file: &File) -> Option<String> {
             return None;
         }
     }
-    Some(format!(
+    if independent
+        && (info.nNumberOfLinks != 1 || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    {
+        return None;
+    }
+    let mut stamp = format!(
         "{}:{}:{}:{}",
         info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow, basic.ChangeTime
-    ))
+    );
+    if let Some(usn) = change_sequence(file) {
+        stamp.push_str(&format!(":usn{usn}"));
+    }
+    Some(stamp)
+}
+#[cfg(windows)]
+fn identity(file: &File) -> Option<String> {
+    windows_identity(file, false)
 }
 #[cfg(unix)]
 fn identity(file: &File) -> Option<String> {

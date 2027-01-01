@@ -23,6 +23,11 @@ mod planner;
 mod tests;
 mod worker;
 
+// Frontend cover jobs share this budget. The engine additionally enforces
+// the actual route's AppConfig cap, which may be lower.
+const COVER_START: usize = 4;
+const COVER_MAX: usize = 5;
+
 pub static SHARED: LazyLock<Mutex<Dispatcher>> =
     LazyLock::new(|| Mutex::new(Dispatcher::new(Instant::now())));
 
@@ -41,6 +46,8 @@ pub enum Work {
     Playback,
     Screen,
     Cover(u64),
+    // A prepared thumbnail uses the engine's separate read budget.
+    PreparedCover,
     Water,
     Updates,
     Discovery,
@@ -56,7 +63,7 @@ impl Work {
         use Work::*;
         match self {
             Interact | Playback => Priority::P0,
-            Screen | Cover(_) => Priority::P1,
+            Screen | Cover(_) | PreparedCover => Priority::P1,
             Water => Priority::P2,
             Updates | Discovery => Priority::P3,
             SyncAll => Priority::P4,
@@ -73,7 +80,7 @@ impl Work {
         self.priority() == Priority::P5
     }
     fn cover(self) -> bool {
-        matches!(self, Self::Cover(_) | Self::IdleCover(_))
+        matches!(self, Self::Cover(_) | Self::IdleCover(_) | Self::PreparedCover)
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +143,9 @@ pub struct Dispatcher {
     last_peer: Option<i64>,
     level: u8,
     fast: u8,
+    cover_window: usize,
+    cover_streak: usize,
+    cover_epoch: u64,
 }
 impl Dispatcher {
     pub(crate) fn matches_scope(&self, account: i64, generation: i64) -> bool {
@@ -155,6 +165,9 @@ impl Dispatcher {
             last_peer: None,
             level: 1,
             fast: 0,
+            cover_window: COVER_START,
+            cover_streak: 0,
+            cover_epoch: 0,
         }
     }
     pub fn idle(&self, now: Instant) -> bool {

@@ -66,9 +66,12 @@ fn historical_batch_preserves_coverage_old_version_and_review_position() {
         assert_eq!(req["ids"], json!((3..=18).rev().collect::<Vec<_>>()));
         let mut out = unknown(req);
         out["rows"][0] = json!({"id":18,"state":"present","message":message(18,99)});
+        out["rows"][0]["message"]["chat"]["protected"] = json!(true);
+        out["rows"][0]["message"]["protected"] = json!(true);
+        out["rows"][0]["message"]["expiring"] = json!(false);
         out["rows"][1] = json!({"id":17,"state":"deleted"});
         let mut denied = message(16, 16);
-        denied["protected"] = json!(true);
+        denied["expiring"] = json!(true);
         out["rows"][2] = json!({"id":16,"state":"present","message":denied});
         Ok(out)
     })

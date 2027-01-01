@@ -1,5 +1,8 @@
 import {useEffect, useRef, useState} from 'react';
+import {useSearchPaging} from './useSearchPaging';
+import {useSearchPlayback} from './searchPlayback';
 import type {Row} from './desktop';
+import {BlockedMedia,useBlockedMedia,type MediaBlocks} from './BlockedMedia';
 import CandidateGrid from './CandidateGrid';
 import {MediaContext, useMedia} from './mediaContext';
 import {catalogStatuses, type CatalogStatusFilter} from './candidateModel';
@@ -15,19 +18,26 @@ export type SearchSettings = {
 export type SearchQuery = Partial<SearchSettings> & {
   peer?:string;includeRemoved?:boolean;text?:string;after?:SearchCursor;limit?:number;
   favoriteKeys?:[string,number,string][];
+  messages?:boolean;blockedMedia?:string[];captionOnly?:boolean;
 };
-export type SearchRow = Row & {sourceTitle:string;removed:boolean};
+export type SearchRow = Row & {sourceTitle:string;removed:boolean;previewAllowed?:boolean};
+export type MessageAttachment = SearchRow & {
+  nameHit:boolean;captionHit:boolean;referenceHit:boolean;matchedName?:string;description?:string;text?:string;
+};
+export type SearchPost = {key:string;published:number;rows:MessageAttachment[]};
 export type SearchPage = {
+  posts?:SearchPost[];
   rows:SearchRow[];after:SearchCursor|null;counts:Record<string,number>;
   matched:number;complete:boolean;total:number|null;
 };
-type Props = {
-  account:string;root:string;currentPeer?:string;text:string;
+export type ResourceSearchProps = {
+  account:string;root:string;currentPeer?:string;text:string;revision?:string;
   query:(query:SearchQuery)=>Promise<SearchPage>;
   preferences:(peer:string|null,settings:SearchSettings|null)=>Promise<SearchSettings>;
   onLocate:(row:SearchRow)=>void;
 };
-const categories = {all:'全部',media:'全部媒体',video:'视频',image:'图片',gif:'GIF',files:'全部文件',audio:'音频',archive:'压缩包',document:'文档',other:'其他'};
+type Props = ResourceSearchProps;
+export const categories = {all:'全部',media:'全部媒体',video:'视频',image:'图片',gif:'GIF',files:'全部文件',audio:'音频',archive:'压缩包',document:'文档',other:'其他'};
 const dateValue = (seconds?:number) => {
   if(seconds==null) return '';
   const d = new Date(seconds*1000);
@@ -75,6 +85,7 @@ function Panel(props:Props){
 const saves = new Map<string,Promise<unknown>>();
 function Results(props:Props & {peer?:string;removed:boolean}){
   const {account,root,text,peer,removed} = props;
+  const blocks=useBlockedMedia(account);
   const media = useMedia();
   const scope = JSON.stringify(['resource-search',media.scope,account,root,peer]);
   const api = useRef(props);
@@ -104,9 +115,8 @@ function Results(props:Props & {peer?:string;removed:boolean}){
   const [retry,setRetry]=useState(0);
   const collection=collectionStoreFor(media.scope);
   const favoriteVersion=settings?.status==='favorite'?`${collection.ready}:${collection.favoriteVersion}`:'';
-  const key=JSON.stringify([settings,text,removed,favoriteVersion]);
+  const key=JSON.stringify([settings,text,removed,favoriteVersion,props.revision]);
   const page=result?.key===key?result.page:undefined;
-  const marker=useRef<HTMLDivElement>(null);
   const more=useRef<()=>void>(()=>{});
   const bad=settings&&invalid(settings);
   useEffect(()=>{
@@ -125,7 +135,7 @@ function Results(props:Props & {peer?:string;removed:boolean}){
           const identity=(row:SearchRow)=>JSON.stringify([row.peer,row.message_id,row.catalog?.item]);
           const seen=new Set(previous.rows.map(identity));
           const extra=data.rows.filter(row=>!seen.has(identity(row)));
-          if(data.after&&!extra.length)throw Error('游标未推进');
+          if(data.after&&(!extra.length||JSON.stringify(data.after)===JSON.stringify(previous.after)))throw Error('游标未推进');
           previous={...data,rows:previous.rows.concat(extra)};
         }else previous=data;
         setResult({key,page:previous});
@@ -136,12 +146,8 @@ function Results(props:Props & {peer?:string;removed:boolean}){
     const timer=setTimeout(request,160);
     return ()=>{active=false;clearTimeout(timer);};
   },[bad,key,peer,settings,text,removed,retry]);
-  useEffect(()=>{
-    if(!marker.current||!page?.after||failure)return;
-    const observer=new IntersectionObserver(entries=>{if(entries.some(entry=>entry.isIntersecting))more.current();},{rootMargin:'240px'});
-    observer.observe(marker.current);
-    return ()=>observer.disconnect();
-  },[page,failure]);
+  const marker=useSearchPaging(failure?undefined:page,more);
+  const visible=page?.rows.filter(blocks.allows)??[];
   return <>
     {warning&&<div role="alert">{warning} <button onClick={()=>{setWarning('');setReload(n=>n+1);}}>重新读取</button></div>}
     {settings&&<div className="rs-tools">
@@ -155,12 +161,13 @@ function Results(props:Props & {peer?:string;removed:boolean}){
       <label><input type="checkbox" checked={settings.filenameOnly} onChange={e=>update({filenameOnly:e.target.checked})}/>仅文件名</label>
       {!peer&&<label><input type="checkbox" checked={!!settings.alwaysMedia} onChange={e=>update({alwaysMedia:e.target.checked})}/>每次打开群组默认媒体</label>}
       <RangeControls settings={settings} update={update}/>
+      <BlockedMedia blocks={blocks}/>
     </div>}
     {bad?<p role="alert">请检查大小、分辨率或日期范围</p>:failure?<p role="alert">{failure} <button onClick={()=>setRetry(n=>n+1)}>重试</button></p>:!page&&!warning?<p role="status">正在查询本地索引…</p>:null}
     {page&&<>
       <p role="status">本地命中 {page.matched} 项 · 范围内资源{totalLabel(page)}{!page.complete?' · 尚未收全，仅显示已收录资源':''}</p>
-      {page.rows.length>0?<LocalGrid rows={page.rows} root={root} scope={scope} onLocate={props.onLocate}/>:<p className="dim">没有匹配的本地资源</p>}
-      <div ref={marker}>{page.after?'向下滚动加载更多':''}</div>
+      {visible.length>0?<LocalGrid blocks={blocks} rows={visible} root={root} scope={scope} searchKey={key} onLocate={props.onLocate}/>:<p className="dim">{page.rows.length?'已加载的匹配资源均已屏蔽':'没有匹配的本地资源'}</p>}
+      {page.after&&<div key={page.rows.length} className="search-tail" ref={marker} aria-hidden="true"/>}
     </>}
   </>;
 }
@@ -171,26 +178,20 @@ export function totalLabel(page:Pick<SearchPage,'total'|'complete'>){
   return page.total==null?'总量统计中':`共${page.complete?'':'约'} ${page.total} 项`;
 }
 
-// No fallback to a network stream, including when a local lease expires or the
-// player advances with arrow keys. Keep original identity/status for location.
-function LocalGrid({rows,root,scope,onLocate}:{rows:SearchRow[];root:string;scope:string;onLocate:Props['onLocate']}){
+// Resource browsing stays passive; only explicit selection reaches the player.
+function LocalGrid({blocks,rows,root,scope,searchKey,onLocate}:{blocks:MediaBlocks;rows:SearchRow[];root:string;scope:string;searchKey:string;onLocate:Props['onLocate']}){
   const media=useMedia();
-  const offline=(r:Row):Row=>r.catalog&&['normal','replaced'].includes(r.catalog.remote)
-    ? {...r,catalog:{...r.catalog,remote:'unknown'}} : r;
-  const safe={...media,hover:()=>{},open:(row:Row,list:Row[])=>{
-    if(row.catalog&&media.local(row))media.open(offline(row),list.filter(r=>r.catalog&&media.local(r)).map(offline));
-  },download:async()=>{throw Error('请先定位到原群');}};
-  const localRows=rows.map(offline);
-  const gridOptions={localOnly:true,onLocate:(row:Row)=>{
-    const index=localRows.indexOf(row);
-    if(index>=0)onLocate(rows[index]);
-  }};
+  const open=useSearchPlayback();
+  const safe={...media,hover:()=>{},open:(row:Row)=>open(row as SearchRow,rows),
+    download:async()=>{throw Error('请先定位到原群');}};
+  const gridOptions={localOnly:true,onLocate:(row:Row)=>onLocate(row as SearchRow)};
   return <MediaContext.Provider value={safe}>
     <div className="rs-tools"><label>定位到原群<select aria-label="定位资源来源" value="" onChange={e=>{if(e.target.value)onLocate(rows[Number(e.target.value)]);}}>
       <option value="">选择资源…</option>
       {rows.map((row,i)=><option key={i} value={i}>{row.sourceTitle}{row.removed?'（已移除）':''} · #{row.message_id} · {row.name}</option>)}
     </select></label></div>
-    <CandidateGrid group {...gridOptions} scope={scope} proxy="" busy={false} enqueue={safe.download}
-      result={{rows:localRows,root,count:rows.length,bytes:rows.reduce((n,r)=>n+(r.size??0),0)}}/>
+    <CandidateGrid group blocks={blocks} {...gridOptions} scope={scope} proxy="" busy={false} enqueue={safe.download}
+      searchCovers={{key:searchKey,rows}}
+      result={{rows,root,count:rows.length,bytes:rows.reduce((n,r)=>n+(r.size??0),0)}}/>
   </MediaContext.Provider>;
 }

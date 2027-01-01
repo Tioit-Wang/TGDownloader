@@ -220,6 +220,9 @@ async function runMain() {
   eq(loading.dataset.state, 'playing', 'state playing');
   eq(getComputedStyle(loading).display, 'none', 'loading hidden while playing');
   eq(getComputedStyle(play).display, 'none', 'play hidden while inline video');
+  assert(!video.closest('[title]'), 'inline video must not inherit a metadata tooltip');
+  eq(slot.querySelector('.cg-title').textContent, 'video-100.webm', 'card title retained during preview');
+  assert(slot.querySelector('.candidate-open').getAttribute('aria-description')?.includes('video-100.webm'), 'video details accessible without a tooltip');
 
   video.dispatchEvent(new Event('seeking'));
   eq(loading.dataset.phase, 'buffering', 'seeking returns buffering');
@@ -742,7 +745,9 @@ window.__card.bufferBar = async () => {
     near(spans[1].width, 15 / 120 * 100, 'post-seek segment width');
     assert(spans[0].left + spans[0].width < spans[1].left - 1, 'unloaded hole 10-70 stays visible');
 
-    // 3. Keyboard seek and pointer scrub still work and never rewrite buffered segments.
+    // 3. Arrows navigate in floating mode; fullscreen ArrowRight seeks five seconds.
+    document.querySelector('.fp-head button[aria-label="全屏"]').click();
+    await wait(() => document.querySelector('.fp-root[data-mode="full"]'), 'fullscreen before keyboard seek');
     window.dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowRight', cancelable: true}));
     await wait(() => video.currentTime === 77, 'keyboard seek');
     await wait(() => Math.abs(played() - 77 / 120 * 100) < .02, 'played progress follows keyboard seek');

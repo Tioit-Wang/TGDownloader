@@ -71,7 +71,7 @@ async function visit(){
   await js('probe.authorize()');
   await wait(`probe.heads===1&&probe.held>0&&${ids}==='#21,#20'`,'authorized-head-and-cover');
   await assertUI('A1 authorized: #21 + cover, same visit',`!probe.released`);
-  await js("probe.phase='refresh'");await click('.preview-tools button','刷新');
+  await js("probe.phase='refresh'");await click('.feed-sync button');
   await wait(`probe.heads===2&&${ids}==='#22,#21,#20'`,'manual-refresh');
   await assertUI('A1 refresh #22; heads=2 tracking/subscription/queue=0/0/0',`probe.opens===1&&!probe.closes&&probe.held>0`);
   const before=await js("probe.phase='leave';probe.remote");
@@ -85,7 +85,8 @@ async function visit(){
     `${current}&&probe.remote===${before}&&probe.opens===1&&probe.closes===1`);
 }
 async function search(){
-  await js("probe.phase='search'");await input('.group-column input[aria-label="搜索资源"]');
+  await js("probe.phase='search'");await click('.desk-rail [aria-label="搜索"]');
+  await input('.search-page input[type="search"]');await click('.ms-mode button','按资源');
   const origins=`[...document.querySelectorAll('.resource-search .cg-origin')].filter(e=>e.checkVisibility()).map(e=>e.innerText.split(' ')[0]).sort().join(',')`;
   const checkbox=`[...document.querySelectorAll('.resource-search label')].find(e=>e.innerText.includes('包含已移除'))?.querySelector('input')`;
   await wait(`${origins}==='Fixture_T'`,'default-search');
@@ -104,6 +105,8 @@ async function search(){
 }
 try{
   vite=await viteServer({configFile:false,envFile:false,cacheDir:join(work,'cache'),
+    resolve:{dedupe:['react','react-dom']},
+    optimizeDeps:{include:['react','react-dom/client','react/jsx-runtime','react/jsx-dev-runtime','@tauri-apps/api/core','@tauri-apps/api/event']},
     server:{middlewareMode:true,hmr:false,watch:null},logLevel:'silent'});
   http=createServer((req,res)=>{
     res.setHeader('Content-Security-Policy',"default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src blob:");
@@ -127,7 +130,7 @@ try{
     const msg=JSON.parse(data),{id,method,params}=msg;
     if(id){pending.get(id)?.(msg);pending.delete(id);return;}
     if(method==='Page.loadEventFired')loaded=true;
-    if(method==='Runtime.exceptionThrown')errors.push('page-exception');
+    if(method==='Runtime.exceptionThrown')errors.push(params.exceptionDetails.exception?.description?.split('\n').slice(0,3).join(' ')??'page-exception');
     if(method==='Fetch.requestPaused'){
       const {requestId,request}=params,local=new URL(request.url).origin===origin;
       if(!local)errors.push('nonlocal-request');

@@ -13,8 +13,7 @@ Object.assign(process.env, {
 const recipe = new URL('./build-engine.mjs', import.meta.url);
 const text = readFileSync(recipe, 'utf8')
   .replaceAll('import.meta.url', JSON.stringify(recipe.href))
-  .replace("'./engine-hints.mjs'", JSON.stringify(new URL('./engine-hints.mjs', recipe).href))
-  .replace("'./engine-playback.mjs'", JSON.stringify(new URL('./engine-playback.mjs', recipe).href));
+  .replace(/'\.\/(engine-[\w-]+\.mjs)'/g, (_, name) => JSON.stringify(new URL(name, recipe).href));
 const start = text.indexOf("  run(build,'cargo','test','--locked');");
 const end = text.lastIndexOf('} finally');
 assert(start > 0 && end > start);

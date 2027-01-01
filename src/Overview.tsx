@@ -45,7 +45,7 @@ export default function Overview({speed,hidden=false}:{speed:number;hidden?:bool
     {error?<p role="alert">{error}</p>:!busy&&data?.exported!==undefined&&<p role="status">{data.exported?'已导出，来源已编号，不含文件名和路径。':'已取消导出'}</p>}
     {data&&<>
       <p>{snapshot?.services} · 磁盘可用 {data.free===null?'未知':formatBytes(data.free)}</p>
-      <p>队列 · {Object.entries(data.queue).map(([s,n])=>`${STATE_LABEL[s]??s} ${n}`).join(' · ')||'暂无任务'}</p>
+      <p>下载状态 · {Object.entries(data.queue).map(([s,n])=>`${STATE_LABEL[s]??s} ${n}`).join(' · ')||'暂无任务'}</p>
       {repairNote&&<p role="status">{repairNote}</p>}
       {!!data.missing&&<div><p role="alert">{data.missing} 项完成记录缺少匹配回执，未计入成功数。修复会读取原文件并核对 SHA-256，不会修改文件。</p><button disabled={busy} onClick={()=>void load(false,true)}>校验并修复缺失索引</button></div>}
       <select aria-label="统计分组" value={dimension} onChange={e=>{setDimension(e.target.value as Dimension);setOffset(0)}}>{Object.entries(dimensions).map(([key,label])=><option key={key} value={key}>{label}</option>)}</select>

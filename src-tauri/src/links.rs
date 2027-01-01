@@ -33,7 +33,7 @@ pub(crate) enum RequestFailure {
 impl RequestFailure {
     pub(crate) fn from_wire(code: &str) -> Self {
         match code {
-            PLATFORM_WAIT => Self::PlatformWait,
+            PLATFORM_WAIT | "transport_flood" => Self::PlatformWait,
             "channel_private" | "peer_not_resolved" | "chat_admin_required" => Self::Access,
             "no_album" => Self::Album,
             "no_cover" | "cover_too_large" => Self::NoCover,
@@ -88,9 +88,10 @@ fn parse(line: &str) -> Option<Link> {
     let path = line
         .strip_prefix("https://t.me/")
         .or_else(|| line.strip_prefix("t.me/"))?;
-    let (path, single) = match path.split_once('?') {
-        None => (path, false),
-        Some((p, "single")) => (p, true),
+    // Telegram may copy an album member with ?single. Imported links always expand the album.
+    let path = match path.split_once('?') {
+        None => path,
+        Some((p, "single")) => p,
         _ => return None,
     };
     let parts: Vec<_> = path.trim_end_matches('/').split('/').collect();
@@ -134,7 +135,7 @@ fn parse(line: &str) -> Option<Link> {
         }
         _ => return None,
     };
-    Some(Link { peer, id, single })
+    Some(Link { peer, id, single: false })
 }
 pub(crate) fn query(w: &mut Worker, req: Value) -> Result<Value> {
     let id = w.send(req, Duration::from_secs(40)).map_err(ipc_failure)?;
@@ -157,17 +158,19 @@ pub(crate) fn query(w: &mut Worker, req: Value) -> Result<Value> {
                 "content_protected" => 6,
                 "invalid_request" => 7,
                 "wrong_peer" => 8,
+                "cover_batch_expired" => 9,
                 _ => 0,
             },
         );
+        if code == "cover_batch_expired" { return Err("封面引用已过期"); }
         return Err(failure.signal());
     }
     Ok(event.data)
 }
 fn resolve(w: &mut Worker, link: &Link) -> Result<Vec<Value>> {
     let chat = query(w, json!({"method":"resolve_chat","peer":link.peer}))?;
-    if chat["protected"] != false {
-        return Err("会话禁止保存");
+    if !chat["protected"].is_boolean() {
+        return Err("会话信息不完整");
     }
     let peer = chat["id"].as_str().ok_or("会话无效")?;
     let data = query(w, json!({"method":"messages","peer":peer,"ids":[link.id]}))?;
@@ -178,9 +181,7 @@ fn resolve(w: &mut Worker, link: &Link) -> Result<Vec<Value>> {
     if msg["id"] != link.id || msg["chat"]["id"] != peer {
         return Err("消息来源不匹配");
     }
-    if msg["protected"] != false {
-        return Err("消息禁止保存");
-    }
+    check_message(msg)?;
     if !link.single && msg["group_id"].is_string() {
         let album = query(
             w,
@@ -203,10 +204,23 @@ use versions::resolve_version;
 fn media(m: &Value) -> Result<Value> {
     parse_media(m, false)
 }
-fn parse_media(m: &Value, browsing: bool) -> Result<Value> {
-    if m["protected"] != false || m["chat"]["protected"] != false {
-        return Err("内容受保护，禁止保存");
+const EXPIRY_UNKNOWN: &str = "请更新引擎以核验消息有效期";
+// Forwarding restrictions are independent of read access and message expiry.
+pub(crate) fn check_message(m: &Value) -> Result<()> {
+    if !m["protected"].is_boolean() || !m["chat"]["protected"].is_boolean() {
+        return Err(NETWORK);
     }
+    match m.get("expiring") {
+        // Older sidecars merged ttl_period into the message flag. Never treat
+        // that ambiguous response as a non-expiring media source.
+        None if m["protected"] == true => Err(EXPIRY_UNKNOWN),
+        None | Some(Value::Bool(false)) => Ok(()),
+        Some(Value::Bool(true)) => Err("限时消息禁止保存"),
+        _ => Err(NETWORK),
+    }
+}
+fn parse_media(m: &Value, browsing: bool) -> Result<Value> {
+    check_message(m)?;
     let a = &m["media"];
     let ext = match (a["kind"].as_str(), a["mime"].as_str()) {
         (Some("photo" | "document"), Some("image/jpeg")) => "jpg",

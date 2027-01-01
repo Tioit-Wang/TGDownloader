@@ -36,10 +36,10 @@ fn card(db: &Store, t: Ticket) -> Value {
 #[test]
 fn timestamps_follow_message_not_filtered_position() {
     let (_dir, _db, t, _) = empty_catalog();
-    let mut protected = message(8, 4);
-    protected["protected"] = json!(true);
-    protected["edit_date"] = json!(90);
-    let raw = json!({"items":[protected,video(1,50),message(6,3)],"next_cursor":null});
+    let mut expiring = message(8, 4);
+    expiring["expiring"] = json!(true);
+    expiring["edit_date"] = json!(90);
+    let raw = json!({"items":[expiring,video(1,50),message(6,3)],"next_cursor":null});
     let (page, rows) = scanned_page(t, raw, None).unwrap().unwrap();
     assert_eq!(page.scanned, Span { lo: 6, hi: 8 });
     assert_eq!(rows.len(), 2);
@@ -47,7 +47,7 @@ fn timestamps_follow_message_not_filtered_position() {
     assert_eq!(rows[0]["edit_date"], 50);
     assert!(rows[1].get("edit_date").is_none());
     assert_eq!(page.resources[0].published, 42);
-    println!("INTAKE A4 protected skipped; message 7 edit=50 date=42; message 6 unedited");
+    println!("INTAKE A4 expiring skipped; message 7 edit=50 date=42; message 6 unedited");
 }
 
 #[test]

@@ -1,14 +1,15 @@
-// Test-only Tauri boundary for T4a S4 / T5d manual save-copy UI.
+// Test-only Tauri boundary for the download center, mixed media link submit and automatic progress UI.
 // Pure synthetic rows and a temporary browser; no real account, disk, network or build output.
 import {createElement as h, useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import '../src/App.css';
 import '../src/Groups.css';
 import LinkPreview from '../src/LinkPreview.tsx';
+import CandidateGrid from '../src/CandidateGrid.tsx';
 import {useMedia} from '../src/mediaContext.ts';
 
 const probe = window.probe = {
-  rows: [], preview: null, previewCount: 1,
+  rows: [], preview: null, previewCount: 1, queueReads: 0, listeners: [], eventSeq: 0, callbackSeq: 0,
   calls: [], ipc: [], manualCalls: [], transfers: [], errors: [], nav: [],
   failManual: false, holdManual: false, releaseManual: null, failAction: null,
   manualRow: {line: 1, peer: '-1001000000501', message_id: 501, media_id: 'document:501', size: 1234, kind: 'video', title: '合成视频', path: '-1001000000501/501_document_501.mp4'},
@@ -24,16 +25,35 @@ function resetProbe() {
   probe.preview = null;
   probe.previewCount = 1;
   probe.previewCalls = 0;
+  probe.queueReads = 0;
+  probe.listeners = [];
   probe.failManual = false;
   probe.holdManual = false;
   probe.releaseManual = null;
   probe.failAction = null;
 }
 
+window.__t4aCallbacks = new Map();
+window.__t4aEmit = (event, payload) => {
+  const entry = [...probe.listeners].reverse().find(item => item.event === event);
+  const callback = entry && window.__t4aCallbacks.get(entry.handler);
+  if (!callback) throw Error('缺少合成事件监听 ' + event);
+  callback({event, id: entry.id, payload});
+  return true;
+};
 window.__t4aInvoke = async (cmd, args = {}) => {
+  if (cmd === 'plugin:event|listen') {
+    const id = ++probe.eventSeq;
+    probe.listeners.push({event: args.event, handler: args.handler, id});
+    return id;
+  }
+  if (cmd === 'plugin:event|unlisten') return;
   probe.ipc.push(cmd);
   if (cmd === 'queue_action') {
-    if (args.action === 'list') return {rows: structuredClone(probe.rows), changed: 0};
+    if (args.action === 'list') {
+      probe.queueReads++;
+      return {rows: structuredClone(probe.rows), changed: 0};
+    }
     const ids = [...(args.ids ?? [])];
     probe.calls.push([args.action, ids]);
     if (probe.failAction === args.action) {
@@ -59,21 +79,37 @@ window.__t4aInvoke = async (cmd, args = {}) => {
       probe.failManual = false;
       throw Error('合成手动提交失败');
     }
-    return cmd === 'enqueue_group' ? args.choices.length : (args.indices?.length ?? probe.previewCount);
+    if (cmd === 'download_preview') {
+      const rows = (probe.preview?.rows ?? []).filter((_, index) => (args.indices ?? []).includes(index));
+      if (rows.length) {
+        probe.rows = rows.map((row, index) => makeRow(401 + index, 'waiting', {
+          origin: 'manual', started: false, peer: row.peer, message: row.message_id,
+          media_id: row.media_id, bytes: row.size, path: row.path,
+        }));
+      }
+      return args.indices?.length ?? probe.previewCount;
+    }
+    return args.choices.length;
   }
   if (cmd === 'download_quota') {
     return {daily: 1_000_000_000, monthly: 10_000_000_000, start: 0, end: 0, today: 0, month: 0, confirmed: 0, day: '合成日', open: true};
   }
   if (cmd === 'preview_cache') return null;
   if (cmd === 'media_covers') {
-    const row = mixedRows().find(item => item.state === 'downloading');
-    const choice = args.choices?.[0];
-    if (args.peer !== row.peer || args.choices?.length !== 1 || choice.message_id !== row.message ||
-        choice.media_id !== row.media_id || choice.size !== row.bytes) {
+    const downloading = probe.rows.filter(item => item.state === 'downloading');
+    const choices = args.choices ?? [];
+    // The link preview can request its own two covers before confirmation.
+    const preview=linksArea()&&probe.preview?.rows;
+    if(preview&&choices.length>0&&choices.length<=2&&choices.every(choice=>preview.some(row=>
+      !row.downloadBlocked&&row.peer===args.peer&&row.message_id===choice.message_id&&
+      row.media_id===choice.media_id&&row.size===choice.size)))return choices.map(()=>null);
+    if (!choices.length || choices.length > 2 || choices.some(choice =>
+      !downloading.some(row => row.peer === args.peer && row.message === choice.message_id &&
+        row.media_id === choice.media_id && row.bytes === choice.size))) {
       probe.errors.push('media_covers:invalid');
       throw Error('unexpected synthetic queue cover');
     }
-    return [null];
+    return choices.map(() => null);
   }
   if (cmd === 'media_page') {
     const filter = args.filter;
@@ -95,10 +131,26 @@ window.__t4aInvoke = async (cmd, args = {}) => {
     probe.transfers.push(structuredClone(args));
     return null;
   }
+  if (cmd === 'media_action') {
+    if (!probe.rows.some(row => row.id === args.id && row.state === 'completed')) {
+      probe.errors.push('media_action:invalid');
+      throw Error('unexpected synthetic media action');
+    }
+    return '';
+  }
   probe.errors.push(cmd);
   throw Error('unexpected IPC: ' + cmd);
 };
-window.__TAURI_INTERNALS__ = {invoke: (cmd, args) => window.__t4aInvoke(cmd, args)};
+window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {unregisterListener() {}};
+window.__TAURI_INTERNALS__ = {
+  transformCallback(callback, once = false) {
+    const id = ++probe.callbackSeq;
+    window.__t4aCallbacks.set(id, once ? value => { window.__t4aCallbacks.delete(id); return callback(value); } : callback);
+    return id;
+  },
+  unregisterCallback(id) { window.__t4aCallbacks.delete(id); },
+  invoke: (cmd, args) => window.__t4aInvoke(cmd, args),
+};
 
 const root = createRoot(document.getElementById('root'));
 const q = selector => document.querySelector(selector);
@@ -133,16 +185,22 @@ const makeRow = (id, state, extra = {}) => ({
 });
 const idsOf = () => qa('.qc-card').map(node => Number(node.dataset.id)).join(',');
 const card = id => q(`.qc-card[data-id="${id}"]`);
-const tabs = () => qa('.qc-tab');
+const topTabs = () => qa('.qc-tabs > .qc-tab').filter(button => !button.closest('.queue-cards'));
+const topTab = label => topTabs().find(button => text(button) === label);
+const tabs = () => qa('.queue-cards .qc-tab');
 const tabByName = label => tabs().find(button => text(button.querySelector('.qc-tab-label')) === label);
 const sourceChip = origin => q(`.qc-source-chip[data-origin="${origin}"]`);
 const sourceCounts = () => Object.fromEntries(qa('.qc-source-chip').map(button => [button.dataset.origin, text(button.querySelector('.qc-source-count'))]));
-const tabCounts = () => qa('.qc-tab-count').map(node => text(node)).join(',');
+const tabCounts = () => qa('.queue-cards .qc-tab-count').map(node => text(node)).join(',');
+const linksPanel = () => qa('.links').find(panel => !panel.closest('[hidden]') && panel.querySelector('textarea'));
+const linksArea = () => linksPanel()?.querySelector('textarea');
+const previewButton = () => [...(linksPanel()?.querySelectorAll('.preview-tools button') ?? [])]
+  .find(button => ['预览链接', '正在读取…'].includes(text(button)));
 const selectedCount = () => Number(text(q('.queue-selected'))?.match(/\d+/)?.[0] ?? -1);
 const resultCount = () => Number(text(q('.qc-result'))?.match(/\d+/)?.[0] ?? -1);
 const batchButton = label => qa('.qc-batch-btn').find(button => text(button).startsWith(label));
-const noticeText = () => text(q('.save-copy-notice'));
 const alertText = () => text(q('[role="alert"]'));
+const hasSaveCopyUi = () => !!q('.save-copy-option') || qa('[class*="save-copy"]').length > 0;
 
 let mountId = 0;
 let manualKey = 0;
@@ -160,19 +218,23 @@ async function unmount() {
 function ManualHost(props) {
   const [busy, setBusy] = useState(false);
   probe.setHostBusy = setBusy;
-  return h(LinkPreview, {...props, busy, setBusy});
+  return h(LinkPreview, {...props, busy, setBusy}, h(ManualLauncher, {busy}));
 }
-function ManualLauncher() {
+function ManualLauncher({busy}) {
   const media = useMedia();
-  return h('button', {type: 'button', id: 'manual-download', onClick: () => { void media.download([probe.manualRow]); }}, '合成手动下载');
+  const rows = [probe.manualRow, {...probe.manualRow, message_id:502, media_id:'document:502', title:'合成视频 2', variants:[
+    {media_id:'document:502',size:1234,width:1280,height:720}, {media_id:'document:702',size:900,width:640,height:360},
+  ]}];
+  return h(CandidateGrid, {group:true,cacheOnly:true,busy,scope:'silent-group',proxy:media.proxy,
+    result:{rows,root:'demo-root',count:2,bytes:2468},enqueue:indices=>media.download(indices.map(i=>rows[i]))});
 }
 function manualTree(key, props) {
-  return h(ManualHost, {key, ...props}, h(ManualLauncher));
+  return h(ManualHost, {key, ...props});
 }
 function renderManual(directory = 'demo-root') {
   manualKey++;
   manualProps = {
-    user: 'demo-user', directory, peers: [], enabled: true, proxy: '127.0.0.1:1',
+    user: 'demo-user', directory, generation: 1, peers: [], enabled: true, proxy: '127.0.0.1:1',
     view: 'groups', category: '下载规则', settings: () => {}, navigate: view => probe.nav.push(view),
     searchText: '', localOnly: false,
   };
@@ -184,7 +246,7 @@ function rerenderManualDirectory(directory) {
 }
 function queueTree(key) {
   return h(LinkPreview, {
-    key, user: 'demo-user', directory: 'demo-root', peers: [], enabled: true, proxy: '',
+    key, user: 'demo-user', directory: 'demo-root', generation: 1, peers: [], enabled: true, proxy: '',
     busy: false, setBusy: () => {}, view: 'queue', category: '传输与额度',
     settings: () => {}, navigate: () => {}, searchText: '', localOnly: false,
   });
@@ -194,7 +256,12 @@ async function openQueue(rows) {
   probe.rows = rows.map(row => ({...row}));
   await unmount();
   await renderTree(queueTree('queue-' + (++mountId)));
-  await wait(() => q('#queue-title'), 'queue title');
+  await wait(() => text(q('#queue-title')) === '下载中心', 'download center title');
+  await wait(() => topTabs().length === 3, 'download center tabs');
+  check(topTabs().map(text).join(',') === '下载任务,消息链接,待确认', 'tab labels ' + topTabs().map(text).join(','));
+  check(topTab('下载任务').getAttribute('aria-selected') === 'true', 'default 下载任务 tab');
+  check(!q('.queue-primary') && !q('.queue-btn-ghost') && !q('.queue-controls'), 'manual run/refresh controls removed');
+  check(!document.body.innerText.includes('执行队列') && !document.body.innerText.includes('手动任务点击') && !document.body.innerText.includes('暂未读取队列，请刷新'), 'legacy queue copy remains');
   await wait(() => qa('.qc-card').length > 0 || q('.qc-empty'), 'queue rows');
 }
 async function openManual() {
@@ -202,14 +269,10 @@ async function openManual() {
   probe.rows = [];
   await unmount();
   await renderManual('demo-root');
-  await wait(() => q('.save-copy-option') && q('#manual-download'), 'manual surface');
-  await wait(() => !saveBox().disabled, 'save copy option enabled');
+  await wait(() => q('.candidate-check') && q('.work-tools'), 'manual surface');
   // Let mount-only effects (workspace reset) settle before a scripted click, mirroring a real user.
   await new Promise(resolve => setTimeout(resolve, 60));
-  await wait(() => !saveBox().disabled, 'save copy option still enabled');
 }
-const saveBox = () => q('.save-copy-option .save-copy-check');
-const saveOption = () => q('.save-copy-option');
 
 const mixedRows = () => [
   makeRow(101, 'waiting', {origin: 'manual', started: false, path: 'manual/wait.mp4'}),
@@ -240,9 +303,9 @@ async function phaseQueueMixed() {
   check(text(card(104).querySelector('.qc-flag-started')) === '已起传', 'started badge');
   check(text(card(107).querySelector('.qc-flag-dedup')) === '疑似重复', 'dedup mark badge');
   check(card(103).querySelector('.qc-flag-dedup') === null, 'dedup false hidden');
-  check(text(card(101).querySelector('.qc-dispatch')).includes('未派发原因') && text(card(101).querySelector('.qc-dispatch')).includes('手动任务'), 'manual waiting reason note');
-  check(text(card(102).querySelector('.qc-dispatch')).includes('历史批量任务'), 'history waiting reason note');
-  check(text(card(103).querySelector('.qc-dispatch')).includes('尚未起传') && text(card(103).querySelector('.qc-dispatch')).includes('订阅授权'), 'subscription waiting reason note');
+  check(text(card(101).querySelector('.qc-dispatch')).includes('准备下载') && text(card(101).querySelector('.qc-dispatch')).includes('手动任务') && text(card(101).querySelector('.qc-dispatch')).includes('开始前会核对'), 'manual waiting reason note');
+  check(text(card(102).querySelector('.qc-dispatch')).includes('准备下载') && text(card(102).querySelector('.qc-dispatch')).includes('历史批量任务'), 'history waiting reason note');
+  check(text(card(103).querySelector('.qc-dispatch')).includes('准备下载') && text(card(103).querySelector('.qc-dispatch')).includes('尚未起传') && text(card(103).querySelector('.qc-dispatch')).includes('订阅授权'), 'subscription waiting reason note');
   check(card(104).querySelector('.qc-dispatch') === null && card(104).querySelector('.qc-reason') === null, 'started downloading has no derived note');
   check(text(card(105).querySelector('.qc-reason')) === 'Bot 提交已失效' && card(105).querySelector('.qc-dispatch') === null, 'backend reason wins');
   check(text(card(108).querySelector('.qc-reason')) === '订阅授权已撤销' && card(108).querySelector('.qc-dispatch') === null, 'revoked subscription reason');
@@ -379,9 +442,9 @@ async function phaseQueueBatch() {
   await wait(() => !!q('.task-popup[open]'), 'menu open');
   check(text(q('.task-popup[open] .qc-menu-title')) === '已选 3 项', 'menu uses selected visible intersection ' + text(q('.task-popup[open] .qc-menu-title')));
   const pauseItem = qa('.task-popup[open] .qc-menu-item').find(button => text(button).startsWith('暂停'));
-  const resumeItem = qa('.task-popup[open] .qc-menu-item').find(button => text(button).startsWith('继续'));
+  const resumeItem = qa('.task-popup[open] .qc-menu-item').find(button => text(button).startsWith('恢复'));
   check(pauseItem && text(pauseItem) === '暂停1' && !pauseItem.disabled, 'menu pause only eligible selected ' + text(pauseItem));
-  check(resumeItem && text(resumeItem) === '继续2' && !resumeItem.disabled, 'menu resume counts selected paused rows only ' + text(resumeItem));
+  check(resumeItem && text(resumeItem) === '恢复2' && !resumeItem.disabled, 'menu resume counts selected paused rows only ' + text(resumeItem));
   const callsBefore = probe.calls.length;
   sourceChip('bot').click();
   await wait(() => !q('.task-popup[open]') && resultCount() === 1 && idsOf() === '304', 'source switch closes anchored menu');
@@ -440,161 +503,162 @@ async function phaseQueueNarrow() {
 
 async function phaseManualDefault() {
   await openManual();
-  check(!saveBox().checked && saveOption().dataset.checked === 'false', 'default unchecked');
-  const body = text(saveOption());
-  check(body.includes('另存一份') && body.includes('仅本次手动下载') && body.includes('不修改全局或群的去重策略') && body.includes('自动复位'), 'copy option wording');
-  q('#manual-download').click();
-  await wait(() => probe.manualCalls.length === 1, 'default manual call');
-  const {cmd, args} = probe.manualCalls[0];
-  check(cmd === 'enqueue_group', 'default uses enqueue_group');
-  check(!('saveCopy' in args) || args.saveCopy === false, 'default omits saveCopy or false', JSON.stringify(args));
-  check(args.group === probe.manualRow.peer && args.root === 'demo-root' && args.proxy === '127.0.0.1:1', 'enqueue_group scope');
-  check(JSON.stringify(args.choices) === JSON.stringify([{message_id: 501, media_id: 'document:501', size: 1234}]), 'enqueue_group choices ' + JSON.stringify(args.choices));
-  await wait(() => probe.nav.includes('queue'), 'default navigates queue');
-  check(!saveBox().checked && !q('.save-copy-notice'), 'default stays unchecked without notice');
-  check(probe.errors.length === 0, 'unexpected IPC manual default ' + probe.errors.join(','));
-  return 'enqueue_group keeps saveCopy false/omitted';
-}
-
-async function phaseManualCopyStart() {
-  await openManual();
-  saveBox().click();
-  await wait(() => saveBox().checked, 'checkbox checked');
-  check(saveOption().dataset.checked === 'true', 'checked visual state');
-  check(text(q('.save-copy-state')).includes('已开启') && text(q('.save-copy-state')).includes('自动复位'), 'checked state text ' + text(q('.save-copy-state')));
-  check(probe.errors.length === 0, 'unexpected IPC manual copy start ' + probe.errors.join(','));
-  return 'checking save copy shows single-use state';
-}
-
-async function phaseManualCopySubmit() {
-  check(saveBox().checked, 'precondition checked');
-  probe.holdManual = true;
-  probe.manualCalls = [];
-  q('#manual-download').click();
-  await wait(() => probe.manualCalls.length === 1 && saveBox().disabled, 'locked during submit');
-  check(text(q('.save-copy-state')).includes('正在处理当前请求'), 'busy hint ' + text(q('.save-copy-state')));
-  const {cmd, args} = probe.manualCalls[0];
-  check(cmd === 'enqueue_group' && args.saveCopy === true, 'saveCopy true passed');
-  check(JSON.stringify(args.choices) === JSON.stringify([{message_id: 501, media_id: 'document:501', size: 1234}]), 'checked choices');
-  check(args.group === probe.manualRow.peer && args.root === 'demo-root', 'checked scope');
+  check(!!q('.work-tools') && qa('.work-tools button').some(button => text(button).includes('筛选规则')), 'workbench keeps .work-tools and filter rules');
+  check(!q('.work-tools .desk-seg') && !qa('.work-tools button').some(button => ['群组媒体', '消息链接'].includes(text(button))), 'workbench removes media/message link switch');
+  check(!hasSaveCopyUi(), 'save-copy option removed');
+  check(!q('textarea'), 'message links textarea removed from workbench');
+  const reads=probe.queueReads, first=q('.candidate-check'), grid=q('.candidate-grid');
+  first.click();await wait(()=>q('.cg-sel-go'),'selected group card');
+  probe.holdManual=true;
+  q('.cg-sel-go').click();
+  await wait(()=>probe.releaseManual,'one click submits without confirmation');
+  check(!q('.cg-dialog')&&!probe.nav.length&&grid.isConnected,'no modal or navigation while submitting');
+  qa('.candidate-check')[1].click();await wait(()=>qa('.candidate-check:checked').length===2,'select another item while submitting');
   probe.releaseManual();
-  await wait(() => !saveBox().checked && !!q('.save-copy-notice'), 'reset after success');
-  check(!saveBox().disabled, 'enabled after success');
-  check(saveOption().dataset.checked === 'false', 'unchecked visual state');
-  check(noticeText().includes('已提交另存一份请求（1 项）') && noticeText().includes('已复位'), 'success notice ' + noticeText());
-  check(text(q('.queue-notice')).includes('另存一份独立副本'), 'queue notice mentions copy');
-  check(probe.nav.includes('queue'), 'success still navigates queue');
-  check(probe.errors.length === 0, 'unexpected IPC manual copy submit ' + probe.errors.join(','));
-  return 'saveCopy=true once, locked while submitting, reset with status notice on success';
+  await wait(() => probe.manualCalls.length === 1, 'group manual call');
+  const {cmd, args} = probe.manualCalls[0];
+  check(cmd === 'enqueue_group', 'group uses enqueue_group');
+  check(!('saveCopy' in args) && !Object.keys(args).some(key => /save.?copy/i.test(key)), 'group submit must not pass saveCopy ' + JSON.stringify(args));
+  check(args.group === probe.manualRow.peer && args.root === 'demo-root' && args.proxy === '127.0.0.1:1', 'group enqueue scope');
+  check(JSON.stringify(args.choices) === JSON.stringify([{message_id: 501, media_id: 'document:501', size: 1234}]), 'group choices ' + JSON.stringify(args.choices));
+  await wait(() => probe.queueReads>reads&&!first.checked, 'background task refresh');
+  check(!probe.nav.length&&grid.isConnected&&qa('.candidate-check')[1].checked&&!q('.queue-notice')&&!q('.cg-dialog'),'success keeps unrelated selection and stays on the list');
+  qa('.candidate-check')[1].click();await wait(()=>!q('.cg-sel-go'),'clear selection');
+  const context=async label=>{
+    qa('.candidate')[1].dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true,clientX:220,clientY:180}));
+    const item=await wait(()=>qa('.cg-menu-item').find(el=>text(el).includes(label)),'context download '+label);
+    const count=probe.queueReads;item.click();await wait(()=>probe.queueReads>count,'background context task');
+    check(grid.isConnected&&!probe.nav.length&&!q('.cg-dialog'),'context action stays in group');
+  };
+  await context('下载此媒体');await context('360p');
+  check(probe.manualCalls.map(c=>c.args.choices[0].media_id).join()==='document:501,document:502,document:702','default and chosen quality');
+  check(!hasSaveCopyUi() && !document.body.innerText.includes('另存一份'), 'no save-copy wording remains');
+  check(probe.errors.length === 0, 'unexpected IPC manual default ' + probe.errors.join(','));
+  return 'group selection, context menu and variant submit in place, only submitted selection cleared';
 }
 
 async function phaseManualFailure() {
   await openManual();
-  saveBox().click();
-  await wait(() => saveBox().checked, 'checked before failure');
   probe.failManual = true;
-  q('#manual-download').click();
-  await wait(() => alertText().includes('合成手动提交失败'), 'error alert');
-  check(saveBox().checked && !saveBox().disabled, 'failure keeps checked option enabled for retry');
-  check(!q('.save-copy-notice'), 'failure does not show reset notice');
-  check(probe.manualCalls.length === 1 && probe.manualCalls[0].args.saveCopy === true, 'failure kept saveCopy true');
-  check(probe.errors.length === 0, 'unexpected IPC manual failure ' + probe.errors.join(','));
-  return 'failed submit keeps checked option and reports error';
-}
-
-async function phaseManualRetry() {
-  check(saveBox().checked, 'failure precondition');
-  probe.manualCalls = [];
+  const first=q('.candidate-check');first.click();await wait(()=>q('.cg-sel-go'),'select to retry');
+  q('.cg-sel-go').click();
+  await wait(() => alertText().includes('合成手动提交失败'), 'group submit error alert');
+  check(!probe.nav.includes('queue'), 'failed group submit does not navigate');
+  check(!hasSaveCopyUi(), 'failed group submit has no save-copy UI');
   probe.failManual = false;
-  q('#manual-download').click();
-  await wait(() => probe.manualCalls.length === 1 && !saveBox().checked && !!q('.save-copy-notice'), 'retry success reset');
-  check(!q('[role="alert"]'), 'error cleared after retry');
-  check(probe.manualCalls[0].args.saveCopy === true, 'retry still carries saveCopy');
-  check(text(q('.save-copy-notice')).includes('已复位'), 'retry notice');
-  check(probe.errors.length === 0, 'unexpected IPC manual retry ' + probe.errors.join(','));
-  return 'retry succeeds with saveCopy and resets';
-}
-
-async function phaseManualReset() {
-  await openManual();
-  saveBox().click();
-  await wait(() => saveBox().checked, 'checked before workspace change');
-  await rerenderManualDirectory('demo-root-2');
-  await wait(() => q('.save-copy-option') && !saveBox().checked, 'workspace change resets');
-  check(!q('.save-copy-notice'), 'workspace change clears notice');
-  saveBox().click();
-  await wait(() => saveBox().checked, 'checked before reopen');
-  await renderManual('demo-root-2');
-  await wait(() => q('.save-copy-option') && !saveBox().checked, 'reopen resets');
-  check(!q('.save-copy-notice') && saveOption().dataset.checked === 'false', 'reopen clears notice and visual state');
-  check(probe.errors.length === 0, 'unexpected IPC manual reset ' + probe.errors.join(','));
-  return 'workspace change and reopen/remount reset the option';
+  probe.manualCalls = [];
+  const reads=probe.queueReads;
+  check(first.checked,'failure retains selection for retry');q('.cg-sel-go').click();
+  await wait(() => probe.manualCalls.length === 1 && probe.queueReads>reads&&!first.checked, 'group retry success');
+  check(!probe.nav.length&&first.isConnected,'retry stays in group');
+  const {cmd, args} = probe.manualCalls[0];
+  check(cmd === 'enqueue_group' && !('saveCopy' in args), 'retry enqueue_group omits saveCopy');
+  check(!alertText().includes('合成手动提交失败'), 'submit alert cleared after retry');
+  check(probe.errors.length === 0, 'unexpected IPC manual failure ' + probe.errors.join(','));
+  return 'failed group submit keeps UI recoverable and retry omits saveCopy';
 }
 
 const previewPayload = ticket => ({
-  ticket, root: 'demo-root', bytes: 1234, count: 1, next: null,
-  rows: [{
-    line: 1, peer: '-1001000000501', message_id: 501, media_id: 'document:501', size: 1234,
-    width: 1280, height: 720, kind: 'video', title: '合成视频', path: '-1001000000501/501_document_501.mp4',
-    variants: [{media_id: 'document:501', size: 1234, width: 1280, height: 720}],
-  }],
+  ticket, root: 'demo-root', bytes: 1234 + 2345, count: 3, next: null,
+  rows: [
+    {
+      line: 1, peer: '-1001000000501', message_id: 501, media_id: 'photo:501', size: 1234,
+      width: 800, height: 600, kind: 'photo', title: '合成照片', path: '-1001000000501/501_photo_501.jpg',
+    },
+    {
+      line: 2, peer: '-1001000000501', message_id: 502, media_id: 'document:502', size: 2345,
+      width: 1280, height: 720, kind: 'video', title: '合成视频', path: '-1001000000501/502_document_502.mp4',
+      variants: [
+        {media_id: 'document:502', size: 2345, width: 1280, height: 720},
+        {media_id: 'document:702', size: 1345, width: 640, height: 360},
+      ],
+    },
+    {
+      line: 3, peer: '-1001000000501', message_id: 503, media_id: 'document:503', size: 999,
+      kind: 'file', title: '仅浏览附件', path: '-1001000000501/503_document_503.zip',
+      downloadBlocked: '仅浏览：暂不支持下载此格式',
+    },
+  ],
 });
 
-async function preparePreview(ticket) {
-  probe.preview = previewPayload(ticket);
-  const messageTab = qa('.desk-seg button').find(button => text(button) === '消息链接');
-  check(messageTab, 'message tab button');
-  messageTab.click();
-  const area = await wait(() => q('textarea'), 'message textarea');
-  setInput(area, 'https://t.me/demo/501');
-  const previewButton = await wait(() => {
-    const button = qa('button').find(node => text(node) === '预览链接');
+async function openLinksTab() {
+  const tab = await wait(() => {
+    const button = topTab('消息链接');
     return button && !button.disabled ? button : null;
-  }, 'preview button enabled');
-  previewButton.click();
-  await wait(() => !!q('.candidate-check'), 'candidate rendered');
-  q('.candidate-check').click();
-  const go = await wait(() => { const b = q('.cg-sel-go'); return b && !b.disabled ? b : null; }, 'selection bar ready');
-  go.click();
-  const dialog = await wait(() => q('dialog.cg-dialog'), 'confirm dialog');
-  return dialog;
+  }, '消息链接 top tab');
+  tab.click();
+  await wait(() => linksArea(), 'links textarea');
+  await wait(() => topTab('消息链接').getAttribute('aria-selected') === 'true', '消息链接 tab selected');
 }
 
-async function confirmPreview(dialog) {
-  const confirm = qa('button', dialog).find(button => text(button) === '确认入队');
-  check(confirm && !confirm.disabled, 'confirm button enabled');
-  confirm.click();
-  await wait(() => probe.manualCalls.length === 1, 'download preview call');
-  return probe.manualCalls[0];
-}
-
-async function phasePreviewDefault() {
-  await openManual();
-  const dialog = await preparePreview('ticket-default');
-  check(!saveBox().checked, 'preview default unchecked');
-  const {cmd, args} = await confirmPreview(dialog);
-  check(cmd === 'download_preview', 'default preview command');
-  check(!('saveCopy' in args) || args.saveCopy === false, 'default download_preview keeps saveCopy false', JSON.stringify(args));
-  check(args.ticket === 'ticket-default' && args.proxy === '127.0.0.1:1' && args.indices.length === 1, 'download_preview args');
-  await wait(() => probe.nav.includes('queue'), 'preview enqueue navigates queue');
-  check(!saveBox().checked && !q('.save-copy-notice'), 'default preview leaves option unchecked');
-  check(probe.errors.length === 0, 'unexpected IPC preview default ' + probe.errors.join(','));
-  return 'download_preview keeps saveCopy false/omitted';
-}
-
-async function phasePreviewCopy() {
-  await openManual();
-  saveBox().click();
-  await wait(() => saveBox().checked, 'checked before preview');
-  const dialog = await preparePreview('ticket-copy');
-  check(saveBox().checked, 'option stays checked through tab switch and preview');
-  const {cmd, args} = await confirmPreview(dialog);
-  check(cmd === 'download_preview' && args.saveCopy === true, 'download_preview saveCopy true');
-  check(args.ticket === 'ticket-copy' && args.proxy === '127.0.0.1:1' && args.indices.length === 1, 'download_preview copy args');
-  await wait(() => !saveBox().checked && !!q('.save-copy-notice'), 'preview success resets option');
-  check(noticeText().includes('已提交另存一份请求（1 项）') && noticeText().includes('已复位'), 'preview reset notice ' + noticeText());
-  check(probe.errors.length === 0, 'unexpected IPC preview copy ' + probe.errors.join(','));
-  return 'download_preview saveCopy=true resets after success';
+async function phaseLinksMixed() {
+  window.isTauri = true;
+  await openQueue([]);
+  try {
+    check(!hasSaveCopyUi(), 'download center has no save-copy option');
+    await openLinksTab();
+    check(topTab('下载任务').getAttribute('aria-selected') === 'false', 'tasks tab deselected in links');
+    check(linksArea().placeholder.includes('https://t.me'), 'links textarea placeholder');
+    const disabledPreview = await wait(() => {
+      const button = previewButton();
+      return button?.disabled ? button : null;
+    }, 'preview disabled while empty');
+    check(disabledPreview.disabled, 'empty links keeps preview disabled');
+    setInput(linksArea(), 'https://t.me/demo/501\nhttps://t.me/demo/502');
+    await wait(() => previewButton() && !previewButton().disabled, 'preview enabled with links');
+    probe.preview = previewPayload('ticket-mixed');
+    previewButton().click();
+    await wait(() => !!q('.candidate-slot'), 'mixed candidate grid rendered');
+    check(qa('.candidate-slot').length === 3, 'mixed rows include photo, video and browse-only');
+    const kinds = qa('.candidate-slot .cg-kind').map(node => text(node));
+    check(kinds.includes('图片') && kinds.includes('视频') && kinds.includes('文件'), 'mixed media kinds rendered ' + kinds.join(','));
+    const selected = qa('.candidate-slot[data-selected="true"]').map(node => Number(node.dataset.message)).sort().join(',');
+    check(selected === '501,502', 'default selects downloadable photo and video only: ' + selected);
+    const boxes = qa('.candidate-check');
+    check(boxes.length === 3 && boxes[0].checked && boxes[1].checked && !boxes[2].checked && boxes[2].disabled, 'default checkbox states');
+    const go = await wait(() => {
+      const button = q('.cg-sel-go');
+      return button && !button.disabled ? button : null;
+    }, 'selection bar ready');
+    check(text(go) === '下载所选', 'selection go label ' + text(go));
+    go.click();
+    const dialog = await wait(() => q('dialog.cg-dialog'), 'confirm dialog');
+    check(text(dialog).includes('2 个文件'), 'confirm only includes downloadable rows ' + text(dialog));
+    const confirm = qa('button', dialog).find(button => text(button) === '开始下载');
+    check(confirm && !confirm.disabled, 'confirm button 开始下载');
+    confirm.click();
+    await wait(() => probe.manualCalls.length === 1, 'download_preview submitted');
+    const {cmd, args} = probe.manualCalls[0];
+    check(cmd === 'download_preview', 'preview submit uses download_preview');
+    check(!('saveCopy' in args) && !Object.keys(args).some(key => /save.?copy/i.test(key)), 'link submit must not pass saveCopy ' + JSON.stringify(args));
+    check(args.ticket === 'ticket-mixed' && args.proxy === '' && JSON.stringify(args.indices) === '[0,1]', 'mixed default submits all downloadable indices ' + JSON.stringify(args));
+    await wait(() => topTab('下载任务').getAttribute('aria-selected') === 'true', 'success returns to 下载任务');
+    check(!linksArea(), 'links panel hidden after return to tasks');
+    await wait(() => qa('.qc-card').length === 2, 'enqueued mixed cards visible');
+    check(qa('.qc-card').map(node => Number(node.dataset.id)).join(',') === '401,402', 'enqueued card ids ' + qa('.qc-card').map(node => node.dataset.id).join(','));
+    const notice = text(q('.queue-notice'));
+    check(notice.includes('已创建 2 个下载任务') && !/执行队列|刷新队列|手动任务点击/.test(document.body.innerText), 'queue notice and no legacy queue copy: ' + notice);
+    check(probe.listeners.some(item => item.event === 'automatic-progress'), 'automatic-progress listener registered');
+    // Status auto-updates from periodic queue reads, no clicks or run_queue.
+    const reads = probe.queueReads;
+    probe.rows = probe.rows.map(row => row.id === 401 ? {...row, state: 'downloading'} : {...row, state: 'completed'});
+    await wait(() => probe.queueReads > reads, 'automatic queue list refresh', 4000);
+    await wait(() => card(401)?.dataset.state === 'downloading' && card(402)?.dataset.state === 'completed', 'automatic status update');
+    // Progress event updates bytes/speed on the active card automatically.
+    window.__t4aEmit('automatic-progress', {at: 401, bytes: 512, total: 1024, bps: 1024, account: 'demo-user', root: 'demo-root', generation: 1, done: false});
+    await wait(() => text(card(401)?.querySelector('.qc-progress-text')).includes('50%'), 'automatic progress percent');
+    await wait(() => text(card(401)?.querySelector('.qc-progress-speed')).includes('KB/s'), 'automatic progress speed');
+    // Completion event clears live progress and reloads the task list.
+    probe.rows = probe.rows.map(row => ({...row, state: 'completed'}));
+    window.__t4aEmit('automatic-progress', {at: 401, bytes: 1024, total: 1024, account: 'demo-user', root: 'demo-root', generation: 1, done: true});
+    await wait(() => !card(401)?.querySelector('.qc-progress'), 'progress cleared after completion event');
+    await wait(() => card(401)?.dataset.state === 'completed', 'completed status from automatic reload');
+    check(probe.calls.length === 0 && probe.transfers.length === 0, 'no queue mutation or transfer sync');
+    check(!probe.ipc.includes('run_queue') && probe.errors.length === 0, 'no run_queue or unexpected IPC ' + probe.errors.join(','));
+    return 'mixed photo+video default submit, no saveCopy, return to tasks, automatic status and progress updates';
+  } finally {
+    delete window.isTauri;
+  }
 }
 
 async function phaseTransferPolicy() {
@@ -662,13 +726,8 @@ window.t4a = {
       case 'queueBatch': return phaseQueueBatch();
       case 'queueNarrow': return phaseQueueNarrow();
       case 'manualDefault': return phaseManualDefault();
-      case 'manualCopyStart': return phaseManualCopyStart();
-      case 'manualCopySubmit': return phaseManualCopySubmit();
       case 'manualFailure': return phaseManualFailure();
-      case 'manualRetry': return phaseManualRetry();
-      case 'manualReset': return phaseManualReset();
-      case 'previewDefault': return phasePreviewDefault();
-      case 'previewCopy': return phasePreviewCopy();
+      case 'linksMixed': return phaseLinksMixed();
       case 'transferPolicy': return phaseTransferPolicy();
       default: throw Error('unknown phase ' + name);
     }
@@ -698,12 +757,10 @@ window.t4a = {
   reducedMotionState() {
     const chip = q('.qc-source-chip');
     const card = q('.qc-card');
-    const option = q('.save-copy-option');
     return {
       reduce: matchMedia('(prefers-reduced-motion: reduce)').matches,
       chipTransition: chip ? getComputedStyle(chip).transitionDuration : null,
       cardAnimation: card ? getComputedStyle(card).animationName : null,
-      optionTransition: option ? getComputedStyle(option).transitionDuration : null,
     };
   },
   errors: () => [...probe.errors],

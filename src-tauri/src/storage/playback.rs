@@ -32,13 +32,19 @@ pub struct Sample {
     pub(super) seq: u64,
     pub(super) phase: Phase,
     pub(super) buffered: f64,
+    // Optional target buffer seconds; absent samples use the 8s default.
+    #[serde(default)]
+    pub(super) reserve: Option<f64>,
 }
 struct Stream {
     seq: u64,
     last: Instant,
     enough: Option<Instant>,
+    target: f64,
     scope: Option<Arc<Scope>>,
 }
+const DEFAULT_RESERVE: f64 = 8.0;
+const MAX_RESERVE: f64 = 512.0;
 #[derive(Default)]
 pub(super) struct Streams {
     active: HashMap<String, Stream>,
@@ -69,12 +75,16 @@ impl Streams {
             seq,
             phase,
             buffered,
+            reserve,
         } = sample;
+        let target = reserve.unwrap_or(DEFAULT_RESERVE);
         if session.trim().is_empty()
             || session.len() > 128
             || seq > 9_007_199_254_740_991
             || !buffered.is_finite()
             || buffered < 0.0
+            || !target.is_finite()
+            || !(0.0..=MAX_RESERVE).contains(&target)
         {
             return Err("播放采样无效");
         }
@@ -86,10 +96,12 @@ impl Streams {
             self.active.remove(&session);
             self.ended.insert(session);
         } else {
-            let enough = (phase == Phase::Playing && buffered >= 8.0).then(|| {
-                prev.filter(|p| now.saturating_duration_since(p.last) <= HEARTBEAT)
-                    .and_then(|p| p.enough)
-                    .unwrap_or(now)
+            let enough = (phase == Phase::Playing && buffered >= target).then(|| {
+                prev.filter(|p| {
+                    now.saturating_duration_since(p.last) <= HEARTBEAT && p.target == target
+                })
+                .and_then(|p| p.enough)
+                .unwrap_or(now)
             });
             let scope = prev.and_then(|p| p.scope.clone());
             self.active.insert(
@@ -98,6 +110,7 @@ impl Streams {
                     seq,
                     last: now,
                     enough,
+                    target,
                     scope,
                 },
             );

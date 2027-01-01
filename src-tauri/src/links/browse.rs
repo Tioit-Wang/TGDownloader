@@ -5,6 +5,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use std::sync::Mutex;
 use std::time::Instant;
 mod cover;
+mod pipeline;
 pub mod frames;
 
 // A cached row is a hint, never a path or a download grant.
@@ -43,6 +44,7 @@ fn open(
     preferred: crate::profile::Tuning,
     check: impl Fn() -> Result<()>,
     idle: bool,
+    overlapping: Option<pipeline::Verification>,
 ) -> Result<(Worker, PathBuf, u64, crate::profile::Tuning)> {
     group_id(peer)?;
     check()?;
@@ -72,13 +74,23 @@ fn open(
     if owner != user as u64 || path.to_str() != Some(&root) {
         return Err("账号或目录已改变");
     }
+    if overlapping.as_ref().is_some_and(|v| v.joined(&worker)) {
+        check()?;
+        mark("cover-joined", 1, 0);
+        return Ok((worker, path, owner, tuning));
+    }
+    let verifying = Instant::now();
     mark("groups-check", 0, 0);
     let generation = if idle {Some(db.tracking(user).map_err(|_|"跟踪状态不可用")?.generation)} else {None};
-    super::access::checked_group(&mut worker, &db, user, peer, check, |receipt| {
+    super::access::checked_dialog(&mut worker, &db, user, peer, check, |receipt| {
         if let Some(generation)=generation && let Ok(mut d) = dispatch::SHARED.lock() {
             d.idle_metadata(user,generation,receipt, Instant::now());
         }
-    })?;
+    }, overlapping.is_some())?;
+    if let Some(request) = overlapping {
+        request.publish(&worker);
+        mark("cover-verify", verifying.elapsed().as_millis() as u64, 1);
+    }
     Ok((worker, path, owner, tuning))
 }
 
@@ -112,7 +124,6 @@ pub async fn enqueue_group(
     min_bytes: u64,
     max_bytes: u64,
     layout: String,
-    save_copy: Option<bool>,
 ) -> Result<usize> {
     let filter = Filter::new(formats, min_bytes, max_bytes)?.with_layout(layout)?;
     let mut ids = HashSet::new();
@@ -144,11 +155,12 @@ pub async fn enqueue_group(
             if user as u64 != owner || root != current {
                 return Err("账号或目录已改变");
             }
-            db.enqueue_manual(user, root, rows, save_copy.unwrap_or(false)).map_err(|_| "入队失败")
+            db.enqueue(user, root, rows).map_err(|_| "创建下载任务失败")
         })
     })
     .await
-    .map_err(|_| "入队线程异常")?
+    .map_err(|_| "创建下载任务异常")?
+    .inspect(|&added| { if added > 0 { download::automatic::wake(); } })
 }
 
 #[cfg(test)]
@@ -169,8 +181,11 @@ fn cached_selection_requires_matching_live_media() {
     );
     assert!(check("-11", &choices, &messages, &f).is_err());
     messages[0]["protected"] = json!(true);
+    messages[0]["expiring"] = json!(false);
+    assert!(check("-10", &choices, &messages, &f).is_ok());
+    messages[0]["expiring"] = json!(true);
     assert!(check("-10", &choices, &messages, &f).is_err());
-    messages[0]["protected"] = json!(false);
+    messages[0]["expiring"] = json!(false);
     messages[0]["media"]["id"] = json!("document:9");
     assert!(check("-10", &choices, &messages, &f).is_err());
 }
@@ -195,7 +210,7 @@ struct Playing {
 mod session;
 use session::{METADATA, SESSION};
 pub(crate) use session::{
-    QueueLease, begin_handoff, pin_hints, register_idle, release_hints, standalone,
+    QueueLease, begin_handoff, pin_hints, register_idle, release_hints, standalone, retain_browse, release_browse,
 };
 #[test]
 fn handoff_blocks_reentry_until_guard_is_dropped() {
@@ -275,13 +290,14 @@ pub async fn preview_video(
             .transpose()?
             .unwrap_or_default();
         state.player = None;
+        state.retire_recent();
         // METADATA protects acquisition and the dialog cursor, while an
         // already running queue may finish independently during the lookup.
         drop(state);
         let (db, account, directory) = download::context(&app)?;
         let scope = db.traffic_scope(account, &directory);
         let (mut worker, root, owner, tuning) =
-            open(&app, proxy.clone(), &peer, preferred, || Ok(()), false)?;
+            open(&app, proxy.clone(), &peer, preferred, || Ok(()), false, None)?;
         mark("message-check", 0, 0);
         let data = read(
             &app,
@@ -355,14 +371,14 @@ fn playback_media(message: &Value) -> Result<Value> {
 }
 
 #[test]
-fn quicktime_preview_does_not_grant_download_or_skip_protection() {
+fn quicktime_preview_does_not_grant_download_or_skip_expiry() {
     let mut msg = json!({"chat":{"id":"-1","protected":false},"protected":false,"id":2,
         "media":{"kind":"video","mime":"video/quicktime","id":"document:3","size":500}});
     assert_eq!(mime(&playback_media(&msg).unwrap()), Some("video/mp4"));
     assert!(super::media(&msg).is_err());
-    msg["protected"] = json!(true);
+    msg["expiring"] = json!(true);
     assert!(playback_media(&msg).is_err());
-    msg["protected"] = json!(false);
+    msg["expiring"] = json!(false);
     msg["media"]["mime"] = json!("application/octet-stream");
     msg["media"]["name"] = json!("fake.mov");
     assert!(playback_media(&msg).is_err());
@@ -608,7 +624,7 @@ pub(super) fn with_guarded_worker<T>(
     let _pin;
     let meta = METADATA.lock().map_err(|_| "媒体读取异常")?;
     let (mut worker, path, owner, _) =
-        open(app, proxy.clone(), peer, Default::default(), check, idle)?;
+        open(app, proxy.clone(), peer, Default::default(), check, idle, None)?;
     _pin = session::ReadGuard::register(&SESSION, &worker, owner, &path, &proxy)?;
     // Dialog cursors are serialized, independent message reads are not.
     drop(meta);
@@ -651,6 +667,23 @@ pub(crate) fn with_checked_desktop_worker<T>(
 }
 
 #[tauri::command]
+pub async fn comparison_wait(app: tauri::AppHandle, account: String, root: String) -> Result<i64> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (db, owner, selected) = download::context(&app)?;
+        if owner.to_string() != account || selected != root {
+            return Err("账号或目录已改变");
+        }
+        db.remaining_wait(owner).map_err(|_| "读取冷却状态失败")
+    }).await.map_err(|_| "读取冷却状态失败")?
+}
+
+#[tauri::command]
+pub fn cancel_covers(token: String) -> Result<()> {
+    pipeline::cancel(&token)
+}
+
+#[tauri::command]
+#[expect(clippy::too_many_arguments, reason = "Preserve the original flat media_covers IPC")]
 pub async fn media_covers(
     app: tauri::AppHandle,
     proxy: String,
@@ -658,127 +691,57 @@ pub async fn media_covers(
     choices: Vec<Choice>,
     idle: Option<bool>,
     visit: Option<String>,
-) -> Result<Vec<Value>> {
-    if choices.is_empty() || choices.len() > 6 {
+    comparison: Option<bool>,
+    webview: tauri::Webview,
+    stream: Option<tauri::ipc::JavaScriptChannelId>,
+    token: Option<String>,
+    small: Option<bool>,
+) -> Result<Value> {
+    let stream = stream.map(|id| id.channel_on(webview));
+    let background = idle == Some(true);
+    if choices.is_empty() || choices.len() > if background { 6 } else { 32 } {
         return Err("预览图批次无效");
     }
+    let task = pipeline::Task::register(token)?;
     tauri::async_runtime::spawn_blocking(move || {
+        task.check()?;
         group_id(&peer)?;
-        let choices = choices
-            .iter()
-            .map(|c| c.cover_request(&peer))
-            .collect::<Result<Vec<_>>>()?;
+        let requests = choices.iter().map(|c| c.cover_request(&peer)).collect::<Result<Vec<_>>>()?;
         let id = peer.parse::<i64>().map_err(|_| "群组编号无效")?;
         let (db, account, root) = download::context(&app)?;
-        let background = idle == Some(true);
-        let scope = db.browse_scope(account, id, visit.as_deref(), background)?;
+        let explain = |error| if !background { db.cover_failure(account, id, error) } else { error };
+        let scope = db.browse_scope(account, id, visit.as_deref(), background).map_err(explain)?;
         let ctx = cover::Context {
-            db: &db,
-            base: crate::workspace::data_dir(&app)?,
-            account,
-            root: &root,
-            peer: &peer,
-            visit: visit.as_deref(),
+            db: &db, base: crate::workspace::data_dir(&app)?, account, root: &root,
+            peer: &peer, visit: visit.as_deref(),
         };
         let check = || {
-            if background && (!super::cadence::cover_allowed() || db.sync_paused(account,id).map_err(|_|"同步状态不可用")?) {return Err("后台封面已暂停")}
+            if background && (!super::cadence::cover_allowed() || db.sync_paused(account,id).map_err(|_|"同步状态不可用")?) {
+                return Err("后台封面已暂停");
+            }
             let (_, owner, selected) = download::context(&app)?;
-            if owner != account
-                || root != selected
-                || db.browse_scope(account, id, visit.as_deref(), background)? != scope
-            {
+            if owner != account || root != selected || db.browse_scope(account, id, visit.as_deref(), background)? != scope {
                 return Err("跟踪状态已变更");
             }
             Ok(())
         };
-        let mut result = Vec::with_capacity(choices.len());
-        let mut todo = choices.as_slice();
-        while !todo.is_empty() {
-            let first = if background {
-                dispatch::warm(&db, account, id, Work::IdleCover(0))?
-            } else {
-                dispatch::direct(id, Work::Cover(0))?
-            };
-            check()?;
-            let mut permits = vec![first];
-            if !background {
-                for i in 1..todo.len() {
-                    let Some(extra) = dispatch::try_direct(id, Work::Cover(i as u64))? else {
-                        break;
-                    };
-                    permits.push(extra);
-                }
-            }
-            let (wave, rest) = todo.split_at(permits.len());
-            let cancelled = permits[0].cancellation();
-            let guard = || {
-                if cancelled.load(std::sync::atomic::Ordering::Acquire) {
-                    return Err("预热请求已失效");
-                }
-                check()
-            };
-            let batch = with_guarded_worker(
-                &app,
-                proxy.clone(),
-                &peer,
-                guard,
-                background,
-                |worker, path, owner| {
-                    if owner != account as u64 || path.to_str() != Some(&root) {
-                        return Err("账号或目录已改变");
-                    }
-                    check()?;
-                    std::thread::scope(|s| {
-                        let mut requests = Vec::new();
-                        for (c, mut permit) in wave.iter().zip(permits) {
-                            let mut client = worker.fork();
-                            let app = &app;
-                            let ctx = &ctx;
-                            requests.push(s.spawn(move || {
-                                let cancelled = permit.cancellation();
-                                let mut measured = None;
-                                let image = ctx.render(
-                                    c.clone(),
-                                    || !cancelled.load(std::sync::atomic::Ordering::Acquire)
-                                        && (!background || super::cadence::cover_allowed()),
-                                    |req| {
-                                        permit.before_send(check)?;
-                                        let reply = read(app, &mut client, req)?;
-                                        Ok(reply)
-                                    },
-                                    |bytes| measured = Some(bytes),
-                                );
-                                if let Some(bytes) = measured {
-                                    permit.success(bytes)
-                                } else if image.is_err() {
-                                    permit.failed()
-                                }
-                                permit.current(check)?;
-                                match image {
-                                    Err(NO_COVER) if !background && c["media_id"].as_str().is_some_and(|id| id.starts_with("document:")) => {
-                                        Ok(json!({"frame":true}))
-                                    }
-                                    Err(NO_COVER | NETWORK) => Ok(Value::Null),
-                                    Err("读取失败，请稍后重试" | "预览数据无效") => {
-                                        Ok(Value::Null)
-                                    }
-                                    other => other,
-                                }
-                            }));
-                        }
-                        requests
-                            .into_iter()
-                            .map(|h| h.join().map_err(|_| "预览读取异常")?)
-                            .collect::<Result<Vec<_>>>()
-                    })
-                },
-            )?;
-            check()?;
-            result.extend(batch);
-            todo = rest;
+        let options = pipeline::Options {
+            id, background, comparison: comparison == Some(true),
+            small: small == Some(true) && comparison != Some(true),
+        };
+        let mut delivered = 0;
+        let run = pipeline::run(&app, &ctx, options, proxy, scope, requests, &task, check, stream.as_ref(), &mut delivered);
+        let result = run.map_err(explain);
+        if let Err("平台等待尚未结束" | "平台等待，请稍后继续") = result
+            && let Ok(mut d) = dispatch::SHARED.lock() {
+            d.cover_cooldown();
         }
-        Ok(result)
-    })
-    .await
-    .map_err(|_| "预览图读取失败")?
+        // IPC callbacks may finish after the invoke promise. Return the exact
+        // count even on a late failure so the receiver can drain successful slots.
+        match result {
+            Ok(_) if stream.is_some() => Ok(json!({"streamed":delivered})),
+            Err(error) if delivered > 0 => Ok(json!({"streamed":delivered,"error":error})),
+            other => other,
+        }
+    }).await.map_err(|_| "预览图读取失败")?
 }

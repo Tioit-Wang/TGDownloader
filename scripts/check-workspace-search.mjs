@@ -10,7 +10,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import installWorkspace from './tracking-fixture.mjs';
 import installSearchWorkspace,{exerciseSearchWorkspace} from './workspace-search-fixture.mjs';
 
-const dir='v1.1/process/T2a/workspace', tests=join(dir,'tests');
+const dir=process.env.TGD_WORKSPACE_REPORT_DIR||'v1.1/process/T2a/workspace', tests=join(dir,'tests');
 mkdirSync(tests,{recursive:true});
 const files=['index.html','package-lock.json','scripts/check-workspace-search.mjs','scripts/workspace-search-fixture.mjs',
   'scripts/tracking-fixture.mjs',...readdirSync('src',{recursive:true}).filter(f=>/\.(tsx?|css)$/.test(f)).map(f=>'src/'+f.replaceAll('\\','/'))].sort();
@@ -21,7 +21,7 @@ const stamp=()=>{
 };
 const log=line=>appendFileSync(join(dir,'RUN.md'),`- ${stamp()} ${line}\n`);
 const cases={
-  W1:'T2a-A2/A3 左栏 blue lake，首查迟到，最早 B42/A84，当前 A84，含移除 C25/B42/A84，仅名 B42，悬停及点击未下载不出网、不触队列，点卡内原群 B#42。',
+  W1:'独立搜索页：范围、排序、过期响应、移除群组与仅文件名。悬停不播放；点击只请求指定视频。B#42 在原群历史时间线居中、高亮、上下翻页，无重复卡片。',
   W2:'T2a-A1/A3 A 双画质 document MP4 与 ZIP（archive）：媒体/视频 #84，文件/压缩包 #83，全部 #84/#83；B 默认媒体，返回 A 全部。',
   W3:'T2a-A3 A 72 项 next=329，最早排序 #329..400 无历史请求；B 默认、回 A 保留最早。',
   W4:'T1a-A3/T2a-S3 A 7 列切列表，滚到 #372 −13px，切 B 默认 5 列回 A，底栏和添加框各恢复一次，锚点偏移差≤1px、布局及列数一致。',
@@ -45,6 +45,8 @@ const send=(method,params={})=>new Promise((resolve,reject)=>{
 log(`${run} 开始 node scripts/check-workspace-search.mjs ${modes.join(' ')}；隔离联验，运行中。`);
 try {
   vite=await viteServer({configFile:false,envFile:false,cacheDir:join(work,'cache'),
+    resolve:{dedupe:['react','react-dom']},
+    optimizeDeps:{include:['react','react-dom/client','react/jsx-runtime','react/jsx-dev-runtime','@tauri-apps/api/core','@tauri-apps/api/event']},
     server:{middlewareMode:true,hmr:false,watch:null},logLevel:'silent'});
   http=createServer((req,res)=>{
     res.setHeader('Content-Security-Policy',"default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src blob:");
@@ -69,7 +71,7 @@ try {
     const {id,method,params,...message}=JSON.parse(data);
     if(id){pending.get(id)?.(message);pending.delete(id);return;}
     if(method==='Page.loadEventFired') loaded=true;
-    if(method==='Runtime.exceptionThrown') errors.push('page-exception');
+    if(method==='Runtime.exceptionThrown') errors.push(params.exceptionDetails.exception?.description?.split('\n').slice(0,3).join(' ')??'page-exception');
     if(method==='Fetch.requestPaused') {
       const {requestId,request}=params, local=new URL(request.url).origin===origin;
       if(!local) errors.push('nonlocal-request');

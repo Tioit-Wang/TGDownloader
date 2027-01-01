@@ -69,9 +69,6 @@ pub(super) async fn read(
         if d.chat.id != peer {
             return Err("wrong_peer");
         }
-        if d.chat.protected {
-            return Err("content_protected");
-        }
         let source = tdl_rust::telegram::video::source(
             service.user.client,
             service.user.pool,

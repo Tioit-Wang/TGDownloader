@@ -51,7 +51,7 @@ impl Plan {
             return Ok(self.items.iter().flatten().cloned().collect());
         };
         if indices.is_empty() {
-            return Err("请选择要入队的媒体");
+            return Err("请选择要下载的媒体");
         }
         let mut picked = vec![false; self.items.len()];
         let mut order = Vec::with_capacity(indices.len());
@@ -186,19 +186,19 @@ pub(crate) fn context(app: &tauri::AppHandle) -> Result<(Arc<Store>, i64, String
 }
 pub(super) fn account_store(app: &tauri::AppHandle) -> Result<(Arc<Store>, i64)> {
     let state = app.state::<Queue>();
-    let mut slot = state.0.lock().map_err(|_| "队列锁异常")?;
+    let mut slot = state.0.lock().map_err(|_| "下载任务锁异常")?;
     if slot.is_none() {
         let data = crate::workspace::data_dir(app)?;
-        let db = Store::open(&data.join("tasks.db")).map_err(|_| "队列数据库不可用")?;
+        let db = Store::open(&data.join("tasks.db")).map_err(|_| "下载数据库不可用")?;
         let (user, _) = db.owner().map_err(|_| "账号不明确")?.ok_or("请先登录")?;
         let _lock = crate::profile::Profile::acquire(&data, std::num::NonZeroU64::MIN)
             .map_err(|_| "账号正在使用，请稍后刷新")?;
-        db.recover_queue(user as i64).map_err(|_| "队列恢复失败")?;
+        db.recover_queue(user as i64).map_err(|_| "恢复下载任务失败")?;
         let db = Arc::new(db);
         crate::notifications::start(&db, user as i64, app.config().identifier.clone());
         *slot = Some(db);
     }
-    let db = slot.as_ref().ok_or("队列不可用")?.clone();
+    let db = slot.as_ref().ok_or("下载服务不可用")?.clone();
     let (user, _) = db.owner().map_err(|_| "账号不明确")?.ok_or("请先登录")?;
     Ok((db, user as i64))
 }
@@ -208,7 +208,6 @@ pub async fn download_preview(
     ticket: String,
     proxy: String,
     indices: Option<Vec<usize>>,
-    save_copy: Option<bool>,
 ) -> Result<usize> {
     tauri::async_runtime::spawn_blocking(move || {
         let (db, user, root) = context(&app)?;
@@ -217,13 +216,14 @@ pub async fn download_preview(
             return Err("账号、代理或目录已改变，请重新预览");
         }
         let items = plan.select(indices)?;
-        db.enqueue_manual(user, root, items, save_copy.unwrap_or(false)).map_err(|_| "入队失败")
+        db.enqueue(user, root, items).map_err(|_| "创建下载任务失败")
     })
     .await
-    .map_err(|_| "入队线程异常")?
+    .map_err(|_| "创建下载任务异常")?
+    .inspect(|&added| { if added > 0 { automatic::wake(); } })
 }
 #[tauri::command]
-pub async fn queue_action(app: tauri::AppHandle, action: String, ids: Vec<i64>) -> Result<Value> {
+pub async fn queue_action(app: tauri::AppHandle, action: String, ids: Vec<i64>, known_posters: Option<Vec<i64>>) -> Result<Value> {
     tauri::async_runtime::spawn_blocking(move || {
         let (db, user, root) = context(&app)?;
         let changed = if action != "list" {
@@ -243,11 +243,14 @@ pub async fn queue_action(app: tauri::AppHandle, action: String, ids: Vec<i64>) 
         if action == "list" || action == "resume" {
             disk::recover(&db, user, &root, &crate::workspace::data_dir(&app)?)?;
         }
-        let rows = db.queue_rows(user, root).map_err(|_| "队列读取失败")?;
+        if changed > 0 && matches!(action.as_str(), "resume" | "retry") {
+            automatic::wake();
+        }
+        let rows = db.download_rows(user, root, known_posters.unwrap_or_default()).map_err(|_| "读取下载任务失败")?;
         Ok(json!({"rows":rows,"changed":changed}))
     })
     .await
-    .map_err(|_| "队列线程异常")?
+    .map_err(|_| "下载服务异常")?
 }
 mod metrics;
 fn message_url(row: &Value) -> Option<String> {
@@ -283,7 +286,11 @@ pub(super) fn wait_seconds(worker: &mut Worker) -> u32 {
         .and_then(|s| s["cooldown_ms"].as_u64())
         .and_then(|ms| u32::try_from(ms.div_ceil(1000)).ok())
         .filter(|s| *s > 0)
-        .unwrap_or(3600)
+        .inspect(|seconds| crate::diagnostics::mark("wait-engine", u64::from(*seconds), 0))
+        .unwrap_or_else(|| {
+            crate::diagnostics::mark("wait-fallback", 3600, 0);
+            3600
+        })
 }
 #[tauri::command]
 pub async fn download_quota(app: tauri::AppHandle, settings: Option<[i64; 4]>) -> Result<Value> {
@@ -329,12 +336,12 @@ pub async fn run_queue(
         WAITING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let run = RUN.lock();
         WAITING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        let _run = run.map_err(|_| "队列不可用")?;
+        let _run = run.map_err(|_| "下载服务不可用")?;
         let (db, user, directory) = context(&app)?;
         if expected.1!=user || expected.2!=directory {return Err("账号或目录已改变")}
         transfer_policy(files,connections,bps)?;
         if db.cooling(user).map_err(|_| "读取冷却状态失败")? {
-            return Err("平台等待尚未结束，请稍后执行队列");
+            return Err("平台等待尚未结束，稍后自动继续下载");
         }
         let data = crate::workspace::data_dir(&app)?;
         let tuning = crate::profile::Tuning::new(connections, bps)?;
@@ -549,7 +556,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(plan.select(None).unwrap().len(), 3);
-        assert_eq!(plan.select(Some(vec![])).unwrap_err(), "请选择要入队的媒体");
+        assert_eq!(plan.select(Some(vec![])).unwrap_err(), "请选择要下载的媒体");
         let picked = plan.select(Some(vec![3, 0])).unwrap();
         assert_eq!(
             picked

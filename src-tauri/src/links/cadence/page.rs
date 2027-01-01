@@ -216,6 +216,11 @@ fn fetch(app: &AppHandle, state: &Snapshot, r: &Request, front: bool) -> Result<
             Some(_) => true,
             None => false,
         };
+        if r.opening || front {
+            // Keep only the authenticated transport between the opening read
+            // and the first cover batch. It is not permission evidence.
+            browse::retain_browse(worker, owner, Path::new(&state.root), &s.proxy());
+        }
         Ok(Receipt {
             scope: s,
             group: g,

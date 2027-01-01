@@ -47,7 +47,7 @@ async function manage(action:SubscriptionAction,s?:Subscription){
   const rows=await desktop.subscriptions({action,id:s?.id,revision:s?.revision,options,peer:peers[0],confirmed:action==='delete'&&confirm===`delete${s?.id}`});
   if(!live(gen,origin))return;
   setItems(rows);onTracked(rows.map(row=>row.peer));
-  setNotice(action==='list'?'已读取本机订阅。':'订阅已更新，不会自动下载。');
+  setNotice(action==='list'?'已读取本机订阅。':'订阅已更新。');
   setConfirmed(false);
  }catch(e){if(live(gen,origin))setNotice(String(e))}finally{
   lock.current=false;
@@ -65,7 +65,7 @@ async function scan(s?:Subscription,replay=false){
   const opts=settings();
   const {added,limited}=await serialized(()=>desktop.scan(proxy.trim(),s?[]:peers,s?{mode:'subscription',id:s.id,revision:s.revision}:replay?{...opts,ascending:true,replay:true}:opts,p=>{if(live(gen,origin))setPage(p)}));
   if(!live(gen,origin))return;
-  setNotice(`本轮新增 ${added} 项。${limited?`${limited} 个群达到页数上限，请按原条件继续扫描。`:''}请核对后手动执行队列。`);
+  setNotice(`本轮新增 ${added} 项。${limited?`${limited} 个群达到页数上限，请按原条件继续扫描。`:''}扫描只添加下载任务，实际下载状态请在下载中心查看。`);
  }catch(e){if(live(gen,origin))setNotice(String(e))}finally{
   try{
    if(s&&live(gen,origin))try{const rows=await desktop.subscriptions({action:'list'});if(live(gen,origin))setItems(rows)}catch{if(live(gen,origin))setNotice(n=>n+' 运行记录刷新失败。')}
@@ -89,10 +89,10 @@ return <section className="links history-panel" style={{display:'block',marginTo
  {(mode==='dates'||mode==='messages')&&<div><label>从<input type={mode==='dates'?'date':'number'} value={start} onChange={e=>setStart(e.target.value)}/></label><label>到（含）<input type={mode==='dates'?'date':'number'} value={end} onChange={e=>setEnd(e.target.value)}/></label></div>}
  {mode==='messages'&&<button type="button" disabled={peers.length!==1||!formats.length||!start||!end||Number(end)<Number(start)||Number(end)-Number(start)>=32} onClick={()=>void scan(undefined,true)}>复扫编辑或删除的消息（单群，最多 32 个编号）</button>}
  {mode==='dates'&&<p>日期按 UTC 筛选，可能需要读取全部历史页。</p>}
- {mode==='all'&&<label><input type="checkbox" checked={confirmed} onChange={e=>setConfirmed(e.target.checked)}/>确认读取所选群的全部历史并将匹配项入队</label>}
+ {mode==='all'&&<label><input type="checkbox" checked={confirmed} onChange={e=>setConfirmed(e.target.checked)}/>确认读取所选群的全部历史并将匹配项加入下载任务</label>}
  {preset&&<p>从首次同步时刻向前计算，续扫沿用原时间范围。按新到旧筛选，可能需要读取全部历史页。</p>}
  {mode==='incremental'?<p>首次仅记录当前位置，不下载历史。再次点击从记录处向后同步，每群最多 10 页。更换目录、筛选或模板会另设起点。</p>:<p>每群每轮最多 10 页，每页最多 32 条。相同目录和条件从上次提交的页面继续，已完成范围不重复读取。</p>}
- <button type="button" disabled={!peers.length||!formats.length||(mode==='all'&&!confirmed)} onClick={()=>void scan()}>{mode==='incremental'?'设置起点 / 同步新增':'扫描 / 继续并入队'}</button>
+ <button type="button" disabled={!peers.length||!formats.length||(mode==='all'&&!confirmed)} onClick={()=>void scan()}>{mode==='incremental'?'设置起点 / 同步新增':'扫描 / 继续添加下载任务'}</button>
  </fieldset>
  <fieldset className="media-filter" disabled={busy}>
  <legend>群组订阅 · 默认手动</legend>
@@ -108,7 +108,7 @@ return <section className="links history-panel" style={{display:'block',marginTo
  <div><button type="button" disabled={s.paused} onClick={()=>void scan(s)}>立即同步</button>
  <button type="button" onClick={()=>void manage(s.paused?'resume':'pause',s)}>{s.paused?'恢复订阅':'暂停订阅'}</button>
  {(['replace','delete'] as const).map(action=>confirm===action+s.id?<div key={action}>
- <p>{action==='delete'?'删除订阅和运行记录？已入队任务和文件不变。':'用当前目录和上方规则覆盖该订阅？变更条件会使用另一套进度。'}</p>
+ <p>{action==='delete'?'删除订阅和运行记录？已加入的下载任务和文件不变。':'用当前目录和上方规则覆盖该订阅？变更条件会使用另一套进度。'}</p>
  <button type="button" disabled={action==='replace'&&(!formats.length||(mode==='all'&&!confirmed))} onClick={()=>void manage(action,s)}>确认{action==='delete'?'删除':'覆盖'}</button>
  <button type="button" onClick={()=>setConfirm('')}>取消</button></div>:<button key={action} type="button" onClick={()=>setConfirm(action+s.id)}>{action==='delete'?'删除订阅':'替换目录和规则'}</button>)}
  </div><ScheduleEditor key={s.revision} item={s} proxy={proxy} setItems={setItems} setBusy={setBusy} notice={setNotice}/><strong>最近 20 次运行</strong>
@@ -148,6 +148,6 @@ function ScheduleEditor({item,proxy,setItems,setBusy,notice}:{item:Subscription;
  <label>触发方式<select value={mode} onChange={e=>{setMode(e.target.value);confirm(false)}}><option value="manual">仅手动</option><option value="startup">应用启动</option><option value="interval">按间隔</option><option value="daily">每日（UTC）</option></select></label>
  {mode==='interval'&&<label>间隔分钟（1–1440）<input type="number" min="1" max="1440" value={minutes} onChange={e=>{setMinutes(e.target.value);confirm(false)}}/></label>}
  {mode==='daily'&&<label>UTC 时间<input type="time" value={time} onChange={e=>{setTime(e.target.value);confirm(false)}}/></label>}
- {mode!=='manual'&&<label><input type="checkbox" checked={confirmed} onChange={e=>confirm(e.target.checked)}/>允许应用运行时经 {proxy} 自动扫描并入队，不自动下载</label>}
+ {mode!=='manual'&&<label><input type="checkbox" checked={confirmed} onChange={e=>confirm(e.target.checked)}/>允许应用运行时经 {proxy} 自动扫描新增并下载符合规则的内容</label>}
  <button type="button" disabled={mode!=='manual'&&!confirmed} onClick={()=>void save()}>保存同步计划</button></fieldset>
 }

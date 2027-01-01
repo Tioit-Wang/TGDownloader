@@ -51,6 +51,7 @@
 
 /* 窗口外框 */
 .fp-window {
+  container-type: size;
   position: absolute;
   display: flex;
   flex-direction: column;
@@ -320,6 +321,16 @@
   pointer-events: none;
   background: rgba(5, 12, 18, .32);
 }
+.fp-buffering button {
+  pointer-events: auto;
+  background: transparent;
+  border: none;
+  color: #80ebda;
+  font: inherit;
+  padding: 3px 5px;
+  cursor: pointer;
+}
+.fp-buffering button:hover { text-decoration: underline; }
 .fp-buffering {
   position: absolute;
   top: 62px;
@@ -657,7 +668,7 @@
   from { opacity: 0; transform: translateY(4px) scale(.98); }
   to { opacity: 1; transform: none; }
 }
-.fp-menu-quality { top: calc(100% + 8px); right: 0; width: 280px; }
+.fp-menu-quality { bottom: calc(100% + 8px); right: 0; width: 280px; max-height: min(380px, 100cqh - 64px); }
 .fp-menu-speed,
 .fp-menu-mode { bottom: calc(100% + 10px); right: 0; min-width: 224px; }
 .fp-menu-speed { min-width: 136px; }
@@ -880,10 +891,10 @@
   height: auto;
   animation: fp-list-in 200ms var(--fp-ease) both;
 }
-.fp-root[data-mode="full"][data-idle="true"] .fp-head { opacity: 0; transform: translateY(-8px); pointer-events: none; }
-.fp-root[data-mode="full"][data-idle="true"] .fp-controls { opacity: 0; transform: translateY(10px); pointer-events: none; }
-.fp-root[data-mode="full"][data-idle="true"] .fp-window { cursor: none; }
-.fp-root[data-mode="full"][data-idle="true"] .fp-toast { display: none; }
+.fp-root[data-idle="true"] .fp-head { opacity: 0; transform: translateY(-8px); pointer-events: none; }
+.fp-root[data-idle="true"] .fp-controls { opacity: 0; transform: translateY(10px); pointer-events: none; }
+.fp-root[data-idle="true"] :is(.fp-window,.fp-stage,.fp-video) { cursor: none; }
+.fp-root[data-idle="true"] :is(.fp-toast,.fp-list,.fp-grip,.media-preview-state) { visibility: hidden; }
 
 /* 迷你模式：同一组 DOM 重排为横向小条，视频/图片缩略图保留播放与音频 */
 .fp-root[data-mode="mini"] .fp-window {
@@ -999,11 +1010,10 @@
 
 /* 窄窗口（data-narrow 由窗口宽度决定，而非视口）：菜单改为贴窗口左右边缘，
    不再跟随触发按钮对齐，避免按钮换行到左侧时菜单越过窗口边缘被 overflow:hidden 裁掉。
-   顶栏菜单的包含块变为 .fp-head，控制栏菜单的包含块变为 .fp-controls。 */
-.fp-root[data-narrow="true"] .fp-actions .fp-menu-wrap,
+   控制栏菜单的包含块变为 .fp-controls。 */
 .fp-root[data-narrow="true"] .fp-controls .fp-menu-wrap { position: static; }
 .fp-root[data-narrow="true"] .fp-menu-quality {
-  top: 48px;
+  bottom: 50px;
   left: 8px;
   right: 8px;
   width: auto;
@@ -1060,3 +1070,24 @@
 .fp-mpv[data-active="true"] { display:block; }
 .fp-mpv[data-active="true"] + .fp-video { display:none; }
 .fp-root[data-mode="mini"] .fp-mpv { object-fit:cover; }
+.fp-stage { container-type:size; }
+.fp-stage[data-sideways=true] :is(.fp-video,.fp-mpv) {
+  inset:50% auto auto 50%; width:100cqh; height:100cqw; translate:-50% -50%;
+}
+.fp-orientation .fp-btn { font-size:20px; }
+.fp-controls { container-type:inline-size; }
+@container (max-width: 640px) {
+  .fp-buttons .fp-chip-kind { display:none; }
+  .fp-root .fp-buttons .fp-chip { padding:0 5px; gap:2px; }
+  .fp-root[data-kind="video"] .fp-buttons,
+  .fp-root[data-kind="video"] .fp-group { gap:2px; }
+  .fp-root[data-kind="video"] .fp-buttons .fp-btn:not(.fp-speed-btn) { width:30px; height:30px; padding:0; }
+  .fp-buttons .fp-mode-btn .fp-btn-label { display:none; }
+  .fp-root .fp-buttons .fp-speed-btn { padding:0 5px; }
+  .fp-root .fp-buttons input[type="range"].fp-vol { width:clamp(40px, 100cqw - 390px, 72px); }
+}
+@container (max-width: 430px) {
+  .fp-root .fp-buttons .fp-chip svg { display:none; }
+  .fp-root[data-kind="video"] .fp-buttons .fp-btn:not(.fp-speed-btn) { width:27px; }
+  .fp-root[data-kind="video"] .fp-buttons input.fp-vol { display:none; }
+}

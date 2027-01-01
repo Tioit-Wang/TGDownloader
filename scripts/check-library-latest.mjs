@@ -22,7 +22,7 @@ const cases={
 };
 const modes=process.argv.length>2?process.argv.slice(2):Object.keys(cases);
 if(modes.some(m=>!Object.hasOwn(cases,m))) throw Error('Expected '+Object.keys(cases).join(', '));
-const dir='v1.1/process/T2d/library', tests=join(dir,'tests');
+const dir=process.env.TGD_LIBRARY_REPORT_DIR||'v1.1/process/T2d/library', tests=join(dir,'tests');
 mkdirSync(tests,{recursive:true});
 const files=['index.html','package-lock.json','scripts/check-library-latest.mjs','scripts/library-latest-fixture.mjs',
   'scripts/tracking-fixture.mjs',...readdirSync('src',{recursive:true}).filter(f=>/\.(tsx?|css)$/.test(f)).map(f=>'src/'+f.replaceAll('\\','/'))].sort();

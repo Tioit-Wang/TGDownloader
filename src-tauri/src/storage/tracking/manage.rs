@@ -163,7 +163,7 @@ pub async fn tracking_manage(
             match result["status"].as_str() {
                 Some("verified") if result["permission"]=="allowed"=>(),
                 Some("cooling")=>return Err("平台等待尚未结束，未恢复跟踪"),
-                Some("verified")=>return Err("无法访问或群组限制保存，未恢复跟踪"),
+                Some("verified")=>return Err("无法访问群组，未恢复跟踪"),
                 _=>return Err("暂时无法核验，未恢复跟踪"),
             }
             let version=result["revision"].as_i64().ok_or("跟踪状态已改变")?;

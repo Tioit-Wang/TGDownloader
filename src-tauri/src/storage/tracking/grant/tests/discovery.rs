@@ -60,20 +60,21 @@ fn a1_history_only_and_permission_fences() {
     let mut raw = page(99, 104);
     raw["items"][0]["date"] = json!(98);
     raw["items"][1]["protected"] = json!(true);
+    raw["items"][1]["expiring"] = json!(false);
     let f = fence(&db);
     assert!(commit(&db, f, json!({"items":[],"next_cursor":null})).is_err());
     assert!(!commit(&db, f, raw.clone()).unwrap());
-    assert_eq!(keys(&db), [101, 102]);
+    assert_eq!(keys(&db), [101, 102, 103]);
     assert!(commit(&db, f, raw.clone()).is_err());
     assert!(!commit(&db, fence(&db), raw).unwrap());
     let current = fence(&db);
     sql(&db, "UPDATE tracked_groups SET permission='lost'");
     assert!(commit(&db, current, page(105, 106)).is_err());
     assert!(db.discovery_fence(1, -7).is_err());
-    assert_eq!(keys(&db), [101, 102]);
+    assert_eq!(keys(&db), [101, 102, 103]);
     assert_eq!(db.task_count(1).unwrap(), 0);
     println!(
-        "FIXTURE T4 A1 baseline=100 browse=100 watermark=104 eligible=101,102 protected=103 old-date=104 lost=rejected jobs=0"
+        "FIXTURE T4 A1 baseline=100 browse=100 watermark=104 eligible=101,102,103 protected=103 old-date=104 lost=rejected jobs=0"
     );
 }
 #[test]

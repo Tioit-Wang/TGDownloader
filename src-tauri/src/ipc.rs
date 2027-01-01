@@ -186,6 +186,10 @@ impl Worker {
     pub(crate) fn fork(&self) -> Self {
         Self::client(self.core.clone())
     }
+    // Process identity for overlapping verified reads. Never log or expose to the webview.
+    pub(crate) fn transport_epoch(&self) -> &str {
+        &self.core.epoch
+    }
     pub(crate) fn connected(&self) -> bool {
         self.core.router.failure().is_none()
     }
@@ -262,6 +266,12 @@ impl Worker {
                 }
             };
             if let Err(error) = pump() {
+                let kind = match &error {
+                    Failure::Protocol => 1, Failure::Timeout => 2, Failure::Disconnected => 3,
+                    Failure::Startup(code) if code == "flood_wait" || code == "transport_flood" => 4,
+                    Failure::Startup(_) => 5, _ => 0,
+                };
+                crate::diagnostics::mark("engine-terminal", kind, 0);
                 reader.fail(error.clone());
                 let _ = ready.try_send(Err(error));
             }
@@ -307,6 +317,8 @@ impl Worker {
                     | "dialogs"
                     | "video_part"
                     | "media_cover"
+                    | "cover_batch"
+                    | "cover_dialog"
                     | "messages"
                     | "catalog_review"
                     | "catalog_counts"

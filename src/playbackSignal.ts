@@ -46,20 +46,42 @@ async function report(sample: PlaybackSample, retries = 2) {
   }
 }
 
+export const DEFAULT_RESERVE = 8;
+export const MAX_RESERVE = 512;
+function clampReserve(seconds: number) {
+  if (Number.isNaN(seconds)) return DEFAULT_RESERVE;
+  return Math.min(MAX_RESERVE, Math.max(0, seconds));
+}
+
 export function startSignal() {
   const session = isTauri() && desktop.available() ? crypto.randomUUID() : '';
   let seq = 0, ended = false, timer: number | undefined;
   let phase: PlaybackSample['phase'] = 'connecting';
   let media: HTMLMediaElement | undefined;
+  let reserve = DEFAULT_RESERVE, lastBuffered = 0;
+  const emit = (buffered: number) => {
+    lastBuffered = buffered;
+    void report({session, seq: ++seq, phase, buffered, reserve});
+  };
   const send = () => {
     if (!session || ended) return;
     const buffered = phase === 'playing' && media && !media.seeking && !media.paused && media.readyState >= 3
       ? bufferedAhead(media) : 0;
-    void report({session, seq: ++seq, phase, buffered});
+    emit(buffered);
   };
   send();
   return {
     get ended() { return ended; },
+    // Target seconds are separate from the measured buffer: never rewrite buffered.
+    reserve(seconds: number = DEFAULT_RESERVE) {
+      if (ended) return;
+      const next = clampReserve(seconds);
+      if (next === reserve) return;
+      reserve = next;
+      if (!session) return;
+      if (phase === 'playing' && !media) emit(lastBuffered);
+      else send();
+    },
     waiting() {
       if (ended || phase === 'waiting') return;
       phase = 'waiting';
@@ -74,7 +96,7 @@ export function startSignal() {
         timer = undefined;
         media = undefined;
         phase = 'playing';
-        void report({session, seq: ++seq, phase, buffered: Number.isFinite(el) && el > 0 ? el : 0});
+        emit(Number.isFinite(el) && el > 0 ? el : 0);
         return;
       }
       media = el;

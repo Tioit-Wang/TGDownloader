@@ -6,11 +6,15 @@ use crate::storage::playback::{
     Sample,
 };
 fn sample(name: &str, seq: u64, phase: Phase, buffered: f64) -> Sample {
+    reserved(name, seq, phase, buffered, None)
+}
+fn reserved(name: &str, seq: u64, phase: Phase, buffered: f64, reserve: Option<f64>) -> Sample {
     Sample {
         session: name.into(),
         seq,
         phase,
         buffered,
+        reserve,
     }
 }
 #[test]
@@ -169,5 +173,61 @@ fn playback_modes_reopen_and_reject_invalid_settings() {
     assert!(take(&mut restart, &db, now + Duration::from_secs(60)).is_none());
     println!(
         "FIXTURE T3c A3 four modes reopened; invalid writes rejected; restarted scheduler off"
+    );
+}
+#[test]
+fn playback_reserve_target_high_default_and_expired_protection() {
+    let (_dir, _db, mut d, t) = fixture();
+    let at = |ms: u64| t + Duration::from_millis(60000 + ms);
+    // High reserve requires buffered to meet that target for 3 continuous seconds.
+    d.report(reserved("main", 1, Playing, 20., Some(60.)), at(0))
+        .unwrap();
+    assert_eq!(d.pressure(at(0)), Protect);
+    d.report(reserved("main", 2, Playing, 65., Some(60.)), at(700))
+        .unwrap();
+    d.report(reserved("main", 3, Playing, 70., Some(60.)), at(3699))
+        .unwrap();
+    assert_eq!(d.pressure(at(3699)), Protect);
+    d.report(reserved("main", 4, Playing, 70., Some(60.)), at(3700))
+        .unwrap();
+    assert_eq!(d.pressure(at(3700)), Stable);
+    // Omitting reserve restores the 8s default and restarts the sustained window.
+    d.report(reserved("main", 5, Playing, 9., None), at(4000))
+        .unwrap();
+    assert_eq!(d.pressure(at(4000)), Protect);
+    d.report(reserved("main", 6, Playing, 9., None), at(6999))
+        .unwrap();
+    assert_eq!(d.pressure(at(6999)), Protect);
+    d.report(reserved("main", 7, Playing, 9., None), at(7000))
+        .unwrap();
+    assert_eq!(d.pressure(at(7000)), Stable);
+    // A higher target makes the same buffered level insufficient again.
+    d.report(reserved("main", 8, Playing, 20., Some(64.)), at(7100))
+        .unwrap();
+    assert_eq!(d.pressure(at(7100)), Protect);
+    // Retire the under-buffered session before checking the next one in isolation.
+    d.report(sample("main", 9, Ended, 0.), at(7200)).unwrap();
+    let at = |ms: u64| t + Duration::from_millis(68000 + ms);
+    // Expired heartbeat protection holds even after a previously satisfied target.
+    d.report(reserved("high", 1, Playing, 70., Some(60.)), at(0))
+        .unwrap();
+    d.report(reserved("high", 2, Playing, 70., Some(60.)), at(3000))
+        .unwrap();
+    assert_eq!(d.pressure(at(3000)), Stable);
+    assert_eq!(d.pressure(at(8001)), Protect);
+    d.report(reserved("high", 3, Playing, 70., Some(60.)), at(8001))
+        .unwrap();
+    assert_eq!(d.pressure(at(8001)), Protect);
+    d.report(reserved("high", 4, Playing, 70., Some(60.)), at(11001))
+        .unwrap();
+    assert_eq!(d.pressure(at(11001)), Stable);
+    // Reserve bounds are inclusive; invalid targets reject the sample.
+    assert!(d.report(reserved("bound", 1, Playing, 10., Some(0.)), t).is_ok());
+    assert!(d.report(reserved("bound", 2, Playing, 10., Some(512.)), t).is_ok());
+    for bad in [-0.1, 512.1, f64::NAN, f64::INFINITY] {
+        assert!(d.report(reserved("bad", 1, Playing, 10., Some(bad)), t).is_err());
+    }
+    println!(
+        "FIXTURE reserve high=60s default=8s bounds=0..512 expired heartbeat keeps Protect"
     );
 }

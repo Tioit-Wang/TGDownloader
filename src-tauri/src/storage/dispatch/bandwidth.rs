@@ -214,6 +214,7 @@ fn late_metadata_cannot_clear_playback_or_accelerate_the_budget() {
             seq: 1,
             phase: Phase::Connecting,
             buffered: 0.0,
+            reserve: None,
         },
         now,
     )
@@ -232,6 +233,7 @@ fn late_metadata_cannot_clear_playback_or_accelerate_the_budget() {
             seq: 2,
             phase: Phase::Ended,
             buffered: 0.0,
+            reserve: None,
         },
         now + Duration::from_secs(1),
     )

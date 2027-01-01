@@ -1,0 +1,88 @@
+.search-page { max-width:1080px; margin-inline:auto; }
+.ms-input { display:flex; align-items:center; gap:10px; padding:0 14px; min-height:46px; margin-bottom:16px; border:1px solid var(--line); border-radius:13px; background:var(--surface-muted); color:var(--ink-muted); }
+.ms-input:focus-within { background:var(--surface-input); border-color:var(--accent); box-shadow:0 0 0 3px var(--accent-soft); }
+.desk .ms-input input[type=search] { flex:1; width:0; min-width:0; padding:10px 0; background:none; color:var(--ink); font-size:15px; border:0; outline:none; box-shadow:none; }
+.ms-input input::-webkit-search-cancel-button { display:none; }
+.desk .ms-input button { color:var(--accent-ink); }
+.ms-search { min-width:0; container-type:inline-size; }
+.ms-search .ms-mode { width:fit-content; max-width:100%; }
+.ms-search .ms-mode button { padding:6px 19px; }
+.ms-results .ms-tools { gap:8px; }
+.ms-results .ms-tools select { max-width:100%; background:var(--surface); border-color:var(--line); }
+.ms-results .ms-tools details summary { color:var(--ink-muted); }
+.ms-results .ms-tools details[open] .rs-tools { margin:5px 0; padding:12px; border-radius:12px; background:var(--surface-muted); }
+.ms-results .ms-tools label { flex-wrap:wrap; max-width:100%; }
+.ms-results p.ms-total { display:grid; grid-template-columns:minmax(0,1fr) 9em; align-items:center; gap:6px; margin:5px 0; padding:7px 11px; background:var(--surface-muted); border-radius:8px; opacity:1; font-size:13px; }
+.ms-results .ms-total .ms-refresh { padding:0; line-height:inherit; color:var(--accent-ink); white-space:nowrap; justify-self:end; }
+.ms-total strong { color:var(--accent-ink); font-variant-numeric:tabular-nums; }
+.ms-post { padding:16px 4px; border-bottom:1px solid var(--line); min-width:0; overflow-wrap:anywhere; }
+.ms-post header { display:grid; grid-template-columns:42px minmax(0,1fr) auto; align-items:center; gap:1px 12px; color:var(--ink-muted); font-size:12px; }
+.ms-avatar { grid-row:span 2; display:grid; place-items:center; width:42px; height:42px; color:white; font-size:17px; font-weight:650; border-radius:50%; }
+.ms-post header strong { color:var(--ink); font-size:15px; }
+.ms-post header time { font-variant-numeric:tabular-nums; }
+.ms-summary { grid-column:2/-1; }
+.ms-body { margin-left:54px; }
+.ms-post p.ms-caption { font-size:14px; line-height:1.7; color:var(--ink); white-space:pre-wrap; margin-top:7px; }
+.ms-post p.ms-reference { margin-top:7px; font-size:13px; }
+.ms-post mark { background:#ffe28a; color:#462d02; border-radius:3px; }
+.ms-post .ms-caption button { color:var(--accent-ink); }
+.ms-attachments { display:grid; gap:3px; margin:10px 0 4px; width:min(100%,540px); }
+.ms-line { display:flex; gap:3px; min-width:0; width:100%; }
+.ms-line[data-compact=false] { min-height:102px; max-height:230px; }
+.ms-attachment { min-width:0; position:relative; flex-basis:0; }
+.ms-post button.ms-open { height:100%; display:flex; align-items:center; gap:12px; width:100%; background:none; border:none; color:var(--ink); border-radius:5px; text-align:left; padding:0; }
+.ms-post button.ms-open:hover { filter:none; color:var(--accent-ink); }
+.ms-face { position:relative; display:grid; place-items:center; width:100%; height:100%; background:var(--surface-muted); color:var(--ink-muted); border-radius:4px; overflow:hidden; box-shadow:inset 0 0 0 1px var(--line); }
+.ms-face img { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; }
+.ms-line[data-compact=false] .ms-face img { object-fit:cover!important; }
+.search-page img[data-embedded] { filter:blur(2px); }
+.search-page .search-cover-state { position:absolute; z-index:2; top:50%; left:50%; transform:translate(-50%,-50%); padding:4px 8px; border-radius:8px; background:#101c2ac9; color:white; font-size:11px; line-height:1.4; white-space:nowrap; pointer-events:none; }
+.search-cover-state[data-state=loading]::before { content:''; display:inline-block; width:9px; height:9px; border:1.5px solid #ffffff55; border-top-color:white; border-radius:50%; vertical-align:-1px; margin-right:5px; }
+@media (prefers-reduced-motion:no-preference) { .search-cover-state[data-state=loading]::before { animation:search-cover-spin .9s linear infinite; } }
+@keyframes search-cover-spin { to { transform:rotate(1turn) } }
+.ms-line:first-child .ms-attachment:first-child .ms-face { border-top-left-radius:14px; }
+.ms-line:first-child .ms-attachment:last-child .ms-face { border-top-right-radius:14px; }
+.ms-line:last-child .ms-attachment:first-child .ms-face { border-bottom-left-radius:14px; }
+.ms-line:last-child .ms-attachment:last-child .ms-face { border-bottom-right-radius:14px; }
+.ms-face .ms-type,.ms-face .ms-hit { display:flex; align-items:center; gap:3px; position:absolute; left:6px; bottom:6px; padding:2px 6px; border-radius:6px; background:#0f172ac9; color:white; font-size:11px; font-weight:500; }
+.ms-face .ms-hit { bottom:auto; top:6px; background:#076357; }
+.ms-attachment[data-hit] .ms-face { outline:3px solid var(--accent); outline-offset:-3px; }
+.ms-attachment[data-hit] .ms-face:after { content:''; position:absolute; inset:0; border-radius:inherit; box-shadow:inset 0 0 0 3px var(--accent),inset 0 0 0 4px #ffffffba; pointer-events:none; }
+.ms-post .ms-open:hover .ms-face { background:var(--accent-soft); }
+.ms-post button:focus-visible { outline:2px dashed var(--ink); outline-offset:2px; z-index:2; }
+.ms-name { display:block; font-size:14px; font-weight:600; line-height:1.5; overflow-wrap:anywhere; min-width:0; }
+.ms-file-meta { position:absolute; top:5px; right:5px; display:flex; gap:6px; align-items:center; color:var(--ink-muted); font-size:12px; font-variant-numeric:tabular-nums; }
+.ms-post .ms-file-meta button { display:grid; place-items:center; padding:1px 4px; border-radius:7px; min-width:26px; min-height:24px; }
+.ms-line[data-compact=false] .ms-file-meta button { background:#0f172aad; color:white; }
+.ms-line[data-compact=true] .ms-face { flex:none; width:128px; height:84px; border-radius:10px; }
+.ms-line[data-compact=true] .ms-open { padding-right:36px; padding-bottom:22px; position:relative; min-height:84px; align-items:center; }
+.ms-line[data-compact=true] .ms-face { margin-bottom:-22px; }
+.ms-line[data-compact=true] .ms-file-meta { left:140px; right:0; top:auto; bottom:0; justify-content:space-between; }
+.ms-post footer { display:flex; align-items:center; flex-wrap:wrap; margin-top:10px; gap:7px; }
+.ms-spacer { flex:1; }
+.ms-post footer button { padding:6px 9px; font-size:12px; }
+.ms-post button.ms-download { display:inline-flex; align-items:center; gap:5px; background:var(--accent-ink); color:var(--surface); }
+.ms-post p.ms-notice { color:var(--accent-ink); opacity:1; padding-top:8px; }
+.search-tail { min-height:20px; color:var(--ink-muted); text-align:center; font-size:13px; }
+/* One visual attachment uses the same cell as a pair; the second column
+   holds its name and actions. File and audio rows stay compact. */
+.ms-line[data-pair-size] { --cell:calc((100% - 3px)/2); }
+.ms-line[data-pair-size][data-compact=false] .ms-attachment { flex:1!important; }
+.ms-line[data-pair-size] .ms-open .ms-face { aspect-ratio:4/3; height:auto; min-height:102px; margin:0; }
+.ms-line[data-pair-size][data-compact=true] .ms-open { padding:0; gap:3px; }
+.ms-line[data-pair-size][data-compact=true] .ms-face { width:var(--cell); }
+.ms-line[data-pair-size] .ms-name { flex:1; padding:4px 0 30px 10px; }
+.ms-line[data-pair-size][data-compact=true] .ms-file-meta { left:calc(50% + 12px); }
+.ms-line[data-pair-size][data-compact=false] .ms-open { height:auto; }
+@container (max-width:540px){
+ .ms-body { margin-left:0; }
+ .ms-post { padding-inline:0; }
+ .ms-post footer { gap:5px; }
+ .ms-spacer { display:none; }
+ .ms-post footer button { padding:6px; }
+ .ms-line[data-compact=true] .ms-face { width:104px; }
+ .ms-line[data-compact=true] .ms-file-meta { left:116px; }
+ .ms-line[data-compact=false] .ms-face .ms-hit { top:auto; bottom:29px; font-size:10px; padding:1px 3px; }
+ .ms-line[data-compact=false] .ms-attachment { flex:1!important; }
+ .ms-line[data-compact=false] .ms-face .ms-type { font-size:10px; padding:1px 3px; gap:0; }
+}

@@ -1,8 +1,8 @@
 //! Resolve one bounded JPEG cover for a message version. Video covers (large
 //! JPEG photos attached to a video) and document thumbnails are ranked
 //! by declared byte size inside the 720 KiB raw budget (base64 stays below the
-//! 1 MiB IPC frame limit). Every call re-reads the message and re-validates
-//! protection and the exact requested media version before any file read.
+//! 1 MiB IPC frame limit). Both fresh and prepared messages follow the same
+//! identity, version and expiry checks before any file read.
 use super::{
     Reference, Source, metadata_rpc, photo,
     selection::{self, Selected},
@@ -12,7 +12,7 @@ use grammers_client::{
     Client,
     tl::{enums as e, types as t},
 };
-use grammers_session::types::PeerRef;
+use grammers_session::types::{PeerId, PeerRef};
 
 /// Raw image budget. 720 KiB base64 is 960 KiB, leaving room for the JSON
 /// envelope under the 1 MiB IPC frame limit.
@@ -21,6 +21,7 @@ pub const LIMIT: usize = 720 * 1024;
 #[derive(Clone, Debug)]
 struct Candidate {
     bytes: usize,
+    width: i32,
     priority: u8,
     location: e::InputFileLocation,
     dc: i32,
@@ -29,15 +30,15 @@ struct Candidate {
 /// Remote (downloadable) photo/thumb sizes only; inline stripped previews are
 /// intentionally left to the existing poster field and cannot satisfy a
 /// large-cover request.
-fn remote_size(size: &e::PhotoSize) -> Option<(&str, i64)> {
+fn remote_size(size: &e::PhotoSize) -> Option<(&str, i64, i32)> {
     match size {
-        e::PhotoSize::Size(x) if x.size > 0 => Some((&x.r#type, x.size as i64)),
+        e::PhotoSize::Size(x) if x.size > 0 => Some((&x.r#type, x.size as i64, x.w)),
         e::PhotoSize::Progressive(x) => x
             .sizes
             .last()
             .copied()
             .filter(|n| *n > 0)
-            .map(|n| (x.r#type.as_str(), n as i64)),
+            .map(|n| (x.r#type.as_str(), n as i64, x.w)),
         _ => None,
     }
 }
@@ -47,7 +48,7 @@ fn add_photo(photo: &t::Photo, priority: u8, out: &mut Vec<Candidate>) {
         return;
     }
     for size in &photo.sizes {
-        let Some((kind, bytes)) = remote_size(size) else {
+        let Some((kind, bytes, width)) = remote_size(size) else {
             continue;
         };
         if kind.is_empty() {
@@ -55,6 +56,7 @@ fn add_photo(photo: &t::Photo, priority: u8, out: &mut Vec<Candidate>) {
         }
         out.push(Candidate {
             bytes: bytes as usize,
+            width,
             priority,
             dc: photo.dc_id,
             location: e::InputFileLocation::InputPhotoFileLocation(t::InputPhotoFileLocation {
@@ -75,7 +77,7 @@ fn add_document(doc: &t::Document, priority: u8, out: &mut Vec<Candidate>) {
         return;
     };
     for size in thumbs {
-        let Some((kind, bytes)) = remote_size(size) else {
+        let Some((kind, bytes, width)) = remote_size(size) else {
             continue;
         };
         if kind.is_empty() {
@@ -83,6 +85,7 @@ fn add_document(doc: &t::Document, priority: u8, out: &mut Vec<Candidate>) {
         }
         out.push(Candidate {
             bytes: bytes as usize,
+            width,
             priority,
             dc: doc.dc_id,
             location: e::InputFileLocation::InputDocumentFileLocation(
@@ -97,7 +100,7 @@ fn add_document(doc: &t::Document, priority: u8, out: &mut Vec<Candidate>) {
     }
 }
 
-fn choose(media: &e::MessageMedia, selected: &Selected) -> Result<Candidate> {
+fn choose(media: &e::MessageMedia, selected: &Selected, small: bool) -> Result<Candidate> {
     let mut all = Vec::new();
     match selected {
         Selected::Photo(_) => return Err("invalid_media"),
@@ -110,6 +113,20 @@ fn choose(media: &e::MessageMedia, selected: &Selected) -> Result<Candidate> {
                 add_photo(cover, 0, &mut all);
             }
             add_document(doc, 1, &mut all);
+            if small
+                && let e::MessageMedia::Document(m) = media
+                && selection::playable_video(m, doc)
+            {
+                // Prefer the cheapest JPEG meeting the grid width. When all
+                // are smaller use the widest one, never the stripped preview.
+                if let Some(best) = all
+                    .iter()
+                    .filter(|c| c.bytes <= LIMIT && c.width > 0)
+                    .min_by_key(|c| (640 - c.width.min(640), c.bytes, c.priority))
+                {
+                    return Ok(best.clone());
+                }
+            }
         }
     }
     if all.is_empty() {
@@ -136,22 +153,13 @@ pub fn valid(bytes: &[u8]) -> bool {
         && bytes.ends_with(&[0xff, 0xd9])
 }
 
-/// Fetch the message, verify protection/identity/version and return a Source
-/// for the selected JPEG candidate. The identity suffix keeps automatic
-/// reference refresh fail-closed instead of ever swapping to the full file.
-pub async fn source<'a>(
-    client: &'a Client,
-    pool: &'a FilePool,
+/// Only the legacy, unbatched path performs this lookup.
+pub async fn lookup(
+    client: &Client,
+    pool: &FilePool,
     peer: PeerRef,
     message_id: i32,
-    media_id: &str,
-    size: u64,
-    request: photo::Request,
-) -> Result<(Source<'a>, Option<photo::Plan>)> {
-    selection::check_request(media_id, size)?;
-    if message_id <= 0 {
-        return Err("invalid_media");
-    }
+) -> Result<t::Message> {
     let ids = [message_id];
     let message = metadata_rpc(
         pool,
@@ -163,13 +171,33 @@ pub async fn source<'a>(
     .pop()
     .flatten()
     .ok_or("no_message")?;
-    if message.id() != message_id || message.peer_id() != peer.id {
-        return Err("wrong_message");
-    }
-    let e::Message::Message(raw) = &message.raw else {
+    let e::Message::Message(raw) = message.raw else {
         return Err("no_cover");
     };
-    if raw.noforwards || raw.ttl_period.is_some() {
+    Ok(raw)
+}
+
+/// Resolve only the supplied message. The #cover suffix also inhibits
+/// automatic full-body reference refresh in the file engine.
+pub fn source<'a>(
+    client: &'a Client,
+    pool: &'a FilePool,
+    peer: PeerRef,
+    message_id: i32,
+    media_id: &str,
+    size: u64,
+    request: photo::Request,
+    raw: &t::Message,
+    small: bool,
+) -> Result<(Source<'a>, Option<photo::Plan>)> {
+    selection::check_request(media_id, size)?;
+    if message_id <= 0 {
+        return Err("invalid_media");
+    }
+    if raw.id != message_id || PeerId::from(raw.peer_id.clone()) != peer.id {
+        return Err("wrong_message");
+    }
+    if raw.ttl_period.is_some() {
         return Err("content_protected");
     }
     let media = raw.media.as_ref().ok_or("no_cover")?;
@@ -184,6 +212,7 @@ pub async fn source<'a>(
         let plan = photo::select(&p.sizes, size as usize, request)?;
         let candidate = Candidate {
             bytes: plan.declared,
+            width: 0,
             priority: 0,
             dc: p.dc_id,
             location: e::InputFileLocation::InputPhotoFileLocation(t::InputPhotoFileLocation {
@@ -195,7 +224,7 @@ pub async fn source<'a>(
         };
         (candidate, Some(plan))
     } else {
-        (choose(media, &selected)?, None)
+        (choose(media, &selected, small)?, None)
     };
     Ok((
         Source::build(
@@ -338,7 +367,7 @@ mod tests {
         );
         let media = document_media(doc.clone(), Some(cover));
         let selected = selection::select(&media, "document:70", 999).unwrap();
-        let chosen = choose(&media, &selected).unwrap();
+        let chosen = choose(&media, &selected, false).unwrap();
         // Same size: video cover (priority 0) beats document thumb (priority 1).
         match &chosen.location {
             e::InputFileLocation::InputPhotoFileLocation(x) => {
@@ -352,7 +381,7 @@ mod tests {
         // Without a usable cover the largest document thumbnail wins.
         let no_cover = document_media(doc, None);
         let selected = selection::select(&no_cover, "document:70", 999).unwrap();
-        let chosen = choose(&no_cover, &selected).unwrap();
+        let chosen = choose(&no_cover, &selected, false).unwrap();
         match &chosen.location {
             e::InputFileLocation::InputDocumentFileLocation(x) => {
                 assert_eq!(x.id, 70);
@@ -364,17 +393,110 @@ mod tests {
     }
 
     #[test]
+    fn only_grid_video_prefers_a_sufficient_width_and_uses_its_own_dc() {
+        let mut doc = document(
+            70,
+            vec![size("s", 90, 60, 400), size("x", 640, 360, 32_000)],
+        );
+        let cover = photo(
+            71,
+            vec![
+                progressive("y", 1280, 720, vec![200_000]),
+                size("w", 1920, 1080, LIMIT as i32 + 1),
+            ],
+        );
+        let media = document_media(doc.clone(), Some(cover));
+        let selected = selection::select(&media, "document:70", 999).unwrap();
+        let grid = choose(&media, &selected, true).unwrap();
+        let hd = choose(&media, &selected, false).unwrap();
+        assert_eq!((grid.width, grid.bytes, grid.dc), (640, 32_000, 3));
+        assert_eq!((hd.width, hd.bytes, hd.dc), (1280, 200_000, 2));
+        doc.thumbs = Some(vec![size("m", 320, 240, 9_000), size("s", 90, 60, 10_000)]);
+        for (mime, expected) in [("video/mp4", 320), ("image/jpeg", 90)] {
+            doc.mime_type = mime.into();
+            let media = document_media(doc.clone(), None);
+            let selected = selection::select(&media, "document:70", 999).unwrap();
+            assert_eq!(choose(&media, &selected, true).unwrap().width, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn prepared_source_checks_every_slot_and_never_refreshes_a_cover_as_a_body() {
+        use grammers_client::tl::{Deserializable, Serializable};
+        use grammers_session::{SessionData, storages::MemorySession};
+        let session = std::sync::Arc::new(MemorySession::from(SessionData::default()));
+        let sender = grammers_client::SenderPool::new(session.clone(), 1);
+        let client = Client::new(sender.handle);
+        let pool = FilePool::new(client.clone(), session, 1, None, 1).unwrap();
+        let peer = PeerId::chat(7).unwrap().to_ambient_ref();
+        let mut bytes = vec![0; 8];
+        bytes.extend(1_i32.to_le_bytes());
+        bytes.extend(e::Peer::Chat(t::PeerChat { chat_id: 7 }).to_bytes());
+        bytes.extend([0; 8]);
+        let mut raw = t::Message::from_bytes(&bytes).unwrap();
+        raw.media = Some(document_media(
+            document(70, vec![size("x", 640, 360, 300)]),
+            None,
+        ));
+        let resolve = |raw: &t::Message, id, media, size| {
+            source(
+                &client,
+                &pool,
+                peer,
+                id,
+                media,
+                size,
+                photo::Request::default(),
+                raw,
+                true,
+            )
+        };
+        let check = |raw: &t::Message| resolve(raw, 1, "document:70", 999);
+        assert_eq!(
+            resolve(&raw, 2, "document:70", 999).err(),
+            Some("wrong_message")
+        );
+        assert_eq!(
+            resolve(&raw, 1, "document:71", 999).err(),
+            Some("media_changed")
+        );
+        assert_eq!(
+            resolve(&raw, 1, "document:70", 998).err(),
+            Some("media_changed")
+        );
+        let (src, plan) = check(&raw).unwrap();
+        assert!(plan.is_none());
+        assert_eq!(src.size, 300);
+        assert_eq!(src.refresh(0).await, Err("file_reference"));
+        raw.noforwards = true;
+        assert!(check(&raw).is_ok());
+        raw.noforwards = false;
+        raw.ttl_period = Some(1);
+        assert_eq!(check(&raw).err(), Some("content_protected"));
+        raw.ttl_period = None;
+        if let Some(e::MessageMedia::Document(d)) = &mut raw.media {
+            d.ttl_seconds = Some(1);
+        }
+        assert_eq!(check(&raw).err(), Some("content_protected"));
+        raw.peer_id = e::Peer::Chat(t::PeerChat { chat_id: 8 });
+        assert_eq!(check(&raw).err(), Some("wrong_message"));
+    }
+
+    #[test]
     fn missing_or_oversized_candidates_fail_closed() {
         let empty = document_media(document(70, vec![]), None);
         let selected = selection::select(&empty, "document:70", 999).unwrap();
-        assert_eq!(choose(&empty, &selected).err(), Some("no_cover"));
+        assert_eq!(choose(&empty, &selected, false).err(), Some("no_cover"));
 
         let huge = document_media(
             document(70, vec![size("w", 2000, 2000, (LIMIT + 1) as i32)]),
             None,
         );
         let selected = selection::select(&huge, "document:70", 999).unwrap();
-        assert_eq!(choose(&huge, &selected).err(), Some("cover_too_large"));
+        assert_eq!(
+            choose(&huge, &selected, false).err(),
+            Some("cover_too_large")
+        );
     }
 
     #[test]
@@ -384,7 +506,7 @@ mod tests {
             doc.mime_type = "image/jpeg".into();
             let media = document_media(doc, None);
             let selected = selection::select(&media, "document:70", 999).unwrap();
-            let result = choose(&media, &selected);
+            let result = choose(&media, &selected, false);
             if kind.is_empty() {
                 assert_eq!(result.unwrap_err(), "no_cover");
             } else {

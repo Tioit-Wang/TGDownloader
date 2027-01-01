@@ -33,7 +33,7 @@ fn setup() -> (tempfile::TempDir, Arc<Store>, PathBuf, i64) {
     db.catalog_select_root(1, &root).unwrap();
     let generation = db.tracking(1).unwrap().generation;
     let ids = ["-7", "-8", "-9"];
-    let dialogs = ids.map(|id| json!({"id":id,"kind":"group","protected":id=="-9"}));
+    let dialogs = ids.map(|id| json!({"id":id,"kind":if id=="-9" {"private"} else {"group"},"protected":id=="-8"}));
     let selected = db
         .add_checked(
             1,
@@ -44,7 +44,7 @@ fn setup() -> (tempfile::TempDir, Arc<Store>, PathBuf, i64) {
         .unwrap();
     assert_eq!(
         selected.into_iter().map(|r| r.status).collect::<Vec<_>>(),
-        [Status::Added, Status::Added, Status::Restricted]
+        [Status::Added, Status::Added, Status::Unavailable]
     );
     let groups = db.tracking(1).unwrap().groups;
     assert_eq!(groups.len(), 2);
@@ -54,9 +54,9 @@ fn setup() -> (tempfile::TempDir, Arc<Store>, PathBuf, i64) {
 }
 
 fn wire(ticket: Ticket, source: i32, edit: i32) -> (Page, Vec<Value>) {
-    let chat = json!({"id":ticket.peer.to_string(),"protected":false});
+    let chat = json!({"id":ticket.peer.to_string(),"protected":ticket.peer == -8});
     let mut video = json!({
-        "id":VIDEO.message,"date":42,"edit_date":edit,"chat":chat,"protected":false,
+        "id":VIDEO.message,"date":42,"edit_date":edit,"chat":chat,"protected":ticket.peer == -8,"expiring":false,
         "media":{"id":format!("document:{source}"),"name":"clip.mp4","kind":"video",
                  "mime":"video/mp4","size":BODY.len(),"width":1920,"height":1080}
     });
@@ -175,7 +175,7 @@ fn tracked_idle_pages_search_cache_receipt_dedup_and_replacement() {
     assert_eq!(db.catalog_local_id(a, old.clone()).unwrap(), None);
     assert_eq!(db.task_count(1).unwrap(), 0);
     println!(
-        "FIXTURE A1 allowed=2 restricted=1 claims_59s=0 claims_60s=2 media/files/all=2/1/3 cover=7 tasks=0"
+        "FIXTURE A1 allowed=2 unavailable=1 claims_59s=0 claims_60s=2 media/files/all=2/1/3 cover=7 tasks=0"
     );
 
     // Search results are read-only. Use the source group's indexed row for the explicit job.

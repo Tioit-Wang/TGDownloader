@@ -93,14 +93,16 @@ fn mixed_sources_grant_race_and_lease_order() {
         tx.commit()?;Ok(())
     }).unwrap();
     let automatic=||db.claim_scoped(1,root.clone(),true).unwrap();
+    let manual=automatic().unwrap();
+    assert_eq!(manual.row["message_id"],5);
+    assert_eq!(automatic().unwrap().row["message_id"],6);
+    assert_eq!(automatic().unwrap().row["message_id"],7);
     assert!(automatic().is_none());
     assert_eq!(stage(&db,1,root.clone()).unwrap(),3);
     assert_eq!(stage(&db,1,root.clone()).unwrap(),0);
     let first=automatic().unwrap();
     assert_eq!(first.row["message_id"],2);
     assert!(db.start_transfer(&first).unwrap());
-    let manual=db.claim_next(1,root.clone()).unwrap().unwrap();
-    assert_eq!(manual.row["message_id"],5);
     let pending=automatic().unwrap();
     db.call(|c|{c.execute("UPDATE tracking_grants SET enabled=0,revision=revision+1",[])?;Ok(())}).unwrap();
     assert!(db.active(&first).unwrap() && db.active(&manual).unwrap());
@@ -108,7 +110,7 @@ fn mixed_sources_grant_race_and_lease_order() {
     assert!(automatic().is_none());
     let rows=db.queue_rows(1,root).unwrap();
     assert_eq!(rows.iter().filter(|r|r["origin"]=="subscription" && r["state"]=="paused").count(),2);
-    assert_eq!(rows.iter().filter(|r|r["state"]=="waiting").count(),3);
+    assert_eq!(rows.iter().filter(|r|r["state"]=="waiting").count(),1);
 }
 
 #[cfg(test)]

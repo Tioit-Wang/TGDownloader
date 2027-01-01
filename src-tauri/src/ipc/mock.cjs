@@ -22,6 +22,35 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
       binding:mode==='binding'?'b'.repeat(64):'a'.repeat(64)});
     return;
   }
+  if(mode.startsWith('target-dialog-')){
+    const {op,args}=f.request;
+    if(op==='status')return emit(f.id,'result',{cooldown_ms:65000,requests:inflight.length});
+    if(op!=='read')process.exit(50);
+    inflight.push(args.method);
+    const row={id:'-7',kind:'group',protected:false};
+    if(args.method==='dialogs'&&mode==='target-dialog-fallback')return emit(f.id,'result',{items:[row],next:null,total:1});
+    if(args.method!=='cover_dialog'||args.peer!=='-7')process.exit(51);
+    if(mode==='target-dialog-fallback')return emit(f.id,'result',null);
+    if(mode==='target-dialog-wait')return emit(f.id,'error','transport_flood');
+    if(mode==='target-dialog-wrong')row.id='-8';
+    if(mode==='target-dialog-restricted')row.protected=true;
+    return emit(f.id,'result',row);
+  }
+  if(mode==='cover-pipeline'){
+    const {op,args:a}=f.request;
+    if(op==='status')return emit(f.id,'result',{plans:global.plans,files:inflight.length});
+    if(op!=='read'||a.peer!=='-7')process.exit(41);
+    if(a.method==='cover_batch'&&a.ids.length===32&&!global.plans){
+      global.plans=1;global.batch=f.id;
+      return emit(f.id,'result',{batch:f.id,count:a.ids.length});
+    }
+    if(a.method!=='media_cover'||a.batch!==global.batch||!a.small)process.exit(42);
+    inflight.push(f);
+    const deliver=m=>emit(m.id,'result',{slot:m.request.args.message_id});
+    if(a.message_id!==1)deliver(f);
+    if(inflight.length===32)deliver(inflight.find(m=>m.request.args.message_id===1));
+    return;
+  }
   if(mode==='playback'){
     const {op,args}=f.request;
     if(op==='status')return emit(f.id,'result',{pid:process.pid,caps:global.caps??[]});
@@ -109,13 +138,19 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
       const state=mode.split(':')[1],id=a.ids[0];
       if(['network','channel_private','flood_wait','content_protected'].includes(state))return emit(f.id,'error',state);
       const row={id,state};
-      if(state==='present')row.message={id,date:100,protected:false,chat:{id:a.peer,protected:false},media:{kind:'photo',mime:'image/jpeg',size:3,id:`photo:${id}`}};
-      if(['chatBlocked','itemBlocked','missingFlag'].includes(state)){
-        row.state='present';row.message={id,protected:state==='itemBlocked',chat:{id:a.peer,protected:state==='chatBlocked'}};
+      if(['present','chatProtected','itemProtected','legacyProtected','expiring','missingFlag'].includes(state)){
+        row.state='present';
+        row.message={id,date:100,protected:state==='itemProtected',expiring:state==='expiring',chat:{id:a.peer,protected:state==='chatProtected'},media:{kind:'photo',mime:'image/jpeg',size:3,id:`photo:${id}`}};
         if(state==='missingFlag')delete row.message.chat.protected;
+        if(state==='legacyProtected'){row.message.protected=true;delete row.message.expiring;}
       }
       if(state==='wrong'){row.id++;row.state='deleted'}
       return emit(f.id,'result',{peer:a.peer,rows:[row]});
+    }
+    if(mode==='batchAlbum' && ['messages','album'].includes(a.method)){
+      const album=[1,2].map(id=>({id,group_id:'99',date:100,protected:false,chat:{id:'-10',title:'Demo',protected:false},
+        media:id===1?{kind:'photo',mime:'image/jpeg',size:3,id:'photo:1'}:{kind:'video',mime:'video/mp4',size:3,id:'document:2'}}));
+      return emit(f.id,'result',a.method==='album'?album:album.filter(m=>a.ids.includes(m.id)));
     }
     if(mode==='batchMixed'&&f.request.op==='status')return emit(f.id,'result',{cooldown_ms:7210123});
     if(a.method==='resolve_chat')return emit(f.id,'result',{id:'-10',protected:false});
@@ -138,7 +173,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
         }
         return;
       }
-      if(mode==='batchQuota'||mode==='batchReview:present')return emit(f.id,'result',reply(a.message_id));
+      if(['batchQuota','batchReview:present','batchReview:chatProtected','batchReview:itemProtected'].includes(mode))return emit(f.id,'result',reply(a.message_id));
       if(a.message_id===1){global.first=f.id;return;}
       if(!global.first)process.exit(25);
       if(mode.startsWith('batchGate:')){

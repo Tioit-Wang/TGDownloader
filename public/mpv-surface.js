@@ -7,8 +7,13 @@
     const context = canvas.getContext('2d', {alpha: false});
     let disposed = false, first = true, frame = 0, epoch = 0, last = 0, previousFlags = -1;
     let sourceWidth = 0, sourceHeight = 0, seekTarget, seekDeadline = 0;
+    let adaptive;
+    if (options.remote && window.tgdAdaptive) {
+      adaptive = window.tgdAdaptive.policy(options,level => control('buffer',level));
+    }
     const deadline = setTimeout(fail, 15000);
     const opened = invoke('mpv_open', {...options, session});
+    if (adaptive && options.level) control('buffer',options.level);
     function dispose() {
       if (disposed) return;
       disposed = true;
@@ -25,6 +30,9 @@
     }
     function control(action, value) {
       if (disposed) return;
+      if (action === 'seek' || action === 'pause') adaptive?.reset();
+      if (action === 'speed') adaptive?.speed(value);
+      if (action === 'skipBuffer') adaptive?.skip();
       if (action === 'seek') {
         ++epoch;
         seekTarget = value;
@@ -35,7 +43,8 @@
     async function pull() {
       if (disposed) return;
       const key = epoch;
-      const box = canvas.parentElement.getBoundingClientRect();
+      // Use the unrotated render box; quarter turns swap its width and height.
+      const box = canvas.clientWidth ? {width:canvas.clientWidth, height:canvas.clientHeight} : canvas.parentElement.getBoundingClientRect();
       const width = Math.max(1, Math.min(sourceWidth || 1920, 1920, Math.ceil(box.width * devicePixelRatio)));
       const height = Math.max(1, Math.min(sourceHeight || 1920, 1920, Math.ceil(box.height * devicePixelRatio)));
       const bytes = await invoke('mpv_frame', {session, width, height});
@@ -63,7 +72,8 @@
           canvas.dataset.position = String(position);
           canvas.dataset.duration = String(duration);
           canvas.dataset.paused = String(paused);
-          update({position,duration,bufferedUntil,paused,waiting,ended,first});
+          const state = {position,duration,bufferedUntil,paused,waiting,ended,first,starving:!!(flags & 16)};
+          update({...state, adaptive:adaptive?.sample(state)});
           previousFlags = flags;
           first = false;
           last = now;
@@ -73,7 +83,7 @@
       if (!disposed) frame = requestAnimationFrame(() => void pull().catch(fail));
     }
     void opened.then(pull).catch(fail);
-    return {control,dispose};
+    return {control,dispose,measure(rate){ if (!disposed) adaptive?.measure(rate); }};
   }
   window.tgdMpv = {open};
 })();

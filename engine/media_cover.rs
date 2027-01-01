@@ -1,6 +1,6 @@
 //! Bounded JPEG cover fetch for one exact message media version. Protection,
-//! dialog identity and version membership are re-checked from a fresh message
-//! resolution before any bytes are read (see telegram::cover::source).
+//! dialog identity and version membership are checked on every selected
+//! message, whether fetched directly or supplied by a short-lived batch.
 use super::Service;
 use crate::Result;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -11,6 +11,25 @@ use tdl_rust::{
 };
 
 const MAX_SIZE: u64 = 8u64 << 30;
+
+pub(super) fn stopped_status(reason: &'static str, status: Value) -> Result<Value> {
+    if !matches!(reason, "flood_wait" | "transport_flood") {
+        return Err(reason);
+    }
+    Ok(json!({"cooldown_ms":status["cooldown_ms"], "wait_ms":status["wait_ms"],
+        "flood_waits":status["flood_waits"], "stopped":true}))
+}
+
+#[test]
+fn terminal_wait_exposes_only_local_timing_data() {
+    let report = json!({"cooldown_ms":65000,"wait_ms":90000,"flood_waits":2,"extra":"omit"});
+    for reason in ["flood_wait", "transport_flood"] {
+        let safe = stopped_status(reason, report.clone()).unwrap();
+        assert_eq!(safe["cooldown_ms"],65000);
+        assert!(safe.get("extra").is_none());
+    }
+    assert_eq!(stopped_status("unauthorized",report),Err("unauthorized"));
+}
 use desktop_download::PART;
 
 fn geometry(peer: &str, message_id: i32, media_id: &str, size: u64) -> Result<()> {
@@ -38,28 +57,36 @@ pub(super) async fn read(
     media_id: &str,
     size: u64,
     request: Option<photo::Request>,
+    batch: Option<u64>,
+    small: bool,
 ) -> Result<Value> {
     geometry(peer, message_id, media_id, size)?;
     let request = request.unwrap_or_default();
     request.validate()?;
     let peer_id = canonical(peer)?;
-    let d = service.user.resolve(peer).await?;
-    if d.chat.id != peer {
-        return Err("wrong_peer");
-    }
-    if d.chat.protected {
-        return Err("content_protected");
-    }
-    let (source, plan) = tdl_rust::telegram::cover::source(
-        service.user.client,
-        service.user.pool,
-        d.reference,
+    let user = &service.user;
+    let (reference, raw) = match batch {
+        Some(id) => user.cover_message(id, peer_id, message_id)?,
+        None => {
+            let d = user.resolve(peer).await?;
+            if d.chat.id != peer {
+                return Err("wrong_peer");
+            }
+            let raw = cover::lookup(user.client, user.pool, d.reference, message_id).await?;
+            (d.reference, raw)
+        }
+    };
+    let (source, plan) = cover::source(
+        user.client,
+        user.pool,
+        reference,
         message_id,
         media_id,
         size,
         request,
-    )
-    .await?;
+        &raw,
+        small,
+    )?;
     if source.dialog_id() != Some(peer_id)
         || source.identity != format!("{media_id}#cover")
         || source.size == 0
@@ -80,7 +107,10 @@ pub(super) async fn read(
     let input = service.backend.open(id, &source).await?;
     let fetch = async |offset: usize, len: usize| {
         service.backend.admit(len).await;
-        input.read(offset as u64, len).await
+        match input.read(offset as u64, len).await {
+            Err("file_reference") if batch.is_some() => Err("cover_batch_expired"),
+            result => result,
+        }
     };
     if let Some(p) = plan {
         return p.transfer(fetch).await;
@@ -111,6 +141,56 @@ async fn thumbnail(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_cover_admission_is_independent_and_cancellation_does_not_overbook() {
+        use crate::ipc::{Activity, Command, Query, wire};
+        assert!(wire::CAPS.contains(&"cover_batch_v1"));
+        let parse = |args| serde_json::from_value::<Command>(json!({"op":"read", "args":args}));
+        let prepare = parse(json!({"method":"cover_batch","peer":"-7","ids":[1,2]})).unwrap();
+        let mut args = json!({"method":"media_cover","peer":"-7","message_id":1,"media_id":"document:7","size":10});
+        let legacy = parse(args.clone()).unwrap();
+        assert!(matches!(
+            legacy,
+            Command::Read(Query::MediaCover {
+                batch: None,
+                small: false,
+                ..
+            })
+        ));
+        args["batch"] = json!(-1);
+        assert!(parse(args.clone()).is_err());
+        args["batch"] = json!(7);
+        args["small"] = json!(true);
+        let cover = parse(args).unwrap();
+        assert!(matches!(
+            cover,
+            Command::Read(Query::MediaCover {
+                batch: Some(7),
+                small: true,
+                ..
+            })
+        ));
+        let mut activity = Activity::default();
+        let mut pending = Vec::new();
+        for id in 1..=4 {
+            pending.push(activity.admit(id, &legacy).unwrap());
+        }
+        assert!(activity.admit(5, &prepare).is_none());
+        for id in 5..=12 {
+            pending.push(activity.admit(id, &cover).unwrap());
+        }
+        assert_eq!(activity.status()["pending"], 12);
+        assert!(activity.admit(13, &cover).is_none());
+        assert!(activity.cancel(5));
+        assert!(activity.admit(13, &cover).is_none());
+        activity.active.remove(&5);
+        assert!(activity.admit(13, &prepare).is_none());
+        pending.push(activity.admit(13, &cover).unwrap());
+        activity.active.remove(&2);
+        assert!(activity.admit(14, &cover).is_none());
+        assert!(activity.admit(14, &prepare).is_some());
+    }
 
     #[tokio::test]
     async fn thumbnail_counts_returned_chunks_and_rejects_short_reads() {

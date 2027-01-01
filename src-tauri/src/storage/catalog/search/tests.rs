@@ -270,3 +270,5 @@ fn a1_intake_feed_search_agree_on_file_categories_and_long_caption() {
     assert_eq!(db.task_count(1).unwrap(), 0);
     println!("FIXTURE intake->feed->search: 6 categories; caption beyond 100; blocked=6; tasks=0");
 }
+
+mod messages;

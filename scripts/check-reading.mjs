@@ -1,7 +1,8 @@
 // In-memory Vite build; Chromium receives only a synthetic page via CDP pipe.
 import {build} from 'vite';
 import {spawn} from 'node:child_process';
-import {existsSync,mkdtempSync,rmSync} from 'node:fs';
+import {existsSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs';
+import {pathToFileURL} from 'node:url';
 import {join,resolve} from 'node:path';
 import {once} from 'node:events';
 const exe=['C:/Program Files/Google/Chrome/Application/chrome.exe','C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'].find(existsSync);
@@ -12,7 +13,7 @@ const pending=new Map();
 function send(method,params={},sessionId){
  const key=++id;
  return new Promise((resolve,reject)=>{
-  const timer=setTimeout(()=>reject(Error(`timeout ${method}`)),30000);
+  const timer=setTimeout(()=>reject(Error(`timeout ${method}`)),method==='Runtime.evaluate'?60000:30000);
   pending.set(key,msg=>{clearTimeout(timer);if(msg.error)reject(Error(method));else resolve(msg.result)});
   browser.stdio[3].write(JSON.stringify({id:key,method,params,sessionId})+'\0');
  });
@@ -29,6 +30,10 @@ try{
  });
  const {targetId}=await send('Target.createTarget',{url:'about:blank'});
  const {sessionId}=await send('Target.attachToTarget',{targetId,flatten:true});
+ // A file origin enables real preference persistence, unlike opaque about:blank.
+ const page=join(work,'reading.html');
+ writeFileSync(page,'<!doctype html><html><head></head><body></body></html>');
+ await send('Page.navigate',{url:pathToFileURL(page).href},sessionId);
  const evaluate=async expression=>{
   const {result,exceptionDetails}=await send('Runtime.evaluate',{expression,awaitPromise:true,returnByValue:true,userGesture:true},sessionId);
   if(exceptionDetails)throw Error(exceptionDetails.exception?.description?.slice(0,160)??'page exception');

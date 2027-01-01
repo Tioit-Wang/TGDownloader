@@ -45,11 +45,14 @@ import QueueMedia from './QueueMedia';
 import './QueueCards.css';
 
 type QueueJob = Omit<Job, 'dedupMark' | 'origin'> & {
-  /* T4a S4 / T5d: fields may be absent until the backend queue_rows seam is wired. */
+  /* 旧记录可能缺少来源/传输标记；缺省时按 legacy 与“未起传”回退，不丢行。 */
   origin?: string;
   started?: boolean | number | string;
   dedupMark?: boolean | number | string;
   dedup_mark?: boolean | number | string;
+  /* 后端补充字段：来源群组标题与内嵌 JPEG 缩略图（裸 base64）；缺失时回退到群编号与现有封面。 */
+  groupTitle?: string | null;
+  poster?: string | null;
 };
 
 function jobStarted(job: Job) {
@@ -63,41 +66,59 @@ function jobDedupMark(job: Job) {
   return values.some(value => value === true || value === 1 || value === '1' || value === 'true');
 }
 
+function jobGroupTitle(job: Job) {
+  const value = (job as QueueJob).groupTitle;
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+/** 内嵌 JPEG 缩略图：接受裸 base64（JPEG 以 /9j/ 开头）或 data URL；其它值回退到现有封面。 */
+function posterSrcOf(job: Job) {
+  const raw = (job as QueueJob).poster;
+  if (typeof raw !== 'string') return '';
+  const value = raw.trim();
+  if (!value) return '';
+  if (/^data:image\/(?:jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=\s]+$/i.test(value)) {
+    return value.replace(/\s+/g, '');
+  }
+  const compact = value.replace(/\s+/g, '');
+  if (compact.length > 32 && /^\/9j\/[A-Za-z0-9+/=]+$/.test(compact)) {
+    return `data:image/jpeg;base64,${compact}`;
+  }
+  return '';
+}
+
 /** Source + transfer state are searchable alongside the existing file/path/message text. */
 function queueJobText(job: Job, display: string) {
   const origin = normalizeOrigin(job.origin);
   const started = jobStarted(job);
   const dedup = jobDedupMark(job);
-  return `${queueSearchText(job, display)} ${origin} ${originLabel(origin)} ${originMeta(origin).description} ${started ? '已起传' : '未起传'} ${dedup ? '疑似重复 dedup' : ''}`;
+  return `${queueSearchText(job, display)} ${origin} ${originLabel(origin)} ${originMeta(origin).description} ${jobGroupTitle(job)} ${started ? '已起传' : '未起传'} ${dedup ? '疑似重复 dedup' : ''}`;
 }
 
 /**
- * 后端没有给出 reason 时，说明为什么该任务还没有被派发。
- * 订阅自动派发不会领取手动/历史/Bot/旧记录；订阅项还须通过授权与空位复核。
+ * 后端没有给出 reason 时，用准备阶段说明补齐等待信息；不推断具体调度实现。
+ * 订阅项仍需授权、位置、额度与磁盘空间复核；其它来源只提示开始前的核对项。
  */
 function queueDispatchNote(origin: QueueOrigin, display: string, started: boolean, reason: string) {
-  if (reason) return '';
-  if (display === 'waiting') {
-    if (origin === 'subscription') {
-      return started
-        ? ''
-        : '未派发原因：尚未起传，需等待有效订阅授权、空余位置、额度与目标卷空间复核通过。';
-    }
-    const who = origin === 'manual' ? '手动任务' : origin === 'history' ? '历史批量任务' : origin === 'bot' ? 'Bot 任务' : '旧记录';
-    return `未派发原因：${who}不会由订阅自动派发，仅在点击“执行队列”后按序启动。`;
+  if (reason || display !== 'waiting') return '';
+  if (origin === 'subscription') {
+    return started
+      ? ''
+      : '准备下载：尚未起传，等待有效订阅授权、可用位置、额度与目标卷空间复核通过。';
   }
-  return '';
+  const who = origin === 'manual' ? '手动任务' : origin === 'history' ? '历史批量任务' : origin === 'bot' ? 'Bot 任务' : '旧记录';
+  return `准备下载：${who}开始前会核对授权、可用位置、额度与目标卷空间。`;
 }
 
 export type QueueCardsProps = {
-  /** 父级当前队列行（原样传入，组件自行隐藏 cancelled / removed）。 */
+  /** 父级当前下载任务行（原样传入，组件自行隐藏 cancelled / removed）。 */
   jobs: Job[];
   /** 父级选择集合；组件只保留当前筛选与搜索结果内的 id。 */
   selected: Set<number>;
   select: (ids: Set<number>) => void;
   /** busy && !running || acting !== null：所有修改、删除、打开文件夹都要锁定。 */
   locked: boolean;
-  /** 队列执行中：仅允许暂停与取消，其余操作保持锁定。 */
+  /** 任务执行中：仅允许暂停与取消，其余操作保持锁定；后台下载模式下恒为 false。 */
   running: boolean;
   /** 批量与就近操作都传入明确的 id 列表；父级仍会按真实 state 过滤，返回的 changed 可能小于 ids。 */
   act: (action: MutateAction, ids?: number[]) => void;
@@ -117,12 +138,12 @@ type DeleteState = {job: Job; trigger: HTMLElement | null};
 type QueueLayout = 'grid' | 'list';
 const LAYOUT_KEY = 'tg-queue-layout-v1';
 
-/** 仅记住布局偏好：默认网格；存储不可用或写入异常值一律回落到网格。 */
+/** 仅记住布局偏好：以状态列表（list）为主视图；存储不可用或异常值一律回落到列表。 */
 function readQueueLayout(): QueueLayout {
   try {
-    return localStorage.getItem(LAYOUT_KEY) === 'list' ? 'list' : 'grid';
+    return localStorage.getItem(LAYOUT_KEY) === 'grid' ? 'grid' : 'list';
   } catch {
-    return 'grid';
+    return 'list';
   }
 }
 
@@ -196,10 +217,42 @@ function IconFolder() {
   </svg>;
 }
 
+function IconOpen() {
+  return <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+    <path d="M9.4 2.4h4.2v4.2M13.6 2.4 7.4 8.6M12 9.4v3.1a1 1 0 0 1-1 1H3.4a1 1 0 0 1-1-1V4.8a1 1 0 0 1 1-1h3.1" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+  </svg>;
+}
+
 function IconTrash() {
   return <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true">
     <path d="M4 6h12M8 6V4.4h4V6M6 6l.8 9.2c.05.6.55 1.05 1.15 1.05h4.1c.6 0 1.1-.45 1.15-1.05L14 6M8.6 9v4.2M11.4 9v4.2" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
   </svg>;
+}
+
+function ActionIcon({action}: {action: MutateAction}) {
+  switch (action) {
+    case 'pause':
+      return <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+        <rect x="4.2" y="3.2" width="2.6" height="9.6" rx="1.1" fill="currentColor" />
+        <rect x="9.2" y="3.2" width="2.6" height="9.6" rx="1.1" fill="currentColor" />
+      </svg>;
+    case 'resume':
+      return <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+        <path d="M4.8 3.1v9.8L13 8Z" fill="currentColor" />
+      </svg>;
+    case 'retry':
+      return <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+        <path d="M12.4 8a4.4 4.4 0 1 1-1.35-3.18M12.6 2.8v2.9h-2.9" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>;
+    case 'raise':
+      return <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+        <path d="M8 12.6V3.8M4.4 7.4 8 3.8l3.6 3.6" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>;
+    default:
+      return <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+        <path d="M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+      </svg>;
+  }
 }
 
 function IconTray() {
@@ -209,13 +262,14 @@ function IconTray() {
 }
 
 /**
- * 桌面下载队列卡片（QD1 / T4a S4）。
- * - 状态标签计数、来源筛选、搜索、右键/Shift+F10 菜单、就近操作、打开文件夹与删除方式选择都在此组件内完成。
+ * 桌面下载中心任务卡与状态列表（QD1 / T4a S4）。
+ * - 以状态列表为主视图：状态标签计数、来源筛选、搜索、右键/Shift+F10 菜单、就近操作、打开文件夹与删除方式选择都在此组件内完成。
  * - 选择、全选、批量操作只作用于当前来源 + 状态标签 + 搜索结果；筛选、来源或搜索变化会立即把隐藏任务移出选择，runAction 还会按当前结果 id 再收口一次。
- * - 卡片展示来源（manual/history/subscription/bot/legacy，缺省按 legacy）、起传标记、疑似重复标记；后端无 reason 时补充未派发原因说明。
+ * - 卡片展示缩略图（优先内嵌 poster，缺失回退现有封面）、文件名、路径、来源与群组（groupTitle 缺省回退群编号）、起传与疑似重复标记、进度/速率、失败原因及操作。
  * - cancelled / removed 不显示、不计数、不可选；迟到进度不能把暂停/失败/完成的任务显示成下载中。
  * - 删除对话框只选择“仅删记录（默认）”或“同时删本地文件”；后端 remove_completed 负责原生二次确认与文件归属核验。
  * - job.id 是 tasks.rowid（与 queue_rows、media_action、open_message 一致），只有 completed 卡片提供“打开文件夹”。
+ * - 接口保持兼容：running 仍按父级传入处理（后台下载模式下恒为 false，任务始终可操作）。
  */
 export default function QueueCards({jobs, selected, select, locked, running, act, remove, progress, receipts, now}: QueueCardsProps) {
   const rootRef = useRef<HTMLDivElement>(null);
@@ -223,7 +277,7 @@ export default function QueueCards({jobs, selected, select, locked, running, act
   const menuRef = useRef<HTMLDialogElement>(null);
   const deleteRef = useRef<HTMLDialogElement>(null);
   const tabRefs = useRef<Partial<Record<QueueTab, HTMLButtonElement | null>>>({});
-  const openingRef = useRef(false);
+  const openingRef = useRef<'folder' | 'open' | null>(null);
   const mountedRef = useRef(true);
   const baseId = useId();
 
@@ -233,7 +287,7 @@ export default function QueueCards({jobs, selected, select, locked, running, act
   const [layout, setLayout] = useState<QueueLayout>(readQueueLayout);
   const [menu, setMenu] = useState<MenuState | null>(null);
   const [deleting, setDeleting] = useState<DeleteState | null>(null);
-  const [opening, setOpening] = useState<number | null>(null);
+  const [opening, setOpening] = useState<{id: number; kind: 'folder' | 'open'} | null>(null);
   const [localError, setLocalError] = useState('');
 
   useEffect(() => {
@@ -444,19 +498,23 @@ export default function QueueCards({jobs, selected, select, locked, running, act
     remove(job.id, file);
   }
 
-  async function openFolder(job: Job) {
+  async function openCompleted(job: Job, kind: 'folder' | 'open') {
     if (openingRef.current || removeLocked) return;
     if (job.state !== 'completed' && !receiptById.has(job.id)) return;
-    openingRef.current = true;
-    setOpening(job.id);
+    openingRef.current = kind;
+    setOpening({id: job.id, kind});
     setLocalError('');
     try {
-      // job.id 为 tasks.rowid；media_action 只对已完成并存在回执的任务定位文件夹。
-      await desktop.mediaAction(job.id, 'folder');
+      // job.id 为 tasks.rowid；media_action 只对已完成并存在回执的任务定位文件夹或打开文件。
+      await desktop.mediaAction(job.id, kind);
     } catch (error) {
-      if (mountedRef.current) setLocalError(`无法打开任务 #${job.id} 的文件夹：${String(error)}`);
+      if (mountedRef.current) {
+        setLocalError(kind === 'open'
+          ? `无法打开任务 #${job.id} 的文件：${String(error)}`
+          : `无法打开任务 #${job.id} 的文件夹：${String(error)}`);
+      }
     } finally {
-      openingRef.current = false;
+      openingRef.current = null;
       if (mountedRef.current) setOpening(null);
     }
   }
@@ -568,8 +626,8 @@ export default function QueueCards({jobs, selected, select, locked, running, act
   return <div className="queue-cards" ref={rootRef} onKeyDown={onRootKeyDown}>
     {nothingToFilter ? <div className="queue-empty qc-empty">
       <span className="qc-empty-icon" aria-hidden="true"><IconTray /></span>
-      <p className="qc-empty-title">队列为空</p>
-      <p className="qc-empty-text">确认入队后的任务会保存在这里，重启后仍可继续。</p>
+      <p className="qc-empty-title">暂无下载任务</p>
+      <p className="qc-empty-text">提交的下载任务会保存在这里，重启后仍可继续。</p>
     </div> : <>
       <div className="qc-toolbar">
         <div className="qc-tabs" role="tablist" aria-label="按状态筛选任务" onKeyDown={onTabKeyDown}>
@@ -586,6 +644,7 @@ export default function QueueCards({jobs, selected, select, locked, running, act
             data-tone={item.tone}
             data-has={tabCounts[item.key] > 0 ? 'true' : 'false'}
             onClick={() => setTab(item.key)}>
+            <span className="qc-tab-dot" aria-hidden="true" />
             <span className="qc-tab-label">{item.label}</span>
             <span className="qc-tab-count">{tabCounts[item.key]}</span>
           </button>)}
@@ -597,8 +656,8 @@ export default function QueueCards({jobs, selected, select, locked, running, act
             value={query}
             onChange={event => setQuery(event.target.value)}
             onKeyDown={onSearchKeyDown}
-            placeholder="搜索文件名、路径、#编号、会话或原因"
-            aria-label="搜索队列任务"
+            placeholder="搜索文件名、路径、#编号、群组或原因"
+            aria-label="搜索下载任务"
             autoComplete="off"
             spellCheck={false}
           />
@@ -606,13 +665,13 @@ export default function QueueCards({jobs, selected, select, locked, running, act
             <IconClose />
           </button>}
         </div>
-        <div className="qc-layout" role="group" aria-label="队列布局" title="切换下载队列显示方式">
+        <div className="qc-layout" role="group" aria-label="下载布局" title="切换下载任务显示方式">
           <button
             type="button"
             className="qc-layout-btn"
             aria-label="下载网格视图"
             aria-pressed={layout === 'grid'}
-            title="网格视图：工作台风格卡片，便于浏览封面"
+            title="卡片视图：封面缩略图与状态概览"
             onClick={() => chooseLayout('grid')}>
             <IconLayoutGrid /><span>网格</span>
           </button>
@@ -621,7 +680,7 @@ export default function QueueCards({jobs, selected, select, locked, running, act
             className="qc-layout-btn"
             aria-label="下载列表视图"
             aria-pressed={layout === 'list'}
-            title="列表视图：紧凑单列横排，便于逐条核对"
+            title="状态列表：紧凑横排，便于逐条核对进度与操作"
             onClick={() => chooseLayout('list')}>
             <IconLayoutList /><span>列表</span>
           </button>
@@ -654,7 +713,7 @@ export default function QueueCards({jobs, selected, select, locked, running, act
             const title = blockedByRun
               ? `${action.title}（执行中仅支持暂停或取消）`
               : locked
-                ? '其他队列操作进行中，请稍候'
+                ? '其他下载操作进行中，请稍候'
                 : count === 0
                   ? `${action.title}（先勾选当前结果中可${action.label}的任务）`
                   : action.title;
@@ -699,7 +758,7 @@ export default function QueueCards({jobs, selected, select, locked, running, act
             const stateClass = stateClassOf(display);
             const checked = selected.has(job.id);
             const reason = job.reason?.trim() ?? '';
-            const reasonTone = display === 'failed' || display === 'skipped' ? 'danger' : display === 'paused' ? 'warn' : display === 'cooldown' ? 'info' : 'neutral';
+            const reasonTone = display === 'failed' ? 'danger' : display === 'skipped' || display === 'paused' ? 'warn' : display === 'cooldown' ? 'info' : 'neutral';
             const origin = normalizeOrigin(job.origin);
             const originInfo = originMeta(origin);
             const started = jobStarted(job);
@@ -707,6 +766,9 @@ export default function QueueCards({jobs, selected, select, locked, running, act
             const showStarted = started || display !== 'completed';
             const dispatchNote = queueDispatchNote(origin, display, started, reason);
             const channel = messageChannelOf(job.peer);
+            const posterSrc = posterSrcOf(job);
+            const groupTitle = jobGroupTitle(job);
+            const failureReason = reason || (display === 'failed' ? '下载失败，未返回具体原因。可重试或取消。' : '');
             const downloading = display === 'downloading';
             const cooldown = display === 'cooldown';
             const waiting = Boolean(active && typeof active.seconds === 'number' && active.seconds > 0);
@@ -731,10 +793,10 @@ export default function QueueCards({jobs, selected, select, locked, running, act
             const bytesExact = Number.isFinite(job.bytes) ? `${job.bytes.toLocaleString()} 字节` : '';
             const cooldownText = display === 'cooldown'
               ? job.available > now
-                ? `冷却至 ${formatAvailableAt(job.available)} · 还剩 ${formatSpan(job.available - now)}`
+                ? `重试等待至 ${formatAvailableAt(job.available)} · 还剩 ${formatSpan(job.available - now)}`
                 : job.available > 0
-                  ? `冷却至 ${formatAvailableAt(job.available)} · 即将开始`
-                  : '冷却中'
+                  ? `重试等待至 ${formatAvailableAt(job.available)} · 即将开始`
+                  : '正在等待重试'
               : '';
             return <li
               key={job.id}
@@ -747,7 +809,20 @@ export default function QueueCards({jobs, selected, select, locked, running, act
                 const trigger = event.currentTarget.querySelector<HTMLInputElement>('input[type="checkbox"]');
                 openMenuForJob(job, trigger, event.clientX, event.clientY);
               }}>
-              <div className="qc-media-wrap" onClick={event => event.stopPropagation()}>
+              <div className={`qc-media-wrap${posterSrc ? ' has-poster' : ''}`} onClick={event => event.stopPropagation()}>
+                {posterSrc && <img
+                  className="qc-poster"
+                  src={posterSrc}
+                  alt=""
+                  loading="lazy"
+                  decoding="async"
+                  draggable={false}
+                  onError={event => {
+                    const image = event.currentTarget;
+                    image.hidden = true;
+                    image.closest('.qc-media-wrap')?.classList.remove('has-poster');
+                  }}
+                />}
                 <QueueMedia job={job} display={display} />
                 <div className="qc-top">
                   <label className="queue-check qc-check" title={`选择任务 #${job.id}`}>
@@ -799,17 +874,17 @@ export default function QueueCards({jobs, selected, select, locked, running, act
                     <span className="qc-progress-speed">{speedText}</span>
                   </div>
                 </div>}
-                {reason && <p className="queue-reason qc-reason" data-tone={reasonTone}>{reason}</p>}
-                {!reason && dispatchNote && <p className="qc-dispatch" title={dispatchNote}><span className="qc-dispatch-text">{dispatchNote}</span></p>}
+                {failureReason && <p className="queue-reason qc-reason" data-tone={reasonTone}>{failureReason}</p>}
+                {!failureReason && dispatchNote && <p className="qc-dispatch" title={dispatchNote}><span className="qc-dispatch-text">{dispatchNote}</span></p>}
                 {display === 'skipped' && <p className="queue-hint qc-skipped-hint">{job.reason === '远端已删除' ? '远端已删除，无法重试。可取消此任务，已有本地文件不受影响。' : SKIPPED_HINT}</p>}
                 {receipt && <p className="queue-row-receipt qc-receipt">
                   <IconCheck /> 本次运行已校验{receipt.sha256 ? ` · SHA-256 ${receipt.sha256.slice(0, 12)}…` : ''}
                 </p>}
                 <p className="queue-meta qc-meta">
                   <span className="queue-id qc-id">#{job.id}</span>
-                  {bytesExact && <span title={bytesExact}>{formatBytes(job.bytes)}</span>}
-                  <span>会话 {job.peer}</span>
-                  <span>消息 {job.message}</span>
+                  {bytesExact && <span className="qc-size" title={bytesExact} aria-label={`大小 ${formatBytes(job.bytes)}`}>{formatBytes(job.bytes)}</span>}
+                  <span className="qc-peer" title={`来源群组 ${groupTitle ? `${groupTitle} · ${job.peer}` : job.peer}`}>{groupTitle ? `群组 ${groupTitle}` : `群组 ${job.peer}`}</span>
+                  <span className="qc-message" title={`消息 #${job.message}`}>消息 #{job.message}</span>
                   {job.attempt > 0 && <span className="queue-attempt qc-attempt" title={`已尝试 ${job.attempt} 次`}>尝试 {job.attempt} 次</span>}
                   {cooldownText && <span className="queue-available qc-available">{cooldownText}</span>}
                 </p>
@@ -823,7 +898,7 @@ export default function QueueCards({jobs, selected, select, locked, running, act
                     const title = blockedByRun
                       ? `${meta.title}（执行中仅支持暂停或取消）`
                       : locked
-                        ? '其他队列操作进行中，请稍候'
+                        ? '其他下载操作进行中，请稍候'
                         : meta.title;
                     return <button
                       key={key}
@@ -831,24 +906,37 @@ export default function QueueCards({jobs, selected, select, locked, running, act
                       className={`qc-btn qc-quick qc-quick-${key}${meta.tone === 'danger' ? ' qc-btn-danger' : ''}`}
                       title={title}
                       disabled={disabled}
-                      onClick={event => runAction(key, [job.id], event)}>{meta.label}</button>;
+                      onClick={event => runAction(key, [job.id], event)}>
+                      <ActionIcon action={key} />{meta.label}
+                    </button>;
                   })}
                   {completed && <>
                     <button
                       type="button"
+                      className="qc-btn qc-open"
+                      disabled={locked || running || opening !== null}
+                      aria-busy={(opening?.id === job.id && opening.kind === 'open') || undefined}
+                      title={running ? '下载进行中，结束后可打开文件' : locked ? '其他下载操作进行中，请稍候' : '用系统默认程序打开此文件'}
+                      onClick={() => void openCompleted(job, 'open')}>
+                      <IconOpen /> {opening?.id === job.id && opening.kind === 'open' ? '打开中…' : '打开文件'}
+                    </button>
+                    <button
+                      type="button"
                       className="qc-btn qc-folder"
                       disabled={locked || running || opening !== null}
-                      aria-busy={opening === job.id || undefined}
-                      title={running ? '队列执行中，结束后可打开文件夹' : locked ? '其他队列操作进行中，请稍候' : '在系统资源管理器中显示此文件'}
-                      onClick={() => void openFolder(job)}>
-                      <IconFolder /> {opening === job.id ? '打开中…' : '打开文件夹'}
+                      aria-busy={(opening?.id === job.id && opening.kind === 'folder') || undefined}
+                      title={running ? '下载进行中，结束后可打开文件夹' : locked ? '其他下载操作进行中，请稍候' : '在系统资源管理器中显示此文件'}
+                      onClick={() => void openCompleted(job, 'folder')}>
+                      <IconFolder /> {opening?.id === job.id && opening.kind === 'folder' ? '打开中…' : '打开文件夹'}
                     </button>
                     <button
                       type="button"
                       className="qc-btn qc-btn-danger qc-remove"
                       disabled={removeLocked}
-                      title={running ? '队列执行中，结束后可删除' : locked ? '其他队列操作进行中，请稍候' : '选择仅删除记录或同时删除本地文件'}
-                      onClick={event => openDelete(job, event.currentTarget)}>删除…</button>
+                      title={running ? '下载进行中，结束后可删除' : locked ? '其他下载操作进行中，请稍候' : '选择仅删除记录或同时删除本地文件'}
+                      onClick={event => openDelete(job, event.currentTarget)}>
+                      <IconTrash /> 删除…
+                    </button>
                   </>}
                 </div>
                 {channel !== null && <button
@@ -863,7 +951,7 @@ export default function QueueCards({jobs, selected, select, locked, running, act
       </div>
 
       {results.length > 0 && <p className="qc-hints">
-        <kbd>↑</kbd><kbd>↓</kbd> 切换卡片
+        <kbd>↑</kbd><kbd>↓</kbd> 切换任务
         <span aria-hidden="true"> · </span><kbd>空格</kbd> 勾选
         <span aria-hidden="true"> · </span><kbd>Ctrl</kbd>+<kbd>A</kbd> 全选当前结果
         <span aria-hidden="true"> · </span><kbd>Esc</kbd> 清空选择
@@ -885,9 +973,17 @@ export default function QueueCards({jobs, selected, select, locked, running, act
             type="button"
             className="qc-menu-item"
             disabled={menuBusy || opening !== null}
-            title={opening === menuSingle.job.id ? '正在打开文件夹…' : '在系统资源管理器中显示此文件'}
-            onClick={() => { const job = menuSingle.job; setMenu(null); void openFolder(job); }}>
-            <span>打开文件夹</span><span className="qc-menu-hint">{opening === menuSingle.job.id ? '打开中…' : '资源管理器'}</span>
+            title={opening?.id === menuSingle.job.id && opening.kind === 'open' ? '正在打开文件…' : '用系统默认程序打开此文件'}
+            onClick={() => { const job = menuSingle.job; setMenu(null); void openCompleted(job, 'open'); }}>
+            <span>打开文件</span><span className="qc-menu-hint">{opening?.id === menuSingle.job.id && opening.kind === 'open' ? '打开中…' : '默认程序'}</span>
+          </button>
+          <button
+            type="button"
+            className="qc-menu-item"
+            disabled={menuBusy || opening !== null}
+            title={opening?.id === menuSingle.job.id && opening.kind === 'folder' ? '正在打开文件夹…' : '在系统资源管理器中显示此文件'}
+            onClick={() => { const job = menuSingle.job; setMenu(null); void openCompleted(job, 'folder'); }}>
+            <span>打开文件夹</span><span className="qc-menu-hint">{opening?.id === menuSingle.job.id && opening.kind === 'folder' ? '打开中…' : '资源管理器'}</span>
           </button>
           <button
             type="button"
@@ -911,7 +1007,7 @@ export default function QueueCards({jobs, selected, select, locked, running, act
           const title = blockedByRun
             ? `${action.title}（执行中仅支持暂停或取消）`
             : locked
-              ? '其他队列操作进行中，请稍候'
+              ? '其他下载操作进行中，请稍候'
               : action.title;
           return <button
             key={action.key}
@@ -963,7 +1059,7 @@ export default function QueueCards({jobs, selected, select, locked, running, act
                 <span className="qc-choice-title">仅删除记录</span>
                 <span className="qc-choice-badge">默认 · 保留文件</span>
               </span>
-              <span className="qc-choice-desc">从队列和回执中移除这条任务，磁盘上的文件保持不变。</span>
+              <span className="qc-choice-desc">从下载列表和回执中移除这条任务，磁盘上的文件保持不变。</span>
             </button>
             <button
               type="button"
@@ -974,11 +1070,11 @@ export default function QueueCards({jobs, selected, select, locked, running, act
                 <span className="qc-choice-title">同时删除本地文件</span>
                 <span className="qc-choice-badge qc-choice-badge-danger">不可恢复</span>
               </span>
-              <span className="qc-choice-desc">永久删除磁盘上的文件，不移入回收站；仍被共享引用的文件会被系统拒绝。成功后任务移出队列。</span>
+              <span className="qc-choice-desc">永久删除磁盘上的文件，不移入回收站；仍被共享引用的文件会被系统拒绝。成功后任务移出下载列表。</span>
             </button>
           </div>
           <p className="qc-dialog-note">选择后系统会再弹出确认窗口完成最终确认，并核验文件归属与大小；取消则不改动记录或文件。</p>
-          {removeLocked && <p className="qc-dialog-note qc-dialog-block" role="status">{running ? '队列正在执行，结束后才能删除任务。' : '其他队列操作进行中，请稍候…'}</p>}
+          {removeLocked && <p className="qc-dialog-note qc-dialog-block" role="status">{running ? '下载正在进行，结束后才能删除任务。' : '其他下载操作进行中，请稍候…'}</p>}
         </div>
         <footer className="qc-dialog-foot">
           <button type="button" className="qc-btn qc-dialog-cancel" onClick={() => setDeleting(null)}>取消</button>

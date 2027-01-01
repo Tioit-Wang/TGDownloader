@@ -90,12 +90,20 @@ export default function installLibrary(installWorkspace) {
         else require(key.peer===p.selected && [A,B].includes(key.peer));
         return document.createElement('canvas').toDataURL('image/jpeg');
       }
+      case 'catalog_anchor': {
+        require(mode==='history' && peer===A && args.account===account && args.request.root===root);
+        if(args.request.op==='save')return {saved:true};
+        require(['restore','locate'].includes(args.request.op));
+        if(args.request.op==='locate')require(equal(args.request.key,{message,item:0}));
+        return {target:{message,item:0,published:1699999999},after:null,seen:message,newCount:0,exact:true,offset:0,fence:{epoch:1,generation}};
+      }
       case 'catalog_preferences': case 'catalog_feed': {
         require(!!peer && peer===p.selected);
         if(cmd==='catalog_preferences') {
           match({...scope,peer,settings:null}); return {category:'media',sort:'newest',filenameOnly:false,alwaysMedia:false};
         }
-        match({...scope,peer});
+        if(args.query)require(mode==='history'&&peer===A&&args.query.category==='all'&&args.query.status==='all');
+        else match({...scope,peer});
         const receipt=rows.find(r=>r.peer===peer);
         const feed=receipt?[latest(receipt)]:[];
         if(!feed.length)emptyFeeds.add(`${p.scope}:${peer}`);
@@ -104,7 +112,7 @@ export default function installLibrary(installWorkspace) {
       }
       case 'plugin:event|listen': {
         require(Object.keys(args).sort().join()==='event,handler,target');
-        require(['cadence-committed','cadence-cover'].includes(args.event) &&
+        require(['cadence-committed','cadence-cover','automatic-progress'].includes(args.event) &&
           Object.keys(args.target??{}).sort().join()==='kind' && args.target.kind==='Any' &&
           Number.isSafeInteger(args.handler) && args.handler>0 && !callbacks.has(args.handler));
         callbacks.add(args.handler);
@@ -228,7 +236,7 @@ export async function exerciseLibrary() {
     p.requestId=r.id; if(mode==='history') p.expectedVisit=A;
     await click(items[0],'latest'); await wait(()=>p.requests===index+1 && !p.requestId,'catalog_latest');
   };
-  const located=()=>q('section[aria-label="已定位资源"]');
+  const located=()=>q('.group-feed .candidate-slot[data-located=true]');
   const error=()=>q('.desk-error[role=alert]');
   const checkError=async expected=>{
     await wait(()=>visible(error())&&error().innerText.includes(expected),'visible-error');
@@ -244,7 +252,7 @@ export async function exerciseLibrary() {
     if(mode==='history') {
       await wait(()=>selected(A,root)&&visible(located())&&visible(q('.version-badge',located())),'located');
       const section=located();
-      check(q('h3',section).innerText==='Source_A · #47' && all('.candidate',section).length===1 &&
+      check(section.dataset.message==='47' && section.dataset.item==='0' && all('.group-feed .candidate').length===1 &&
         q('.cg-title',section).innerText==='latest-Source_A.mp4' && !q('.cg-tag.local',section) &&
         q('.version-badge',section).innerText==='已替换 · 版本 2','new-card');
       trace.push('located:A#47:v2:1-card:not-downloaded');

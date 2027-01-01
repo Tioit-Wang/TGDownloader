@@ -168,6 +168,23 @@ async function invokeMock(cmd, args = {}) {
     check(args.account === ACCOUNT && args.generation === GENERATION && (args.peer === null || args.peer === PEER || (F.selected === SECOND && args.peer === SECOND)), 'cadence_focus scope');
     return null;
   }
+  if (cmd === 'cadence_head') {
+    check((args.peer === PEER || args.peer === SECOND) && args.visit == null, 'cadence_head scope');
+    return {root: ROOT, rows: [], count: 0, bytes: 0, newest: 0, next: null};
+  }
+  if (cmd === 'catalog_preferences') {
+    check(args.account === ACCOUNT && args.root === ROOT && (args.peer === PEER || args.peer === SECOND), 'catalog_preferences scope');
+    if (args.settings !== null && args.settings !== undefined) return clone(args.settings);
+    return {category: 'media', sort: 'newest', filenameOnly: false, alwaysMedia: false};
+  }
+  if (cmd === 'catalog_feed') {
+    check(args.account === ACCOUNT && args.root === ROOT && (args.peer === PEER || args.peer === SECOND), 'catalog_feed scope');
+    return {root: ROOT, rows: [], count: 0, bytes: 0, newest: 0, next: null, anchor: null, gaps: [], cooling: false};
+  }
+  if (cmd === 'catalog_search') {
+    check(args.account === ACCOUNT && args.root === ROOT && args.query && (args.query.peer === PEER || args.query.peer === SECOND) && args.query.limit === 1, 'catalog_search scope');
+    return {rows: [], after: null, counts: {all: 0, video: 0, image: 0, gif: 0, files: 0}, matched: 0, complete: true, total: 0};
+  }
   if (cmd === 'list_groups') {
     check(args.proxy === '127.0.0.1:1', 'list_groups proxy');
     return {me: {title: '合成账号', username: 'demo_account', avatar: null}, groups: []};
@@ -313,6 +330,9 @@ phases['host-boot'] = async () => {
   check(!calls.some(call => call.cmd === 'background_activity'), 'background_activity only after user opens panel');
   check(!calls.some(call => call.cmd === 'discovery_activity' || call.cmd === 'subscription_review'), 'builtin read only when panel opens');
   check(textOf('.sc-mini-rate[data-kind="download"] b') === '2.4M/s', 'collapsed download rate');
+  check($('.work-tools') && btnIn('.work-tools', '筛选规则 · 6 种'), 'workbench keeps .work-tools filter rules');
+  check($('.work-tools .desk-seg') === null && btnIn('.work-tools', '群组媒体') === null && btnIn('.work-tools', '消息链接') === null, 'workbench media/message switch removed');
+  check($('.save-copy-option') === null && !document.body.innerText.includes('另存一份'), 'workbench save-copy option removed');
   noUnexpected();
   trace('Host-A0 +' + elapsed() + 'ms real Groups mounted: pick_root restore + tracking_list generation ' + GENERATION + ', sync_center snapshot exact payload; background_activity not called while closed');
 };
@@ -609,10 +629,14 @@ phases['host-jump-download'] = async () => {
   clickBtn(card('download-queue'), '查看下载');
   await wait(() => !panel(), 'panel closes on jump');
   await wait(() => $('.desk-pane')?.dataset.view === 'queue', 'host view queue');
-  await wait(() => textOf('#queue-title') === '下载队列', 'real queue view');
-  check($('.qc-tabs') !== null, 'queue tabs present');
-  jumpLog.push({from: 'download-queue', destination: 'queue', view: 'queue', category: '下载队列'});
-  trace('Host-J4 +' + elapsed() + 'ms 查看下载 -> 下载队列 (real queue view, queue_action only list)');
+  await wait(() => textOf('#queue-title') === '下载中心', 'real download center view');
+  const topTabs = all('.qc-tabs > .qc-tab').filter(button => !button.closest('.queue-cards')).map(textOf).join(',');
+  check(topTabs === '下载任务,消息链接,待确认', 'download center tabs ' + topTabs);
+  check(!$('.queue-primary') && !$('.queue-btn-ghost') && !$('.queue-controls'), 'manual run and refresh controls removed');
+  check(!document.body.innerText.includes('执行队列') && !document.body.innerText.includes('暂未读取队列'), 'legacy queue copy removed');
+  check(!calls.some(call => call.cmd === 'run_queue' || call.cmd === 'run'), 'background scheduling never calls run_queue');
+  jumpLog.push({from: 'download-queue', destination: 'queue', view: 'queue', category: '下载中心'});
+  trace('Host-J4 +' + elapsed() + 'ms 查看下载 -> 下载中心 (real download center view, tabs 下载任务/消息链接/待确认, no manual run/refresh, queue_action only list)');
 };
 
 phases['host-jump-review'] = async () => {
@@ -622,10 +646,10 @@ phases['host-jump-review'] = async () => {
   clickBtn(card('subscription-review'), '查看待确认');
   await wait(() => !panel(), 'panel closes on jump');
   await wait(() => $('.desk-pane')?.dataset.view === 'queue', 'host view queue');
-  await wait(() => textOf('#queue-title') === '下载队列', 'queue view for review');
-  jumpLog.push({from: 'subscription-review', destination: 'queue', view: 'queue', category: '下载队列'});
-  await wait(() => $('.review-panel[aria-label="订阅待确认"]') && document.querySelectorAll('.review-panel article').length===2 && [...document.querySelectorAll('.qc-tab[aria-selected="true"]')].some(el=>el.textContent==='待确认'), 'review tab and both native review cards active');
-  trace('Host-J5 +' + elapsed() + 'ms 查看待确认 -> 下载队列 / 待确认');
+  await wait(() => textOf('#queue-title') === '下载中心', 'download center view for review');
+  jumpLog.push({from: 'subscription-review', destination: 'queue', view: 'queue', category: '下载中心'});
+  await wait(() => $('.review-panel[aria-label="订阅待确认"]') && document.querySelectorAll('.review-panel article').length===2 && all('.qc-tabs > .qc-tab').filter(button => !button.closest('.queue-cards')).some(button => button.getAttribute('aria-selected') === 'true' && textOf(button) === '待确认'), 'review tab and both native review cards active');
+  trace('Host-J5 +' + elapsed() + 'ms 查看待确认 -> 下载中心 / 待确认');
 };
 
 async function switchPeer(peer) {
@@ -655,8 +679,6 @@ async function switchPeer(peer) {
 }
 phases['host-switch'] = async () => {
   await backToGroups();
-  // Stay on message links so selection does not initiate media reads.
-  clickBtn('.work-tools', '消息链接');
   await openPanel();
   await wait(() => card(DEDUP_ID) && card(MIGRATION_ID), 'prior cards');
   await switchPeer(PEER);
@@ -758,7 +780,7 @@ phases['host-final'] = async () => {
   check(JSON.stringify(cardOrder()) === JSON.stringify([DEDUP_ID, MIGRATION_ID, 'subscription-activity', 'subscription-review', 'download-queue']), 'category order stable after controls and navigation: ' + cardOrder().join(','));
   check(textOf(card(DEDUP_ID)).includes('1,620 个文件'), 'latest dedup progress retained after jumps');
   noUnexpected();
-  const allowed = new Set(['pick_root', 'tracking_list', 'sync_center', 'idle_dispatch', 'cadence_focus', 'list_groups', 'background_activity', 'discovery_activity', 'subscription_review', 'queue_action', 'volume_settings', 'preview_usage', 'preview_cache', 'discovery_state', 'sharing_policy', 'media_groups', 'media_page', 'index_duration', 'bot_control', 'web_control', 'download_quota']);
+  const allowed = new Set(['pick_root', 'tracking_list', 'sync_center', 'idle_dispatch', 'cadence_focus', 'cadence_head', 'catalog_preferences', 'catalog_feed', 'catalog_search', 'list_groups', 'background_activity', 'discovery_activity', 'subscription_review', 'queue_action', 'volume_settings', 'preview_usage', 'preview_cache', 'discovery_state', 'sharing_policy', 'media_groups', 'media_page', 'index_duration', 'bot_control', 'web_control', 'download_quota']);
   // Only the three one-shot, exact visit payloads above are permitted outside the baseline.
   artifacts.visits = calls.filter(c => c.cmd === 'tracking_manage').map(c => c.args);
   check(artifacts.visits.map(args => args.peer).join() === [PEER, SECOND, PEER].join(), 'visit order');

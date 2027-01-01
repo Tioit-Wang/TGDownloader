@@ -80,7 +80,7 @@ function PairView({notice, onPaired}: {notice: PairNotice | null; onPaired: (tok
     <aside>
       <span className="tag">Web · 配对</span>
       <h1>配对浏览器</h1>
-      <p>在桌面端「设置 → 扩展」中展开「Web 访问」并启动服务，再用本页输入一次性配对码。浏览器端只查看实时下载速度与已下载媒体库，不能控制队列、选择目录或修改设置。</p>
+      <p>在桌面端「设置 → 扩展」中展开「Web 访问」并启动服务，再用本页输入一次性配对码。浏览器端只查看实时下载速度与已下载媒体库，不能控制下载任务、选择目录或修改设置。</p>
       <p className="note">配对码 5 分钟内有效<br/>会话 30 分钟后过期，仅保存在当前页面内存中</p>
     </aside>
     <article aria-live="polite">
@@ -109,7 +109,7 @@ function Monitor({token, leaving, onDisconnect, onExpire}: {
       <div className="web-topbar-text">
         <span className="web-kicker">Web · 已配对</span>
         <h1>实时查看</h1>
-        <p>仅查看桌面端的实时下载速度与已下载媒体库；队列控制、下载与设置仍只能在桌面端操作。</p>
+        <p>仅查看桌面端的实时下载速度与已下载媒体库；下载控制与设置仍只能在桌面端操作。</p>
       </div>
       <button type="button" className="web-leave" disabled={leaving} onClick={onDisconnect}>{leaving ? '正在断开…' : '断开配对'}</button>
     </div>

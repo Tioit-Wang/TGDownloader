@@ -55,6 +55,7 @@ fn reject_wrong_version_epoch_user_binding() {
         "missing:disk_reserve_live_v1",
         "missing:playback_cap_v1",
         "missing:photo_meter_v1",
+        "missing:cover_batch_v1",
         "missing:discovery_hints_v1",
     ] {
         assert_eq!(open(mode).err(), Some(Failure::Protocol));

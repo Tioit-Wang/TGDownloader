@@ -151,7 +151,7 @@ async fn poll(
                         break;
                     }
                     Err(_) => {
-                        status.send_replace("队列不可用 · 5 秒后重试".into());
+                        status.send_replace("下载服务不可用 · 5 秒后重试".into());
                         tokio::time::sleep(Duration::from_secs(5)).await;
                         break;
                     }

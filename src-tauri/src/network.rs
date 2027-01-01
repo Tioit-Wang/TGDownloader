@@ -35,6 +35,14 @@ fn drain(input: impl Read, mut record: impl FnMut(u64, u64)) -> io::Result<()> {
             reader.skip_until(b'\n')?;
             continue;
         }
+        if let Ok(line) = std::str::from_utf8(&buf) {
+            if line.contains("overflowed its stack") || line.contains("stack overflow") {
+                crate::diagnostics::mark("engine-stack", 1, 0);
+            } else if let Some((source, line)) = line.trim_end().strip_prefix("worker panic at ").and_then(|s| s.split_once(" line ")) {
+                let source = match source { "cover_gate.rs" => 1, "cover_batch.rs" => 2, "media_cover.rs" => 3, "file.rs" => 4, "hub.rs" => 5, "mod.rs" => 6, "client.rs" => 7, "sender.rs" => 8, "enums.rs" => 9, "types.rs" => 10, _ => 0 };
+                crate::diagnostics::mark("engine-panic", source, line.parse().unwrap_or(0));
+            }
+        }
         let Some(line) = std::str::from_utf8(&buf)
             .ok()
             .and_then(|s| s.strip_prefix("TGD_NET1 "))

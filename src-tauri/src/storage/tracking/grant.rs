@@ -100,8 +100,7 @@ pub(crate) fn head(peer: &str, data: Value) -> std::result::Result<i32, &'static
     // except for the first possible message, whose successor is null.
     let cursor = if id == 1 { Value::Null } else { json!(id) };
     if message["chat"]["id"] != peer
-        || message["chat"]["protected"] != false
-        || message["protected"] != false
+        || crate::links::check_message(message).is_err()
         || data.get("next_cursor") != Some(&cursor)
     {
         return Err("最新消息范围无法核实");

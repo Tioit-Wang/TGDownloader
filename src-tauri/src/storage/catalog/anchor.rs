@@ -27,6 +27,7 @@ fn resolve(db: &Connection, account: i64, root: &str, peer: &str, request: Value
     {
         return Err(Error::StalePage);
     }
+    let mut locate = None;
     let date = match request["op"].as_str() {
         Some("save") => {
             if request["fence"] != fence {
@@ -38,6 +39,12 @@ fn resolve(db: &Connection, account: i64, root: &str, peer: &str, request: Value
             return Ok(json!({"saved":true}));
         }
         Some("restore") => None,
+        Some("locate") => {
+            let key: Key = serde_json::from_value(request["key"].clone()).map_err(|_| Error::StalePage)?;
+            if key.message <= 0 || key.item < 0 { return Err(Error::StalePage); }
+            locate = Some(key);
+            None
+        }
         Some("date") => Some(
             request["from"]
                 .as_i64()
@@ -51,13 +58,14 @@ fn resolve(db: &Connection, account: i64, root: &str, peer: &str, request: Value
     let seen = saved.as_ref().map_or(0, |s| s.seen);
     let offset = saved
         .as_ref()
-        .filter(|_| date.is_none())
+        .filter(|_| date.is_none() && locate.is_none())
         .map_or(0., |s| s.offset);
     let mut query = request
         .get("query")
         .cloned()
         .unwrap_or(json!({"category":"all"}));
-    let lead = query["limit"].as_u64().unwrap_or(80).clamp(1, 13) as i64 - 1;
+    // A targeted jump starts a real 120-item feed page with context on both sides.
+    let lead = if locate.is_some() { 60 } else { query["limit"].as_u64().unwrap_or(80).clamp(1, 13) as i64 - 1 };
     if !query["after"].is_null() {
         return Err(Error::StalePage);
     }
@@ -81,9 +89,10 @@ fn resolve(db: &Connection, account: i64, root: &str, peer: &str, request: Value
         EXISTS(SELECT 1 FROM catalog_ranges x WHERE x.scope=g.id
           AND (x.lo=1 OR EXISTS(SELECT 1 FROM catalog_items WHERE scope=g.id AND message BETWEEN x.lo AND x.hi AND published<?3))
           AND EXISTS(SELECT 1 FROM catalog_items WHERE scope=g.id AND message BETWEEN x.lo AND x.hi AND published>?4)))")?.exists(params![account,group,from,to])?;
-    let exact = match (date, saved.as_ref()) {
-        (Some(_), _) => format!("published BETWEEN {from} AND {to}"),
-        (_, Some(p)) => format!("message={} AND item={}", p.message, p.item),
+    let exact = match (date, locate, saved.as_ref()) {
+        (_, Some(k), _) => format!("message={} AND item={}", k.message, k.item),
+        (Some(_), _, _) => format!("published BETWEEN {from} AND {to}"),
+        (_, _, Some(p)) => format!("message={} AND item={}", p.message, p.item),
         _ => "0".to_owned(),
     };
     // Window and seek use search's exact tie-break; project keys rather than whole metadata pages.
@@ -101,7 +110,11 @@ fn resolve(db: &Connection, account: i64, root: &str, peer: &str, request: Value
         if row.get::<_, bool>(8)? {
             result["needsFetch"] = json!(false);
         }
-        if saved.is_some() || date.is_some() {
+        if locate.is_some() && !row.get::<_, bool>(8)? {
+            // A deleted or filtered attachment is not permission to point at a neighbour.
+            return Ok(result);
+        }
+        if saved.is_some() || date.is_some() || locate.is_some() {
             let message: i32 = row.get(0)?;
             let item: i32 = row.get(1)?;
             let published: i64 = row.get(2)?;

@@ -5,7 +5,8 @@ fn public_private_topic_and_single() {
     let link = parse("t.me/c/1234567890/4/12?single").unwrap();
     assert_eq!(link.peer, "-1001234567890");
     assert_eq!(link.id, 12);
-    assert!(link.single);
+    assert!(!link.single);
+    assert_eq!(link, parse("t.me/c/1234567890/4/12").unwrap());
     for bad in [
         "https://t.me.evil/a/1",
         "t.me/a/0",
@@ -22,6 +23,21 @@ fn public_private_topic_and_single() {
 }
 fn sample(id: i32) -> Value {
     json!({"id":id,"group_id":"9","text":"相册","protected":false,"chat":{"id":"-10","protected":false},"media":{"kind":"photo","id":"photo:77","mime":"image/jpeg","size":125,"name":"../../evil.exe"}})
+}
+#[test]
+fn single_member_link_selects_mixed_album_once() {
+    let mut video = sample(2);
+    video["media"] = json!({"kind":"video","mime":"video/mp4","id":"document:42","size":250});
+    let mut calls = 0;
+    let result = preview("t.me/news/2?single\nt.me/news/2", |link| {
+        calls += 1;
+        assert!(!link.single);
+        Ok(vec![sample(1), video.clone()])
+    }).unwrap();
+    assert_eq!(calls, 1);
+    assert_eq!(result["count"], 2);
+    assert_eq!(result["bytes"], 375);
+    assert_eq!(result["rows"][2]["reason"], "重复链接");
 }
 #[test]
 fn album_duplicate_size_and_safe_path() {
@@ -84,7 +100,7 @@ fn mixed_album_filter_keeps_denial_reasons_and_exact_total() {
     let mut doc = sample(2);
     doc["media"] = json!({"kind":"document","mime":"video/mp4","id":"document:42","size":125});
     let mut denied = sample(3);
-    denied["protected"] = json!(true);
+    denied["expiring"] = json!(true);
     let mut large = doc.clone();
     large["id"] = json!(4);
     large["media"]["size"] = json!(126);
@@ -101,7 +117,7 @@ fn mixed_album_filter_keeps_denial_reasons_and_exact_total() {
     let rows = &result["rows"];
     assert_eq!(rows[0]["reason"], "已筛除：格式不匹配");
     assert_eq!(rows[1]["path"], "-10/2_document_42.mp4");
-    assert_eq!(rows[2]["reason"], "内容受保护，禁止保存");
+    assert_eq!(rows[2]["reason"], "限时消息禁止保存");
     assert_eq!(rows[3]["reason"], "已筛除：大小超出范围");
     assert_eq!(rows[4]["reason"], "无权限或会话不可访问");
     for i in [0, 2, 3, 4] {
@@ -109,11 +125,28 @@ fn mixed_album_filter_keeps_denial_reasons_and_exact_total() {
     }
 }
 #[test]
-fn denied_and_unsupported_are_not_counted() {
+fn forwarding_flags_are_not_read_denials() {
+    for (chat, message) in [(false, true), (true, false), (true, true)] {
+        let mut m = sample(1);
+        m["chat"]["protected"] = json!(chat);
+        m["protected"] = json!(message);
+        if message {
+            assert!(media(&m).is_err(), "legacy engine cannot distinguish TTL");
+        }
+        m["expiring"] = json!(false);
+        assert!(Filter::browsing().select(&m).is_ok());
+        assert!(media(&m).is_ok());
+        m["expiring"] = json!(true);
+        assert!(Filter::browsing().select(&m).is_err());
+        assert!(media(&m).is_err());
+    }
+}
+#[test]
+fn invalid_and_unsupported_are_not_counted() {
     let mut a = sample(1);
-    a["protected"] = json!(true);
+    a["protected"] = Value::Null;
     let mut b = sample(2);
-    b["chat"]["protected"] = json!(true);
+    b["chat"]["protected"] = json!("true");
     let mut c = sample(3);
     c["media"]["mime"] = json!("application/octet-stream");
     let r = preview("t.me/news/1", |_| Ok(vec![a.clone(), b.clone(), c.clone()])).unwrap();

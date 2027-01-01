@@ -99,6 +99,10 @@ mod tests {
             assert!(validate(&forged, &m).is_err());
         }
         m["protected"] = json!(true);
+        m["expiring"] = json!(false);
+        validate(&old, &m).unwrap();
+        validate(&new, &m).unwrap();
+        m["expiring"] = json!(true);
         assert!(validate(&old, &m).is_err());
         assert!(validate(&new, &m).is_err());
         let digest = |bytes: &[u8]| {

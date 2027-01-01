@@ -330,7 +330,8 @@ static CACHE: Mutex<VecDeque<(String, String)>> = Mutex::new(VecDeque::new());
 pub(crate) fn thumb(path: &Path, digest: &str) -> Result<String> {
     render_thumb(path, digest, false)
 }
-fn render_thumb(path: &Path, digest: &str, desktop: bool) -> Result<String> {
+pub(crate) static DECODE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+pub(crate) fn render_thumb(path: &Path, digest: &str, desktop: bool) -> Result<String> {
     let cache_key = format!("{desktop}:{digest}");
     if !matches!(
         path.extension()
@@ -405,7 +406,6 @@ pub(crate) fn open_media(file: &Path, folder: bool) -> Result<()> {
 #[tauri::command]
 pub async fn media_action(app: tauri::AppHandle, id: i64, action: String) -> Result<String> {
     if !(1..(1_i64 << 51)).contains(&id) { return Err("无效的媒体记录"); }
-    static DECODE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
     let _permit = if action == "thumb" {
         Some(DECODE.acquire().await.map_err(|_| "缩略图服务关闭")?)
     } else {

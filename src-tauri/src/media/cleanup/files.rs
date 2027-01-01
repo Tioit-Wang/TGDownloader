@@ -15,29 +15,7 @@ fn stamp(f: &File) -> Result<String> {
         return Err(STALE);
     }
     #[cfg(windows)]
-    let identity = {
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        let mut basic = FILE_BASIC_INFO::default();
-        // SAFETY: both buffers match their classes and f outlives each call.
-        unsafe {
-            if GetFileInformationByHandle(f.as_raw_handle(), &mut info) == 0
-                || GetFileInformationByHandleEx(
-                    f.as_raw_handle(),
-                    FileBasicInfo,
-                    (&raw mut basic).cast(),
-                    std::mem::size_of_val(&basic) as u32,
-                ) == 0
-                || info.nNumberOfLinks != 1
-                || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-            {
-                return Err(STALE);
-            }
-        }
-        format!(
-            "{}:{}:{}:{}",
-            info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow, basic.ChangeTime
-        )
-    };
+    let identity = crate::storage::features::windows_identity(f, true).ok_or(STALE)?;
     #[cfg(unix)]
     let identity = {
         use std::os::unix::fs::MetadataExt;

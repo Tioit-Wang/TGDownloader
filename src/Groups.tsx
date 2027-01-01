@@ -47,13 +47,14 @@ export default function Groups({user,proxy,view,navigate,version}:Props){
  const [peers,setPeers]=useState<string[]>([]);
  const [busy,setBusy]=useState(false);
  const [downloading,setDownloading]=useState(false);
- const browseLocked=busy&&!downloading;
+ const browseLocked=busy;
+ const workspaceLocked=busy||downloading;
  const [error,setError]=useState('');
- const [query,setQuery]=useState('');
+
  const [target,setTarget]=useState<SearchRow>();
  const jump=useRef(0);
  useLayoutEffect(()=>{jump.current++;return ()=>{jump.current++}},[user,folder?.path,view]);
- const searching=!!query.trim();
+ const searching=view==='search';
  const [adding,setAdding]=useState(false);
  const [grant,setGrant]=useState<Tracked>();
  const [restoreRow,setRestoreRow]=useState<Tracked>();
@@ -76,10 +77,10 @@ export default function Groups({user,proxy,view,navigate,version}:Props){
  const [verified,setVerified]=useState<typeof plan>();
  const [idlePlan,setIdlePlan]=useState<typeof plan>();
  useEffect(()=>{
-  if(idlePlan!==plan||searching||plan!==verified||!folder||!items||!endpoint.trim()||busy||downloading||restoring||syncing||view!=='groups')return;
+  if(idlePlan!==plan||plan!==verified||!folder||!items||!endpoint.trim()||busy||downloading||restoring||syncing||view!=='groups')return;
   const permitted=new Set(tracked.filter(t=>!accessReason(t)).map(t=>t.peer));
-  return warmGroups(plan,items.filter(g=>permitted.has(g.id)&&g.protected===false),peers,user,folder.path,endpoint.trim());
- },[plan,idlePlan,verified,folder,items,tracked,peers,user,endpoint,busy,downloading,restoring,syncing,view,searching]);
+  return warmGroups(plan,items.filter(g=>permitted.has(g.id)),peers,user,folder.path,endpoint.trim());
+ },[plan,idlePlan,verified,folder,items,tracked,peers,user,endpoint,busy,downloading,restoring,syncing,view]);
  useEffect(()=>{
   setIdlePlan(undefined);
   if(!folder||!snapshot.generation||searching||!endpoint.trim())return;
@@ -111,14 +112,15 @@ export default function Groups({user,proxy,view,navigate,version}:Props){
   return ()=>{live=false};
  },[cacheKey]);
  useEffect(()=>{
-  if(searching||!endpoint||!folder||browseLocked||!['groups','library'].includes(view))return;
+  if(!endpoint||!folder||browseLocked||!['groups','library'].includes(view))return;
   function refresh(){if(!mediaActive&&!document.hidden&&!document.querySelector('dialog[open]')&&Date.now()-sync.current.at>300000)void run(false)}
   const first=setTimeout(refresh,250);
   const timer=setInterval(refresh,30000);
   document.addEventListener('visibilitychange',refresh);
   return ()=>{clearTimeout(first);clearInterval(timer);document.removeEventListener('visibilitychange',refresh)};
- },[folder,view,browseLocked,endpoint,searching]);
+ },[folder,view,browseLocked,endpoint]);
  useEffect(()=>{pane.current?.scrollTo(0,0)},[view,category]);
+ useEffect(()=>{if(view!=='groups')setTarget(undefined)},[view]);
  async function reloadTracking(prepare=false){
   const token=++sequence.current;
   const live=()=>sequence.current===token;
@@ -146,7 +148,9 @@ export default function Groups({user,proxy,view,navigate,version}:Props){
   const refresh=()=>{if(!mutation.current)void reloadTracking().catch(e=>{if(live)setTrackError(String(e))})};
   window.addEventListener('catalog-committed',refresh);
   // Background workers persist permission/backoff transitions without a page commit.
-  const timer=window.setInterval(()=>{if(!document.hidden)refresh()},30_000);
+  // A transient cooldown changes the feed mount key. Keep the modal snapshot
+  // alive during periodic refresh; native checks still fence every request.
+  const timer=window.setInterval(()=>{if(!document.hidden&&!document.querySelector('.od-dialog[open]'))refresh()},30_000);
   return ()=>{live=false;sequence.current++;window.clearInterval(timer);window.removeEventListener('catalog-committed',refresh)};
  },[folder,user,endpoint]);
  async function change(row:Tracked|undefined,action:TrackAction){
@@ -194,7 +198,7 @@ export default function Groups({user,proxy,view,navigate,version}:Props){
   else navigate('queue');
  }
  async function saveProxy(){
-  if(busy||sync.current.active||!tested||tested!==draft.trim())return;
+  if(workspaceLocked||sync.current.active||!tested||tested!==draft.trim())return;
   setBusy(true);setError('');
   try{
    const saved=await desktop.saveProxy(user,tested);
@@ -204,7 +208,7 @@ export default function Groups({user,proxy,view,navigate,version}:Props){
  }
  async function run(pick:boolean){
   const session=sync.current;
-  if((pick?busy:browseLocked)||session.active||restoring)return;
+  if((pick?workspaceLocked:browseLocked)||session.active||restoring)return;
   setError('');
   if(pick){
    setBusy(true);
@@ -249,16 +253,16 @@ export default function Groups({user,proxy,view,navigate,version}:Props){
   return tracked.map(t=>{
    const live=current.get(t.peer);
    const direct=approved?.peer===t.peer&&approved.revision===t.revision&&approved.rootEpoch===t.rootEpoch;
-   return {...(live??t.dialog),id:t.peer,relation:t,protected:!!accessReason(t)||(!direct&&(live?.protected!==false||verified!==plan))};
+   return {...(live??t.dialog),id:t.peer,relation:t,localOnly:!!accessReason(t)||(!direct&&(typeof live?.protected!=='boolean'||verified!==plan))};
   });
  },[items,tracked,verified,plan,approved]);
  const archived=removed.find(row=>row.peer===peers[0]);
- const front=useRemovedVisit(user,folder?.path??'',snapshot.generation,archived,view==='groups'&&!searching,endpoint.trim(),setTrackError);
+ const front=useRemovedVisit(user,folder?.path??'',snapshot.generation,archived,view==='groups',endpoint.trim(),setTrackError);
  const active=listed.find(g=>g.id===peers[0]);
  const relation=active?.relation??archived;
  const reason=relation?accessReason(relation):'';
  function openGroup(row:Tracked){
-  setTarget(undefined);setQuery('');setPeers([row.peer]);setTrackError('');
+  setTarget(undefined);setPeers([row.peer]);setTrackError('');
   if(accessReason(row)){setChecking({row,generation:snapshot.generation});return}
   if(row.removed)front.open(row);
   else act(row,{kind:'visit'});
@@ -268,7 +272,7 @@ export default function Groups({user,proxy,view,navigate,version}:Props){
  useEffect(()=>{
   if(!checking)return;
   const {row:requested,generation}=checking;
-  if(view!=='groups'||searching||!folder||generation!==snapshot.generation||relation?.peer!==requested.peer||relation.rootEpoch!==requested.rootEpoch||relation.removed!==requested.removed){setChecking(undefined);return}
+  if(view!=='groups'||!folder||generation!==snapshot.generation||relation?.peer!==requested.peer||relation.rootEpoch!==requested.rootEpoch||relation.removed!==requested.removed){setChecking(undefined);return}
   let live=true;
   const timer=window.setTimeout(()=>{
    void (async()=>{
@@ -287,15 +291,21 @@ export default function Groups({user,proxy,view,navigate,version}:Props){
    })().catch(()=>{if(live)setTrackError('权限核验未完成，仍可查看本地内容')}).finally(()=>{if(live)setChecking(undefined)});
   },0);
   return ()=>{live=false;window.clearTimeout(timer)};
- },[checking,user,folder,endpoint,snapshot.generation,view,searching,relation?.peer,relation?.removed,relation?.rootEpoch]);
- const selected=active??(archived?{...archived.dialog,id:archived.peer,protected:!front.visit}:undefined);
- const cacheOnly=searching||!!selected?.protected;
+ },[checking,user,folder,endpoint,snapshot.generation,view,relation?.peer,relation?.removed,relation?.rootEpoch]);
+ const selected=active??(archived?{...archived.dialog,id:archived.peer,localOnly:!front.visit}:undefined);
+ const cacheOnly=searching||!!selected?.localOnly;
  useDiscovery(user,folder?.path??'',snapshot.generation,tracked,endpoint,setTrackError,view==='groups'&&!cacheOnly&&selected?selected.id:null,front.visit);
- useLayoutEffect(()=>configurePreviewStore({account:user,root:folder?.path??'',localOnly:cacheOnly,visit:front.visit,onWarning:setError}),[user,folder?.path,cacheOnly,front.visit]);
+ // The last group visited in the workbench must neither grant nor deny access
+ // to another group's covers. Keep this identity stable across metadata syncs.
+ const searchPeers=searching?JSON.stringify(tracked.filter(t=>!accessReason(t)&&t.dialog.protected===false&&t.dialog.id===t.peer).map(t=>t.peer).sort()):undefined;
+ useLayoutEffect(()=>configurePreviewStore({account:user,root:folder?.path??'',localOnly:!searching&&cacheOnly,
+  searchPeers:searchPeers?new Set<string>(JSON.parse(searchPeers)):undefined,visit:front.visit,onWarning:setError}),
+  [user,folder?.path,cacheOnly,searching,searchPeers,front.visit]);
  function locate(row:SearchRow){
   const relation=snapshot.groups.find(g=>g.peer===row.peer);
-  if(!relation){setTrackError('该群组不在当前账号列表中');return}
-  setPeers([relation.peer]);setTarget(row);setQuery('');
+  if(!relation||!row.message_id||!row.catalog){setError('该媒体已不在当前账号的群组索引中');return}
+  setError('');
+  setPeers([relation.peer]);setTarget(row);navigate('groups');
   if(!relation.removed)act(relation,{kind:'visit'});
  }
  async function showLatest(row:import('./desktop').MediaRow){
@@ -305,15 +315,17 @@ export default function Groups({user,proxy,view,navigate,version}:Props){
    const latest=await desktop.latest(user,folder.path,row);
    if(jump.current!==request)return;
    if(latest.peer!==row.peer||latest.message_id!==row.message||latest.catalog?.item!==0)throw Error('媒体来源已改变');
-   setError('');locate(latest);navigate('groups');
+   setError('');locate(latest);
   }catch(e){if(jump.current===request)setError(String(e))}
  }
- const pick=<button disabled={busy||syncing||restoring} onClick={()=>run(true)}>{restoring?'正在检查目录…':folder?'更换媒体目录':'选择媒体目录'}</button>;
- const read=<button disabled={!folder||browseLocked||syncing} onClick={()=>run(false)}>{syncing?'正在同步…':'刷新群组'}</button>;
+ const pick=<button disabled={workspaceLocked||syncing||restoring} onClick={()=>run(true)}>{restoring?'正在检查目录…':folder?'更换媒体目录':'选择媒体目录'}</button>;
+ const read=<button type="button" className="plain track-refresh" aria-label="刷新群组" title={syncing?'正在同步…':'刷新群组列表'} disabled={!folder||browseLocked||syncing} onClick={()=>run(false)}>
+  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 6M20 5v6h-6"/></svg>
+ </button>;
  const identity=<div className="account-card">{me?.avatar?<img src={me.avatar} width={36} height={36} alt="本人头像"/>:<span className="group-av">{Array.from(me?.title||'我')[0]}</span>}<div><b>{me?.title||`账号 ${user}`}</b><small>{me?.username?`@${me.username} · `:''}{network}</small></div></div>;
  return <>
   <section className="group-column" hidden={view!=='groups'}>
-   <TrackingRail groups={listed} removed={removed} current={peers[0]} locked={browseLocked||managing} ready={!!folder&&!!snapshot.generation} error={trackError} query={query} setQuery={setQuery}
+   <TrackingRail refresh={read} groups={listed} removed={removed} current={peers[0]} locked={browseLocked||managing} ready={!!folder&&!!snapshot.generation} error={trackError}
     add={()=>{setAdding(true);if(!items&&!syncing)void run(false)}} favorite={favorite} act={act}
     open={g=>openGroup(g.relation)}
     subscription={setGrant}/>
@@ -322,32 +334,32 @@ export default function Groups({user,proxy,view,navigate,version}:Props){
    {restoreRow&&view==='groups'&&<RestoreDialog row={restoreRow} restore={restore} close={()=>setRestoreRow(undefined)}/>}
    <SyncCenter account={user} root={folder?.path??''} generation={snapshot.generation} currentPeer={peers[0]??null} active={view==='groups'} settings={()=>settings('传输与额度')}
     loadActivity={loadBackgroundActivity} controlActivity={controlBackgroundActivity} onJump={openActivity}/>
-   <div className="column-foot">{folder?read:pick}<button className="plain" onClick={()=>settings('账号与连接')}>{identity}</button></div>
   </section>
   <main ref={pane} className="desk-pane" data-view={view}>
    {error&&<p role="alert" className="desk-error">{error}</p>}
    <div hidden={view!=='groups'} className="work-header">
-    <Avatar group={selected}/><div><h1>{query.trim()?'搜索资源':selected?.title||selected?.id||'工作台'}</h1><p>{selected?`${kinds[selected.kind]} · ${selected.username?'@'+selected.username+' · ':''}${selected.id}`:'群组媒体与消息链接'}</p></div>
-    {relation&&!searching&&(reason||checking||active?.protected)&&<span className="access-note" role="status">
+    <Avatar group={selected}/><div><h1>{selected?.title||selected?.id||'工作台'}</h1><p>{selected?`${kinds[selected.kind]} · ${selected.username?'@'+selected.username+' · ':''}${selected.id}`:'群组媒体'}</p></div>
+    {relation&&(reason||checking||active?.localOnly)&&<span className="access-note" role="status">
      {checking?'正在核验权限…':reason||'仅本地'}
      <button className="plain" disabled={!!checking||managing||browseLocked} onClick={()=>setChecking({row:relation,generation:snapshot.generation})}>重新核验</button>
     </span>}
-    {archived&&!searching&&<span className="removed-visit">已移除跟踪 · {front.visit?'仅本次浏览':front.pending?'正在打开':'本地缓存'}
+    {archived&&<span className="removed-visit">已移除跟踪 · {front.visit?'仅本次浏览':front.pending?'正在打开':'本地缓存'}
      {!reason&&!checking&&!front.visit&&!front.pending&&<button className="plain" disabled={browseLocked} onClick={()=>front.open(archived)}>联网查看</button>}
      <button className="soft" disabled={managing||browseLocked} onClick={()=>act(archived,{kind:'restore'})}>重新跟踪</button></span>}
     <button className="path-chip" title={folder?.path} onClick={()=>settings('媒体目录')}>{folder?.path||'目录设置'}</button>
    </div>
+   {searching&&!folder&&<h1>搜索</h1>}
    {!folder&&view!=='settings'&&<section className="welcome"><div className="folder-art"><svg width="38" height="38" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round"><path d="M2 7V5a2 2 0 0 1 2-2h5l3 3h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2Z"/><path d="M2 10h20"/></svg></div><h2>选择媒体目录</h2><p>选择已有的可写目录，查看本地媒体或继续下载。<br/>写入前会检查所在磁盘的安全预留，默认 5 GiB。</p>{pick}<button className="plain" onClick={()=>settings('账号与连接')}>检查账号与代理 →</button></section>}
    {folder&&volume&&(volume.error||!volume.status?.allowed||volume.status.warning)&&<p role="alert">{volume.error||(!volume.status?.allowed?'媒体卷可用空间不足，已暂停新增写入。':'媒体卷空间已接近安全预留。')}<button className="plain" onClick={()=>settings('媒体目录')}>查看空间</button></p>}
    <div hidden={view!=='settings'} className="settings-top"><h1>设置</h1><div className="desk-seg">{categories.map(c=><button key={c} aria-pressed={category===c} onClick={()=>setCategory(c)}>{c}</button>)}</div></div>
    {view==='settings'&&category==='下载规则'&&folder&&<div className="settings-stack"><DiscoverySettings account={user} proxy={endpoint.trim()} groups={tracked}/><SharingSettings account={user} groups={tracked}/></div>}
    {view==='settings'&&category==='传输与额度'&&<div className="settings-stack"><IdleLimit/><CadenceSettings/></div>}
    <div hidden={view!=='settings'||category!=='账号与连接'} className="settings-stack">
-    <section><h2>Telegram 账号</h2>{identity}<p>本机账号 · {user}</p><button className="danger-link" disabled={busy} onClick={async()=>{setBusy(true);setError('');try{if(!await desktop.logout(user))setBusy(false)}catch(e){setError(String(e));setBusy(false)}}}>注销本机账号 / 切换账号</button></section>
+    <section><h2>Telegram 账号</h2>{identity}<p>本机账号 · {user}</p><button className="danger-link" disabled={workspaceLocked} onClick={async()=>{setBusy(true);setError('');try{if(!await desktop.logout(user))setBusy(false)}catch(e){setError(String(e));setBusy(false)}}}>注销本机账号 / 切换账号</button></section>
     <section><h2>连接与代理</h2>
      <p>当前使用 {endpoint}。修改后请测试并保存，未保存的地址不会用于同步。</p>
-     <ProxyField disabled={busy||syncing} value={draft} onChange={setDraft} onTested={setTested}/>
-     <button disabled={busy||syncing||!tested||tested!==draft.trim()||tested===endpoint} onClick={()=>void saveProxy()}>为此账号保存代理</button>
+     <ProxyField disabled={workspaceLocked||syncing} value={draft} onChange={setDraft} onTested={setTested}/>
+     <button disabled={workspaceLocked||syncing||!tested||tested!==draft.trim()||tested===endpoint} onClick={()=>void saveProxy()}>为此账号保存代理</button>
     </section>
     <section><h2>外观</h2><ThemeSwitch/><p>TG Downloader · {version}</p></section>
    </div>
@@ -357,7 +369,9 @@ export default function Groups({user,proxy,view,navigate,version}:Props){
    </div>
    <div hidden={view!=='settings'||category!=='扩展'} className="settings-stack"><section><BotPanel proxy={endpoint} ready={!!folder}/></section><section><WebPanel/></section></div>
    <div hidden={!folder&&view!=='settings'}>
-    <LinkPreview queueJump={queueJump} user={user} directory={folder?.path??''} peers={peers} generation={snapshot.generation} searchText={query} locate={locate} target={target} visit={front.visit} verificationScope={JSON.stringify([snapshot.generation,active?.relation.rootEpoch,active?.relation.revision])} leaveGroup={front.close} localOnly={selected?.protected!==false} enabled={!!folder} proxy={endpoint} busy={busy} setBusy={setBusy} onRunning={setDownloading} view={view} category={category} settings={settings} navigate={navigate}>
+    <LinkPreview tracked={tracked} queueJump={queueJump} user={user} directory={folder?.path??''} peers={peers} generation={snapshot.generation} trackedCount={snapshot.generation?tracked.length:undefined} locate={locate} target={target} visit={front.visit} verificationScope={JSON.stringify([snapshot.generation,active?.relation.rootEpoch,active?.relation.revision])}
+     searchRevision={searching?JSON.stringify([snapshot.generation,tracked.map(r=>[r.peer,r.permission,r.revision,r.rootEpoch,r.dialog.protected]).sort()]):undefined}
+     localOnly={selected?.localOnly!==false} enabled={!!folder} proxy={endpoint} busy={busy} setBusy={setBusy} onRunning={setDownloading} view={view} category={category} settings={settings}>
      <div hidden={view!=='library'||!folder}><MediaLibrary path={folder?.path??''} groups={items} autoOpen={view==='library'} onLatest={row=>void showLatest(row)}/></div>
     </LinkPreview>
    </div>

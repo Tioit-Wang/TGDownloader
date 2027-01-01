@@ -3,12 +3,13 @@ import {mediaActive} from './browseCache';
 import {extractFrame} from './localVideoCover';
 
 // Judge the decoded dimensions, not the CSS size of a stretched poster.
-export async function usableCover(url: string) {
+export async function coverIssue(url:string):Promise<'decode'|'small'|undefined>{
   const image = new Image();
   image.src = url;
-  try { await image.decode(); } catch { return false; }
-  return Math.max(image.naturalWidth, image.naturalHeight) >= 200;
+  try { await image.decode(); } catch { return 'decode'; }
+  if(Math.max(image.naturalWidth,image.naturalHeight)<200)return 'small';
 }
+export async function usableCover(url:string){return !await coverIssue(url)}
 
 type Request = {
   row: Row; proxy: string; visit?: string;

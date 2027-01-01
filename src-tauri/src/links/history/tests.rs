@@ -103,7 +103,7 @@ fn incremental_resume_and_retry_without_rescan() {
     assert!(!p.done);
     assert_eq!(r.request("-10", p)["page"]["cursor"], 16);
     let mut batch = page(&[16, 28], Some(29));
-    batch["items"][1]["protected"] = json!(true);
+    batch["items"][1]["expiring"] = json!(true);
     let (rows, stop) = r.increment("-10", p, batch, &f).unwrap();
     assert!(!stop);
     let mut invalid = rows.unwrap();
@@ -111,7 +111,7 @@ fn incremental_resume_and_retry_without_rescan() {
     assert!(db.save_scan(s.clone(), "root".into(), p, invalid).is_err());
     assert_eq!(db.task_count(1).unwrap(), 0);
     let mut batch = page(&[16, 28], Some(29));
-    batch["items"][1]["protected"] = json!(true);
+    batch["items"][1]["expiring"] = json!(true);
     let rows = r.increment("-10", p, batch, &f).unwrap().0.unwrap();
     let (p, n) = db.save_scan(s.clone(), "root".into(), p, rows).unwrap();
     assert_eq!((p.cursor, n, p.seen), (29, 1, 2));
@@ -220,7 +220,7 @@ fn replay_edits_deletions_permissions_and_duplicates() {
             .unwrap();
     let filter = Filter::all();
     let mut batch = json!([msg(8), null, msg(10)]);
-    batch[2]["protected"] = json!(true);
+    batch[2]["expiring"] = json!(true);
     let submit = |data: Value, scope: &str| {
         let stream = Stream {
             account: 1,
@@ -237,7 +237,7 @@ fn replay_edits_deletions_permissions_and_duplicates() {
     assert_eq!(submit(batch.clone(), "a"), 1);
     assert_eq!(submit(batch.clone(), "b"), 0);
     batch[0]["media"]["id"] = json!("photo:98");
-    batch[2]["protected"] = json!(false);
+    batch[2]["expiring"] = json!(false);
     assert_eq!(submit(batch.clone(), "c"), 2);
     assert_eq!(db.task_count(1).unwrap(), 3);
     assert!(r.replay("-11", batch, &filter).is_err());
@@ -246,6 +246,17 @@ fn replay_edits_deletions_permissions_and_duplicates() {
         r.replay("-10", json!([msg(8), msg(8), msg(10)]), &filter)
             .is_err()
     );
+}
+
+#[test]
+fn ambiguous_legacy_protection_never_advances_coverage() {
+    let first = Candidate::new(None).unwrap();
+    let mut data = page(&[3, 2], Some(2));
+    data["items"][1]["protected"] = json!(true);
+    let filter = Filter::browsing();
+    assert_eq!(first.page("-10", data.clone(), &filter).err(), Some(EXPIRY_UNKNOWN));
+    data["items"][1]["expiring"] = json!(false);
+    assert_eq!(first.page("-10", data, &filter).unwrap().rows.len(), 2);
 }
 
 #[test]

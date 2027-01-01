@@ -20,6 +20,7 @@ struct Settings {
     muted: bool,
     speed: f64,
     paused: bool,
+    remote: bool,
 }
 
 #[derive(Default)]
@@ -29,6 +30,8 @@ struct Controls {
     volume: Option<f64>,
     mute: Option<bool>,
     speed: Option<f64>,
+    buffer: Option<u8>,
+    skip_buffer: bool,
 }
 
 #[derive(Default)]
@@ -132,6 +135,10 @@ pub fn mpv_control(
         "volume" if (0.0..=1.0).contains(&value) => state.controls.volume = Some(value),
         "mute" if value == 0. || value == 1. => state.controls.mute = Some(value == 1.),
         "speed" if (0.1..=8.0).contains(&value) => state.controls.speed = Some(value),
+        "buffer" if (0.0..=3.0).contains(&value) && value.fract() == 0.0 => {
+            state.controls.buffer = Some(value as u8);
+        }
+        "skipBuffer" if value == 1. => state.controls.skip_buffer = true,
         _ => return Err(INVALID),
     }
     Ok(())
@@ -182,6 +189,7 @@ pub fn mpv_open(
     }
     let settings = Settings {
         start,
+        remote: id >= 1_i64 << 52,
         volume,
         muted,
         speed,

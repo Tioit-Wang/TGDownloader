@@ -39,7 +39,44 @@ impl Renderer<'_> {
     }
 }
 
-pub(super) fn play(api: &Api, handle: Ptr, player: &Session) -> Result<()> {
+#[derive(Default)]
+struct Stall {
+    since: Option<Instant>,
+    bypass: bool,
+}
+
+impl Stall {
+    fn sample(&mut self, now: Instant, starving: bool, skip: bool) {
+        if !starving {
+            *self = Self::default();
+            return;
+        }
+        let since = *self.since.get_or_insert(now);
+        self.bypass |= skip || now.duration_since(since) >= Duration::from_secs(25);
+    }
+}
+
+#[test]
+fn timeout_and_skip_are_per_stall() {
+    let mut stall = Stall::default();
+    let now = Instant::now();
+    stall.sample(now, false, true);
+    stall.sample(now, true, false);
+    stall.sample(now + Duration::from_millis(24999), true, false);
+    assert!(!stall.bypass);
+    let later = now + Duration::from_secs(25);
+    stall.sample(later, true, false);
+    assert!(stall.bypass);
+    stall.sample(later, false, false);
+    stall.sample(later, true, false);
+    assert!(!stall.bypass);
+    stall.sample(later, true, true);
+    assert!(stall.bypass);
+    stall.sample(later, false, true);
+    assert!(!stall.bypass && stall.since.is_none());
+}
+
+pub(super) fn play(api: &Api, handle: Ptr, player: &Session, remote: bool) -> Result<()> {
     let mut ctx = null_mut();
     let mut params = [
         Param(1, c"sw".as_ptr().cast_mut().cast()),
@@ -88,6 +125,17 @@ pub(super) fn play(api: &Api, handle: Ptr, player: &Session) -> Result<()> {
     let mut source = (0, 0);
     let mut display = (0, 0);
     let mut position = 0.;
+    let mut stall = Stall::default();
+    let mut level = 0usize;
+    let mut speed = number(c"speed").max(0.1);
+    let mut applied = None;
+    let set = |name: &CStr, value: f64| {
+        command(
+            c"set",
+            name,
+            Some(&CString::new(value.to_string()).map_err(|_| FAILED)?),
+        )
+    };
     while !player.stop.load(Ordering::Acquire) {
         let event = unsafe { &*(api.wait)(handle, 0.006) };
         match event.id {
@@ -121,12 +169,15 @@ pub(super) fn play(api: &Api, handle: Ptr, player: &Session) -> Result<()> {
             (c"volume", controls.volume.map(|v| v * 100.)),
         ] {
             if let Some(v) = v {
-                command(
-                    c"set",
-                    name,
-                    Some(&CString::new(v.to_string()).map_err(|_| FAILED)?),
-                )?;
+                set(name, v)?;
             }
+        }
+        let reset = controls.seek.is_some() || controls.pause.is_some() || event.id == 20;
+        if reset {
+            stall = Stall::default();
+        }
+        if reset || controls.skip_buffer || controls.speed.is_some() || controls.buffer.is_some() {
+            refresh = Instant::now();
         }
         if let Some(v) = controls.seek {
             command(
@@ -150,9 +201,46 @@ pub(super) fn play(api: &Api, handle: Ptr, player: &Session) -> Result<()> {
                 return Err(FAILED);
             }
         }
-        let buffering = !started || flag(c"seeking") || flag(c"paused-for-cache");
-        let ended = flag(c"eof-reached");
+        let seeking = !started || flag(c"seeking");
+        let ended = !seeking && flag(c"eof-reached");
         let paused = flag(c"pause");
+        let starving = remote && !seeking && !paused && !ended && flag(c"paused-for-cache");
+        let buffering = seeking || starving;
+        if remote {
+            if let Some(next) = controls.buffer {
+                level = usize::from(next);
+            }
+            if let Some(next) = controls.speed {
+                speed = next;
+            }
+            stall.sample(Instant::now(), starving, controls.skip_buffer && !reset);
+            let scale = speed.max(1.);
+            let policy = (level, scale, stall.bypass);
+            if applied != Some(policy) {
+                let wait = if stall.bypass {
+                    0.
+                } else {
+                    [1.5, 4., 8., 15.][level] * scale
+                };
+                for (name, value) in [
+                    (
+                        c"demuxer-max-bytes",
+                        ((16_u32 << level) * 1024 * 1024) as f64,
+                    ),
+                    (c"demuxer-readahead-secs", (10_u32 << level) as f64 * scale),
+                    (c"cache-pause-wait", wait),
+                ] {
+                    set(name, value)?;
+                    #[cfg(test)]
+                    assert!(
+                        (number(name) - value).abs() < 0.001,
+                        "{name:?}: expected {value}, got {}",
+                        number(name)
+                    );
+                }
+                applied = Some(policy);
+            }
+        }
         if started {
             position = number(c"time-pos");
         }
@@ -161,7 +249,11 @@ pub(super) fn play(api: &Api, handle: Ptr, player: &Session) -> Result<()> {
         if duration > 0. {
             buffered = buffered.min(duration);
         }
-        let flags = 1u32 | (paused as u32) << 1 | (buffering as u32) << 2 | (ended as u32) << 3;
+        let flags = 1u32
+            | (paused as u32) << 1
+            | (buffering as u32) << 2
+            | (ended as u32) << 3
+            | (starving as u32) << 4;
         let mut header = [0u8; 48];
         header[8..16].copy_from_slice(&position.to_le_bytes());
         header[16..24].copy_from_slice(&duration.to_le_bytes());

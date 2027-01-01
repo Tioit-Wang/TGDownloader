@@ -38,6 +38,36 @@ pub(super) fn pending_retry<'a>(
 
 #[cfg(test)]
 #[test]
+fn album_link_starts_automatically_and_verifies_both_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("media");
+    let data = tmp.path().join("app");
+    std::fs::create_dir_all(root.join("-10")).unwrap();
+    std::fs::create_dir(&data).unwrap();
+    let db = Store::open(&data.join("db")).unwrap();
+    db.register(1, "a".repeat(64)).unwrap();
+    let dir = root.to_str().unwrap().to_owned();
+    let mut worker = crate::ipc::tests::open("batchAlbum").unwrap();
+    let preview = preview("t.me/news/2?single", |link| resolve(&mut worker, link)).unwrap();
+    assert_eq!(preview["count"], 2);
+    let plan = Plan::new(1, root.clone(), String::new(), &preview).unwrap();
+    let items = plan.select(Some(vec![0, 1])).unwrap();
+    assert_eq!(db.enqueue(1, dir.clone(), items).unwrap(), 2);
+    assert!(automatic::pending(&db, 1, dir.clone(), false).unwrap().is_some());
+    for row in db.queue_rows(1, dir.clone()).unwrap() {
+        // The mock engine returns the SHA-256 of each three-byte fixture.
+        std::fs::write(root.join(row["path"].as_str().unwrap()), row["message"].to_string().repeat(3)).unwrap();
+    }
+    let events = Channel::new(|_| Ok(()));
+    let batch = Batch { db: &db, root: &root, data: &data, user: 1, events: &events };
+    let result = batch.run_scoped(&mut worker, 2, disk::test_guard, true, || (true, false)).unwrap().unwrap();
+    assert_eq!(result.completed, 2, "{:?}", result.error);
+    assert!(automatic::pending(&db, 1, dir.clone(), false).unwrap().is_none());
+    assert!(db.queue_rows(1, dir).unwrap().iter().all(|r| r["state"] == "completed"));
+}
+
+#[cfg(test)]
+#[test]
 fn batch_parallel_receipts_network_and_quota() {
     for (mode, files, expected, charged) in [
         ("batch", 2, 2, 6),
@@ -210,7 +240,7 @@ impl<'a> Batch<'a> {
                 } else {
                     validate_source(worker, &job.row)?;
                 }
-                if !db.active(&job).map_err(|_| "队列不可用")? {
+                if !db.active(&job).map_err(|_| "下载服务不可用")? {
                     return Err("任务已停止");
                 }
                 if let Some(receipt) = db.verified_delivery(&job).map_err(|_| "读取交付凭证失败")? {
@@ -292,7 +322,7 @@ impl<'a> Batch<'a> {
             &rows,
             Some(&window),
             |k| {
-                if !db.active(&jobs[sending[k]]).map_err(|_| "队列不可用")? {
+                if !db.active(&jobs[sending[k]]).map_err(|_| "下载服务不可用")? {
                     return Err("任务已停止");
                 }
                 let i = sending[k];
@@ -302,7 +332,7 @@ impl<'a> Batch<'a> {
                     let (background, subscriptions) = policy();
                     let yield_slot = automatic && !background;
                     let paused = jobs[i].row["subscription"] == true && !subscriptions;
-                    if yield_slot || paused || !db.start_transfer(&jobs[i]).map_err(|_| "队列不可用")? {
+                    if yield_slot || paused || !db.start_transfer(&jobs[i]).map_err(|_| "下载服务不可用")? {
                         db.defer(&jobs[i]).map_err(|_| "退回未派发任务失败")?;
                         return Err("任务已停止");
                     }
@@ -362,7 +392,7 @@ impl<'a> Batch<'a> {
             if matches!(result, Err(PLATFORM_WAIT)) {
                 persist_wait(worker, db, job)?;
                 record_event(self.data, Action::PlatformWait);
-                outcome.error = Some("平台等待，请在冷却结束后执行队列");
+                outcome.error = Some("平台等待，冷却结束后自动继续下载");
             }
         }
         drop(guards);
@@ -399,7 +429,7 @@ impl<'a> Batch<'a> {
                     // Keep dispatching independent volumes; paused rows cannot be reclaimed.
                 }
                 Err(reason) => {
-                    let stop = if matches!(reason, remote::DENIED | "资源访问待核验" | "消息已删除或不可见") || reason.contains("无权限") || (job.row["subscription"] == true && reason.contains("禁止保存")) {
+                    let stop = if matches!(reason, remote::DENIED | EXPIRY_UNKNOWN | "资源访问待核验" | "消息已删除或不可见") || reason.contains("无权限") || (job.row["subscription"] == true && reason.contains("禁止保存")) {
                         Stop::Paused(reason.into())
                     } else if reason.contains("禁止保存") || reason == remote::DELETED
                     {

@@ -164,6 +164,7 @@ fn playback_yields_and_recovers_on_one_simulated_download_connection() {
                 seq,
                 phase,
                 buffered,
+                reserve: None,
             },
             now,
         )

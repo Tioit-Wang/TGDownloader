@@ -29,6 +29,8 @@ function send(method,params={}){
 }
 try{
  server=await createServer({configFile:false,envFile:false,cacheDir:join(work,'vite'),logLevel:'silent',
+  resolve:{dedupe:['react','react-dom']},
+  optimizeDeps:{include:['react','react-dom/client','react/jsx-runtime','react/jsx-dev-runtime','@tauri-apps/api/core']},
   plugins:[{name:'fixture',resolveId(id){if(id===entry)return id},load(id){if(id===entry)return source},
    transformIndexHtml(html){return html.replace('/src/main.tsx',entry)}}],
   server:{host:'127.0.0.1',port:0,hmr:false,watch:null,headers:{'Content-Security-Policy':"default-src 'self'; img-src data: blob:; style-src 'self' 'unsafe-inline'"}}});

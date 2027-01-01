@@ -28,10 +28,9 @@ impl Account<'_> {
         check_ids(ids)?;
         let d = self.resolve(peer).await?;
         if d.chat.id != peer
-            || d.chat.protected
             || !matches!(d.chat.kind, "channel" | "supergroup" | "group")
         {
-            return Err("content_protected");
+            return Err("wrong_peer");
         }
         let values = self
             .read(|| self.client.get_messages_by_id(d.reference, ids))

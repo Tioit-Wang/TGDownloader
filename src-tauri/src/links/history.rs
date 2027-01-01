@@ -135,6 +135,8 @@ impl Range {
             }
             match filter.select(m) {
                 Ok(row) => rows.push(row),
+                // Do not commit a gap when an older engine cannot distinguish TTL.
+                Err(EXPIRY_UNKNOWN) => return Err(EXPIRY_UNKNOWN),
                 Err(reason) => skipped.push((id, reason.into())),
             }
         }
@@ -500,7 +502,7 @@ fn execute(
                             page
                         }
                         Ok(data) => range.page(&peer, p, data, &filter)?,
-                        Err(e @ ("无权限或会话不可访问" | "会话禁止保存")) => {
+                        Err(e @ "无权限或会话不可访问") => {
                             stop = true;
                             Page {
                                 next: None,
@@ -521,7 +523,7 @@ fn execute(
                     if subscription.is_some()
                         && page.skipped.first().is_some_and(|(id, _)| *id == 0)
                     {
-                        return Err("会话受保护或不可访问，未推进订阅进度");
+                        return Err("会话不可访问，未推进订阅进度");
                     }
                     super::access::scan_guard(&db, user, &peer)?;
                     let skipped = page.skipped.len();
@@ -693,6 +695,7 @@ impl Range {
             }
             match filter.select(m) {
                 Ok(row) => page.rows.push(row),
+                Err(EXPIRY_UNKNOWN) => return Err(EXPIRY_UNKNOWN),
                 Err(reason) => page.skipped.push((id, reason.into())),
             }
         }

@@ -15,8 +15,8 @@ fn group_id(key: &str) -> Result<PeerId> {
     PeerId::from_bot_api_dialog_id(id).ok_or("invalid_peer")
 }
 
-fn allowed(key: &str, id: &str, kind: &str, protected: bool) -> bool {
-    key == id && !protected && matches!(kind, "group" | "supergroup" | "channel")
+fn allowed(key: &str, id: &str, kind: &str) -> bool {
+    key == id && matches!(kind, "group" | "supergroup" | "channel")
 }
 
 // Never add the individual photo/video or voice/round-video buckets again.
@@ -57,8 +57,8 @@ impl Account<'_> {
     pub async fn catalog_counts(&self, key: &str) -> Result<Value> {
         let expected = group_id(key)?;
         let d = self.resolve(key).await?;
-        if d.reference.id != expected || !allowed(key, &d.chat.id, d.chat.kind, d.chat.protected) {
-            return Err("content_protected");
+        if d.reference.id != expected || !allowed(key, &d.chat.id, d.chat.kind) {
+            return Err("wrong_peer");
         }
         let request = GetSearchCounters {
             peer: d.reference.into(),
@@ -124,13 +124,12 @@ mod tests {
     }
 
     #[test]
-    fn same_unprotected_group_only() {
+    fn same_group_only() {
         for kind in ["group", "supergroup", "channel"] {
-            assert!(allowed("-7", "-7", kind, false));
-            assert!(!allowed("-7", "-7", kind, true));
-            assert!(!allowed("-7", "-8", kind, false));
+            assert!(allowed("-7", "-7", kind));
+            assert!(!allowed("-7", "-8", kind));
         }
-        assert!(!allowed("-7", "-7", "private", false));
+        assert!(!allowed("-7", "-7", "private"));
     }
 
     #[test]

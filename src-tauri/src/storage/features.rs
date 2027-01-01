@@ -7,6 +7,8 @@ use std::{fs::File, io::Read, path::Path};
 mod file;
 mod preview;
 use file::open;
+#[cfg(windows)]
+pub(crate) use file::windows_identity;
 
 pub(super) const SCHEMA: &str = r#"
 CREATE TABLE video_features(

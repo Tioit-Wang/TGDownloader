@@ -1,3 +1,4 @@
+import {useBlockedMedia} from './BlockedMedia';
 import FeedReady from './FeedReady';
 import {target as waterTarget,verifyHead,type Water} from './feedWater';
 import {useCallback,useEffect,useRef,useState} from 'react';
@@ -6,14 +7,15 @@ import {SyncAll} from './SyncAll';
 import {serialized,warmingHead,mediaActive} from './browseCache';
 import CandidateGrid from './CandidateGrid';
 import {videoVersions} from './quality';
-import {StatusSelect,RangeControls,invalid,type SearchSettings} from './ResourceSearch';
-import {FeedTimeline} from './FeedTimeline';
+import {invalid,type SearchSettings} from './ResourceSearch';
+import {FeedSync,useFeedNavigation} from './FeedNavigation';
+import {FeedCalendar,FeedTimeline} from './FeedTimeline';
 import {useReadingFeed} from './useReadingFeed';
 import {useMedia} from './mediaContext';
 import {collectionStoreFor} from './CollectionStore';
 
 type Args=Parameters<typeof desktop.enqueueGroup>[0];
-type Props={verificationScope?:string;visit?:string;account:string;localOnly?:boolean;target?:import('./ResourceSearch').SearchRow;scope:string;args:Args;active:boolean;busy:boolean;queueRunning?:boolean;enqueue:(rows:Row[])=>Promise<import('./desktop').EnqueueResult>};
+type Props={rules?:React.ReactNode;verificationScope?:string;visit?:string;account:string;localOnly?:boolean;target?:import('./ResourceSearch').SearchRow;scope:string;args:Args;active:boolean;busy:boolean;queueRunning?:boolean;enqueue:(rows:Row[])=>Promise<import('./desktop').EnqueueResult>};
 // While the new head is disjoint, next advances through the gap, not the old tail.
 // Keep both original coverage bounds even if some pages contain no visible media.
 type FeedWindow=Preview & {gap?:{newest:number;next:Preview['next']}};
@@ -47,7 +49,7 @@ function historyProgress(before:number,page:IndexedPage){
  return next<before||(next>before&&!!gap);
 }
 function syncStatus(page:IndexedPage){
- return historyEnd(page)?`已同步 ${new Date().toLocaleTimeString()}`:
+ return historyEnd(page)?'历史已收全':
   page.gaps?.length?'历史仍有缺口，可继续补充':page.next?'索引已更新，历史未收全':'尚未确认历史范围';
 }
 function offlineRow(row:Row,denied=false,error=''):Row{
@@ -58,7 +60,10 @@ function offlineRow(row:Row,denied=false,error=''):Row{
   !row.catalog.historical&&remote==='unknown'&&(['normal','replaced'].includes(row.catalog.remote)||row.retryCover===true);
  return {...row,retryCover,downloadBlocked:row.downloadBlocked??(remote==='unknown'?undefined:'远端不可用'),catalog:{...row.catalog,remote}};
 }
-export default function GroupFeed({verificationScope,visit,account,localOnly,target,scope,args,active,busy,queueRunning=false,enqueue}:Props){
+export default function GroupFeed({rules,verificationScope,visit,account,localOnly,target,scope,args,active,busy,queueRunning=false,enqueue}:Props){
+ const {grouped,modes,last,synced}=useFeedNavigation(scope);
+ const blocks=useBlockedMedia(account);
+ const [refreshing,setRefreshing]=useState(false);
  const [preparing,prepare]=useState(false);
  const enter=useCallback(()=>prepare(false),[]);
  const [water,setWater]=useState<Water>();
@@ -71,10 +76,14 @@ export default function GroupFeed({verificationScope,visit,account,localOnly,tar
  const [query,setQuery]=useState('');
  const [sorted,setSorted]=useState(false);
  const reportQuery=useCallback((key:string,ordered:boolean)=>{setQuery(key);setSorted(ordered)},[]);
- const [settings,setSettings]=useState<import('./ResourceSearch').SearchSettings>();
+ const [savedSettings,setSettings]=useState<SearchSettings>();
  const [preferenceError,setPreferenceError]=useState('');
- const [located,setLocated]=useState(target?.peer===args.group?target:undefined);
- useEffect(()=>setLocated(target?.peer===args.group?target:undefined),[target,args.group]);
+ // Show the actual chronological context, not an extra copy of the search hit.
+ // Temporarily bypass saved restrictions without rewriting the user's filters.
+ const [edited,setEdited]=useState<typeof target>();
+ const located=target?.peer===args.group&&target!==edited?target:undefined;
+ const settings:SearchSettings|undefined=located&&savedSettings?
+  {category:'all',sort:'newest',status:'all',filenameOnly:false}:savedSettings;
  const saves=useRef(Promise.resolve());
  useEffect(()=>{
   let live=true;
@@ -82,11 +91,11 @@ export default function GroupFeed({verificationScope,visit,account,localOnly,tar
   return ()=>{live=false};
  },[account,args.root,args.group]);
  function updateSettings(patch:Partial<SearchSettings>){
+  setEdited(target);
   const next={...settings!,...patch};setSettings(next);setPreferenceError('');
   if(invalid(next))return;
   saves.current=saves.current.then(async()=>{await desktop.preferences(account,args.root,args.group,next)}).catch(()=>setPreferenceError('保存群组浏览偏好失败'));
  }
- const [updates,setUpdates]=useState(0);
  const [ready,setReady]=useState(false);
  const [error,setError]=useState('');
  const [status,setStatus]=useState('正在读取本地缓存…');
@@ -104,18 +113,16 @@ export default function GroupFeed({verificationScope,visit,account,localOnly,tar
  const collection=collectionStoreFor(useMedia().scope);
  const criteria=indexed&&!invalid(settings!)?{...settings,includeRemoved:!!visit||!!localOnly,
   favoriteKeys:settings?.status==='favorite'?collection.favoriteKeys:undefined}:undefined;
- const reading=useReadingFeed({scope:{account,peer:args.group,root:args.root},query:criteria,snapshot:data,active,
+ const reading=useReadingFeed({scope:{account,peer:args.group,root:args.root},query:criteria,snapshot:data,active,target:located,
   online:active&&!busy&&!localOnly&&!cooling&&!mediaActive,visit,proxy:args.proxy});
- const latestRequested=useRef(false);
  const latest=()=>{
-  if(settings?.sort==='newest')reading.latest();
-  else {latestRequested.current=true;updateSettings({sort:'newest'})}
- };
- useEffect(()=>{
-  if(latestRequested.current&&settings?.sort==='newest'&&reading.page&&!reading.pending){
-   latestRequested.current=false;reading.latest();
+  const pane=marker.current?.closest('main');
+  if(pane){
+   if(getComputedStyle(pane).overflowY==='visible')pane.scrollIntoView({block:'start'});
+   else pane.scrollTop=0;
   }
- },[settings?.sort,reading.page,reading.pending]);
+  if(indexed&&settings?.sort==='newest')reading.latest();
+ };
  const shown=indexed?reading.page:data;
  const localNext=indexed?reading.page?.after:data?.anchor;
  const waterKey=indexed?JSON.stringify(criteria):settings?.category??'media';
@@ -145,7 +152,9 @@ export default function GroupFeed({verificationScope,visit,account,localOnly,tar
  useEffect(()=>{
   const committed=(event:Event)=>{
    const detail=(event as CustomEvent<{account?:string;peer:string}>).detail;
-   if(detail?.peer===args.group&&(!detail.account||detail.account===account))setSyncVersion(n=>n+1);
+   if(detail?.peer===args.group&&(!detail.account||detail.account===account)){
+    synced(Date.now());setSyncVersion(n=>n+1);
+   }
   };
   window.addEventListener('cadence-committed',committed);
   return ()=>window.removeEventListener('cadence-committed',committed);
@@ -193,8 +202,11 @@ export default function GroupFeed({verificationScope,visit,account,localOnly,tar
   if(!force&&!indexed&&pendingGap.current!=null)before=pendingGap.current;
   else if(before!=null&&before!==(indexed?shown?.next:current.current?.next))return;
   s.pending=true;setLoading(true);setError('');setPaused(undefined);
+  if(before==null)setRefreshing(true);
   try{
+   let requested=false;
    const start=()=>serialized(async()=>{
+    requested=true;
     if(!canRead())return;
     return (before==null&&!visit&&!force?warmingHead(scope,args.proxy):undefined)??desktop.preview({...args,text:'',before},visit,force);
    });
@@ -214,6 +226,7 @@ export default function GroupFeed({verificationScope,visit,account,localOnly,tar
    if(durable.cooling)cool(true);
    if(!durable.next&&!durable.anchor&&!durable.rows.length)enter();
    s.at=Date.now();
+   if(requested&&before==null&&page&&!durable.cooling)synced(s.at);
    const redirect=before!=null&&durable.next!=null&&durable.next>before?durable.next:0;
    if(before!=null&&(!historyProgress(before,durable)||redirects.current.has(redirect))){
     // No confirmed scan: preserve the grid, permissions and exact retry cursor.
@@ -226,13 +239,7 @@ export default function GroupFeed({verificationScope,visit,account,localOnly,tar
    if(durable.gaps?.length&&durable.next&&!indexed){
     pendingGap.current=durable.next;setGap(durable.next);setStatus('正在补齐新增媒体…');return;
    }
-   const joined=pendingGap.current!=null;
    pendingGap.current=undefined;setGap(undefined);
-   if(!indexed&&(joined||before==null)&&previous?.newest){
-    const newest=previous.newest;
-    const added=durable.rows.filter(r=>(r.message_id??0)>newest).length;
-    if(added)setUpdates(n=>n+added);
-   }
    publish(durable);setLocalError('');
    window.dispatchEvent(new Event('catalog-committed'));
    setStatus(syncStatus(durable));
@@ -253,7 +260,7 @@ export default function GroupFeed({verificationScope,visit,account,localOnly,tar
     publish({...current.current,rows:current.current.rows.map(r=>offlineRow(r,denied,String(e)))});
    }
    setStatus(current.current?'显示上次同步内容':'同步未完成');
-  }finally{s.pending=false;if(s.live)setLoading(false)}
+  }finally{s.pending=false;if(s.live){setLoading(false);setRefreshing(false)}}
  }
  useEffect(()=>{
   if(!active||busy||!ready||localOnly)return;
@@ -313,8 +320,7 @@ export default function GroupFeed({verificationScope,visit,account,localOnly,tar
   },pause?1500:local?180:350);
   return ()=>clearTimeout(timer);
  },[shown,loading,error,busy,active,query,sorted,waterKey,localError,localOnly,ready,gap,water,cooling,awake,checked,reading.pending,reading.failure,paused]);
- const types={media:'全部媒体',video:'视频',image:'图片',gif:'GIF',files:'全部文件',audio:'音频',archive:'压缩包',document:'文档',other:'其他',all:'全部'};
- const rows=indexed?(shown?.rows??[]).map(raw=>{const row=videoVersions(raw);return localOnly||error?offlineRow(row,/禁止保存|无权限|未获访问许可/.test(error),localOnly?'':error):row}):data?.rows.filter(row=>{
+ const candidates=indexed?(shown?.rows??[]).map(raw=>{const row=videoVersions(raw);return localOnly||error?offlineRow(row,/禁止保存|无权限|未获访问许可/.test(error),localOnly?'':error):row}):data?.rows.filter(row=>{
   let kind=row.catalog?.category??(row.kind==='photo'?'image':row.kind??'other');
   // Before the intake classifier was added, file rows were stored as other.
   if(kind==='other'||kind==='file'){
@@ -326,33 +332,31 @@ export default function GroupFeed({verificationScope,visit,account,localOnly,tar
   const media=['video','image','gif'].includes(kind);
   return category==='all'||(category==='media'?media:category==='files'?!media:kind===category);
  })??[];
- const focused=located&&(data?.rows.find(r=>r.message_id===located.message_id&&r.catalog?.item===located.catalog?.item)??located);
- return <>
-  <div className="preview-tools"><small role="status">{cooling?'平台等待 · 显示本地索引':paused!=null?'历史补充已暂停':status}{loading?' · 正在读取…':''}</small><button className="plain" disabled={!ready||busy||loading||localOnly||cooling} onClick={()=>void load(undefined,true)}>刷新</button>
-   {!visit&&!localOnly&&<SyncAll account={account} root={args.root} peer={args.group} proxy={args.proxy} disabled={!ready||!active||busy||cooling} committed={()=>setSyncVersion(n=>n+1)}/>}
+ const rows=candidates.filter(blocks.allows);
+ const focus=reading.reading?.jump.highlight?reading.reading.jump.target:null;
+ const missing=focus&&!rows.some(r=>r.message_id===focus.message&&r.catalog?.item===focus.item);
+ return <div className="group-feed">
+  <div className="feed-header"><strong>群组媒体</strong>{rules}
+   <FeedSync last={last} detail={status} refresh={()=>void load(undefined,true)} disabled={!ready||busy||loading||localOnly||cooling}
+    state={localOnly?'仅本地':cooling?'平台等待 · 显示本地索引':paused!=null?'历史补充已暂停':error?'同步失败':refreshing?'正在同步…':''}/>
   </div>
   {preparing&&data&&<FeedReady account={account} root={args.root} peer={args.group} removed={!!visit} rows={data.rows} water={water} enter={enter}/>}
   <div inert={preparing} style={preparing?{visibility:'hidden',pointerEvents:'none'}:{display:'contents'}}>
-  {focused&&<section aria-label="已定位资源"><h3>{located?.sourceTitle} · #{focused.message_id}</h3><button className="plain" onClick={()=>setLocated(undefined)}>返回群组列表</button>
-   <CandidateGrid group scope={scope+':located'} localOnly proxy="" busy={false} result={{rows:[offlineRow(focused)],root:args.root,count:1,bytes:focused.size??0}} enqueue={async()=>{throw Error('请返回群组列表核验')}}/>
-  </section>}
-  {settings&&<div className="resource-search"><div className="rs-tools">
-   <label>资源分类 <select aria-label="群内资源分类" value={category} onChange={e=>updateSettings({category:e.currentTarget.value})}>{Object.entries(types).map(([id,label])=><option key={id} value={id}>{label}</option>)}</select></label>
-   {indexed&&<><StatusSelect value={settings.status} change={status=>updateSettings({status})}/>
-    <select aria-label="索引排序" value={settings.sort} onChange={e=>updateSettings({sort:e.currentTarget.value})}><option value="newest">最新优先</option><option value="oldest">最早优先</option><option value="largest">最大优先</option></select>
-    <RangeControls settings={settings} update={updateSettings}/></>}
-  </div>{invalid(settings)&&<p role="alert">请检查大小、分辨率或日期范围</p>}</div>}
-  {indexed&&active&&<FeedTimeline {...reading} latest={latest} away={reading.away||(water?.first??0)>0||settings?.sort!=='newest'}/>}
+  {missing&&<p role="status">该媒体已被屏蔽或已不在列表中。</p>}
+  {settings&&invalid(settings)&&<p role="alert">请检查大小、分辨率或日期范围</p>}
   {reading.note&&<p role="status">{reading.note}</p>}
   {reading.failure&&<p role="alert">{reading.failure} <button className="soft" onClick={reading.retry}>重试读取</button></p>}
   {preferenceError&&<p role="alert">{preferenceError}</p>}
   {localError&&<p role="alert">{localError} <button className="soft" disabled={busy} onClick={()=>void moreLocal()}>重试读取</button></p>}
-  {!indexed&&!!updates&&<button className="soft" onClick={()=>{marker.current?.closest('main')?.scrollTo({top:0});setUpdates(0)}}>有 {updates} 条新媒体 · 回到顶部</button>}
   {paused!=null&&<p role="alert">历史未收全，未确认本页已保存。<button className="soft" disabled={busy||loading||cooling||reading.pending} onClick={()=>void load(indexed?shown?.next??undefined:pendingGap.current??current.current?.next??undefined)}>重试</button></p>}
   {paused==null&&(query||category!=='media'&&category!=='all')&&data?.next&&<p role="status">{sorted?'只对本地已收录资源排序，不会扫描全部历史':'本地索引尚未收全，正在按当前条件分批补充'}</p>}
   {error&&<p role="alert">{error} <button className="soft" disabled={busy} onClick={()=>void load(state.current.failed)}>重试</button></p>}
-  {settings&&shown&&<CandidateGrid group reading={reading.reading} scope={scope} category={waterKey} onWater={setWater} cacheOnly={localOnly||cooling||!active} onQuery={reportQuery} proxy={args.proxy} result={{...shown,rows,count:rows.length,bytes:rows.reduce((n,r)=>n+(r.size??0),0)}} busy={busy||queueRunning} enqueue={indices=>enqueue(indices.map(i=>rows[i]))}/>}
+  {settings&&<CandidateGrid group blocks={blocks} reading={reading.reading} scope={scope} category={waterKey} onWater={setWater}
+   feed={{settings,update:updateSettings,grouped,modes,locating:!!located,newer:reading.newer,calendar:indexed&&<FeedCalendar {...reading}/>,
+    history:!visit&&!localOnly&&<SyncAll account={account} root={args.root} peer={args.group} proxy={args.proxy} disabled={!ready||!active||busy||cooling} committed={()=>setSyncVersion(n=>n+1)}/>}}
+   cacheOnly={localOnly||cooling||!active} onQuery={reportQuery} proxy={args.proxy} result={{...shown,rows,count:rows.length,bytes:rows.reduce((n,r)=>n+(r.size??0),0)}} busy={busy||queueRunning} enqueue={indices=>enqueue(indices.map(i=>rows[i]))}/>}
   </div>
   <div ref={marker} hidden={preparing} className="dim" role="status">{reading.pending?'正在读取索引…':localNext||shown?.next||gap?(loading?'正在加载更早的媒体…':localNext?'向下滚动加载更多':localOnly||error||paused!=null||cooling?'本地索引尚未收全':query?'':'向下滚动加载更多'):shown&&historyEnd(shown)&&paused==null&&!error&&!reading.failure&&!localError?'已到末尾':''}</div>
- </>;
+  {active&&!preparing&&<FeedTimeline latest={latest} away={!!water?.away}/>}
+ </div>;
 }

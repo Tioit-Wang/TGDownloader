@@ -22,6 +22,7 @@ export default function installRemoved(installWorkspace) {
     return structuredClone({root,rows,count:rows.length,bytes:rows.length*4096,newest:rows[0].message_id,next:null,anchor:null,gaps:[]});
   };
   const auth=Promise.withResolvers(), covers=Promise.withResolvers();
+  const coverTokens=new Set();
   const image=document.createElement('canvas').toDataURL('image/jpeg');
   const now=performance.now.bind(performance), wall=Date.now;
   let offset=0, visit, authorized=false;
@@ -38,6 +39,14 @@ export default function installRemoved(installWorkspace) {
     const peer=a.group??a.peer, R=peer===removed;
     const check=(ok,label=cmd)=>{if(!ok)fail(label);};
     switch(cmd){
+      case 'plugin:event|listen':return 1;
+      case 'plugin:event|unlisten':return;
+      case 'sync_center':
+        check(a.account===account&&a.root===root&&a.generation===generation&&a.action==='snapshot'&&peer===null);
+        return {account,generation,sequence:1,paused:false,groups:[],downloadBps:0,playbackBps:0,backgroundBps:0};
+      case 'cadence_focus':
+        check(a.account===account&&a.generation===generation&&(!peer||peer===tracked||(R&&a.visit===visit&&authorized)));
+        return;
       case 'login_state': return {user:account,proxy,pending:false};
       case 'pick_root': check(a.restore);return {path:root,free:100e9};
       case 'list_groups': check(p.phase==='boot');return {groups:structuredClone(groups.map(g=>g.dialog)),me:{title:'Fixture'}};
@@ -67,16 +76,19 @@ export default function installRemoved(installWorkspace) {
         log(`feed:${R?'R':'T'}:${index[peer][0].message_id}`);return page(peer);
       case 'preview_cache':
         check(a.value==null,'cache-write');return a.key.peer==='local'?image:null;
-      case 'preview_links': case 'media_covers': {
-        const head=cmd==='preview_links';
+      case 'cancel_covers':
+        check(coverTokens.delete(a.token),'unknown-cover-token');log('cover:cancelled');return;
+      case 'cadence_head': case 'preview_links': case 'media_covers': {
+        const head=cmd!=='media_covers';
         if(R){
           p.remote++;log(`${head?'head':'cover'}:${a.visit===visit?'same':'other'}:${a.before??'start'}`);
           check(['open','refresh'].includes(p.phase)&&authorized&&a.visit===visit&&!a.idle&&a.proxy===proxy,'unauthorized-'+cmd);
           if(head){
-            check(a.before==null&&a.root===root&&p.heads===(p.phase==='open'?0:1),'extra-head');
+            check(cmd==='cadence_head'&&a.force===(p.phase==='refresh')&&p.heads===(p.phase==='open'?0:1),'extra-head');
             index[peer].unshift(video(peer,20+(++p.heads)));
           }else{
             check(a.choices.length&&a.choices.every(c=>index[peer].some(row=>row.media_id===c.media_id)),'cover-identity');
+            check(a.stream&&a.token&&a.token!==visit&&!coverTokens.has(a.token),'cover-token');coverTokens.add(a.token);
             p.held++;await covers.promise;p.released++;log('late-cover-resolved');
             return a.choices.map(()=>image.split(',')[1]);
           }

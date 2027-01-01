@@ -164,7 +164,6 @@ pub enum Status {
     Added,
     Existing,
     Restore,
-    Restricted,
     Unavailable,
 }
 
@@ -193,12 +192,9 @@ fn checked_dialog(
     {
         return Err(Status::Unavailable);
     }
-    match row["protected"].as_bool() {
-        Some(false) => (),
-        Some(true) => return Err(Status::Restricted),
-        None => return Err(Status::Unavailable),
-    }
-    let safe = serde_json::json!({"id":peer,"kind":row["kind"],"title":row["title"].as_str(),"username":row["username"].as_str(),"archived":row["archived"]==true,"protected":false,"favorite":false});
+    // Forwarding policy is dialog metadata, not evidence of lost membership.
+    let protected = row["protected"].as_bool().ok_or(Status::Unavailable)?;
+    let safe = serde_json::json!({"id":peer,"kind":row["kind"],"title":row["title"].as_str(),"username":row["username"].as_str(),"archived":row["archived"]==true,"protected":protected,"favorite":false});
     Ok((id, safe.to_string()))
 }
 

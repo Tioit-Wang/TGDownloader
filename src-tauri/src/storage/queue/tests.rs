@@ -15,6 +15,33 @@ fn next(db: &Store) -> Job {
     db.claim_next(1, "root".into()).unwrap().unwrap()
 }
 #[test]
+fn automatic_download_respects_pause_retry_and_presentation() {
+    let (_dir, db) = setup();
+    let mut row = item(1);
+    row["title"] = json!("演示群");
+    row["poster"] = json!("/9j/AAAA");
+    assert_eq!(db.enqueue(1, "root".into(), vec![row]).unwrap(), 1);
+    let list = db.queue_rows(1, "root".into()).unwrap();
+    assert_eq!(list[0]["groupTitle"], "演示群");
+    assert_eq!(list[0]["poster"], "/9j/AAAA");
+    let id = list[0]["id"].as_i64().unwrap();
+    assert!(db.download_rows(1, "root".into(), vec![id]).unwrap()[0]["poster"].is_null());
+    let claim = || db.claim_permitted(1, "root".into(), true, false).unwrap();
+    assert!(db.control(1, id, Control::Pause).unwrap());
+    assert!(claim().is_none());
+    assert!(db.control(1, id, Control::Resume).unwrap());
+    let first = claim().unwrap();
+    assert!(db.start_transfer(&first).unwrap());
+    assert!(db.stop_job(first, Stop::Failed("模拟失败".into())).unwrap());
+    assert!(claim().is_none());
+    assert!(db.control(1, id, Control::Retry).unwrap());
+    let retry = claim().unwrap();
+    assert!(db.start_transfer(&retry).unwrap());
+    assert!(db.complete_job(retry, receipt()).unwrap());
+    assert!(claim().is_none());
+    assert_eq!(db.queue_rows(1, "root".into()).unwrap()[0]["state"], "completed");
+}
+#[test]
 fn large_queue_keeps_completed_rows_and_controls_entire_selection() {
     let (_dir, db) = setup();
     let root = String::from("root");

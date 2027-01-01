@@ -54,6 +54,14 @@ export default async function nativeBuffer() {
     const pulse = await take('buffer');
     check(first.buffered>14 && pulse.buffered>12 && pulse.buffered<first.buffered,'fresh PCM samples');
     const old = frame.contentDocument.querySelector('video');
+    bridge.send({gen:1,pause:true});
+    await sleep(250);
+    check(old.paused && old.src===src,'detached pause must keep source');
+    const frozen=old.currentTime;
+    await sleep(250);
+    check(old.currentTime===frozen,'detached clock moved');
+    bridge.send({gen:1,pause:false});
+    await take('playing',events.length);
     const seek = frame.contentDocument.querySelector('#seek');
     let mark = events.length;
     seek.value = '6'; seek.dispatchEvent(new Event('input'));
@@ -96,6 +104,36 @@ export default async function nativeBuffer() {
     await sleep(1100);
     check(!seek.style.getPropertyValue('--track'),'reset clears detached track');
     check(!events.slice(mark).some(fresh) && !events.some(e=>e.buffered===999),'stale/reset signal');
+    // Keep the real child document, policy, channel and frame decoder; stub only mpv IPC.
+    const child=frame.contentWindow, commands=[];
+    let starving=false;
+    child.__TAURI_INTERNALS__={invoke:async(cmd,args)=>{
+      if(cmd==='mpv_control')commands.push(args);
+      if(cmd!=='mpv_frame')return;
+      const paused=commands.findLast(c=>c.action==='pause')?.value===1;
+      const bytes=new ArrayBuffer(paused?48:52), view=new DataView(bytes);
+      if(!paused){view.setUint32(0,1,true);view.setUint32(4,1,true);view.setUint32(48,0xff3366cc,true)}
+      view.setFloat64(8,2,true);view.setFloat64(16,60,true);view.setFloat64(24,paused?12:3,true);
+      view.setUint32(32,paused?3:starving?21:1,true);return bytes;
+    }};
+    bridge.send({src,gen:3,id:2**52,start:0,volume:1,muted:true,speed:1,remote:true,bitrate:400000,level:1});
+    const playing=await take('playing',mark);
+    check(playing.adaptive?.level===1,'detached inherited buffer');
+    const screen=frame.contentDocument.querySelector('canvas[data-active=true]');
+    bridge.send({gen:3,pause:true});
+    await sleep(450);
+    check(screen.dataset.paused==='true' && screen.getContext('2d').getImageData(0,0,1,1).data.join()==='204,102,51,255','detached paused frame');
+    check(seek.style.getPropertyValue('--track').includes('20%'),'detached paused cache');
+    mark=events.length;
+    bridge.send({gen:3,pause:false});
+    await take('playing',mark);
+    bridge.send({gen:3,measure:150000});starving=true;
+    const recovery=await take('recovery',mark);
+    check(recovery.adaptive?.target===8 && recovery.adaptive.enhanced,'detached weak network recovery');
+    bridge.send({gen:3,skipBuffer:true});
+    mark=events.length;await take('recovery',mark);await sleep(250);
+    check(commands.some(c=>c.action==='skipBuffer') && events.slice(mark).some(e=>e.adaptive?.enhanced===false),'detached bypass');
+    check(commands.some(c=>c.action==='buffer'&&c.value===2),'detached prefetch upgrade');
     return {firstMs,pcm:[first,pulse,resumed].map(e=>+e.buffered.toFixed(2)),segments,dragProtected:true,waitingProtected:true,staleRejected:true};
   } finally {
     bridge.dispose(); inject?.close(); frame.remove(); URL.revokeObjectURL(src);

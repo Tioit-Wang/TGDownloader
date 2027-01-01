@@ -8,10 +8,13 @@
 .resource-search summary { cursor: pointer; font-weight: 600; padding: 6px 0; }
 .resource-search p[role=status] { font-size: 13px; opacity: .8; }
 .resource-search [role=alert] { color: #bd2549; }
-.feed-time { position: sticky; top: 8px; z-index: 7; height: 0; display: flex; justify-content: center; align-items: flex-start; pointer-events: none; }
-.feed-time button, .feed-date-panel { pointer-events: auto; border-radius: 14px; box-shadow: 0 3px 14px #16233b21; }
-.feed-time .feed-latest { background: #ab2349; color: white; padding: 8px 15px; font-size: 13px; }
-.feed-calendar { position: absolute; right: 6px; top: 42px; display: grid; justify-items: end; gap: 8px; font-size: 13px; }
+.group-feed { position: relative; padding-inline-end: 44px; min-width: 0; }
+.feed-top-slot { position: sticky; bottom: 16px; height: 0; width: 36px; margin-inline: auto -44px; z-index: 7; }
+.feed-top-slot .feed-top { display: grid; place-items: center; width: 36px; height: 36px; padding: 0; transform: translateY(-100%); border: 1px solid var(--line); border-radius: 50%; background: var(--surface, Canvas); color: var(--ink, CanvasText); box-shadow: 0 3px 10px #16233b24; cursor: pointer; }
+.feed-top-slot .feed-top:hover { background: #ab2349; color: white; }
+.feed-top-slot .feed-top:focus-visible { outline: 2px solid #d33960; outline-offset: 2px; }
+.feed-calendar { display: grid; justify-items: start; gap: 8px; max-width: 100%; font-size: 13px; }
+.feed-date-panel { border-radius: 12px; }
 .feed-calendar > button.soft, .feed-date-panel { background: Canvas; color: CanvasText; border: 1px solid #8885; }
 .feed-date-panel { display: grid; padding: 14px; gap: 12px; }
 .feed-date-panel input { display: block; margin-top: 6px; padding: 6px; width: 100%; border: 1px solid #8885; border-radius: 8px; }

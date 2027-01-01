@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>TG Downloader · 独立播放</title>
+</head>
+<body class="fp-root fp-detached">
+  <section class="fp-window" aria-label="独立播放器">
+    <header class="fp-head"></header>
+    <main class="fp-stage">
+      <canvas class="fp-mpv"></canvas>
+      <video class="fp-video" data-visible="true" crossorigin="anonymous" preload="auto" playsinline></video>
+      <img class="fp-image" hidden alt="" draggable="false">
+      <output>正在连接…</output>
+      <div id="overlay"></div>
+    </main>
+    <p class="fp-toast" role="status"></p>
+    <footer class="fp-controls">
+      <div class="fp-seek-row">
+        <span class="fp-time" id="elapsed"></span>
+        <div class="fp-seek-wrap"><input class="fp-seek" id="seek" aria-label="播放进度" type="range" step="0.1" value="0"></div>
+        <span class="fp-time" id="duration"></span>
+      </div>
+      <div id="buttons"></div>
+    </footer>
+  </section>
+  <div id="sidebar"></div>
+  <script src="/player-idle.js"></script>
+  <script src="/adaptive-buffer.js"></script>
+  <script src="/mpv-surface.js"></script>
+  <script src="/player.js"></script>
+  <script type="module" src="/src/DetachedPlayer.tsx"></script>
+</body>
+</html>

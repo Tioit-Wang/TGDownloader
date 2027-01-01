@@ -198,7 +198,7 @@ export default function installManager(workspace) {
       trace.push(`add:${ids}`); additions.push(ids);
       return args.peers.map(peer=>{
         const dialog=dialogs.find(d=>d.id===peer);
-        if(!dialog || dialog.protected || groups.some(g=>g.peer===peer)) reject('invalid-add');
+        if(!dialog || typeof dialog.protected!=='boolean' || groups.some(g=>g.peer===peer)) reject('invalid-add');
         groups.push(row(dialog)); return {peer,status:'added'};
       });
     }
@@ -280,19 +280,19 @@ export async function exerciseManager(phase) {
       await set(aria('候选类型'),'channel');
       assert(options().map(id).join('')==='1235','channel');
       await set(aria('归档状态'),'yes');
-      assert(options().map(id).join('')==='123' && q('input',option(3)).disabled && option(3).innerText.includes('限制保存'),'archive');
+      assert(options().map(id).join('')==='123' && !q('input',option(3)).disabled && button('添加',option(3)),'archive');
       assert(q('.track-dialog:modal footer button').disabled,'hidden-selection');
-      for(const i of [1,2]) await click(q('input',option(i)),'multi');
-      assert(selected()==='12','multi-set'); trace.push(`multi:${selected()}`);
+      for(const i of [1,2,3]) await click(q('input',option(i)),'multi');
+      assert(selected()==='123','multi-set'); trace.push(`multi:${selected()}`);
       await click(q('.track-select input'),'clear');assert(!selected(),'clear-all');
-      await click(q('.track-select input'),'all');assert(selected()==='12','all-set');trace.push(`all:${selected()}`);
+      await click(q('.track-select input'),'all');assert(selected()==='123','all-set');trace.push(`all:${selected()}`);
       await click(q('.track-dialog:modal footer button'),'submit');
-      await wait(()=>q('.track-dialog [role=status]').innerText.includes('新增 2') && options().length===1,'batch-result');
-      await close();await checkOrder('012');await open();
+      await wait(()=>q('.track-dialog [role=status]').innerText.includes('新增 3') && options().length===0,'batch-result');
+      await close();await checkOrder('0123');await open();
       await click(button('添加',option(4)),'quick');
       await wait(()=>q('.track-dialog [role=status]').innerText.includes('新增 1')&&!option(4),'quick-result');
-      await close();await checkOrder('0124');
-      assert(JSON.stringify(additions)==='[[1,2],[4]]','add-payload');
+      await close();await checkOrder('01234');
+      assert(JSON.stringify(additions)==='[[1,2,3],[4]]','add-payload');
     } else if(phase==='A2') {
       const sort=aria('跟踪排序');
       assert(sort?.selectedOptions[0].text.includes('手动'),'manual');

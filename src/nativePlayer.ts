@@ -1,6 +1,6 @@
 import {emitTo, listen} from '@tauri-apps/api/event';
 
-export type PlayerEvent = {type:string; gen:number; buffered:number; time:number; duration:number; rate:number; at:number; value:number};
+export type PlayerEvent = {adaptive?:BufferStatus; revision?:number; type:string; gen:number; buffered:number; time:number; duration:number; rate:number; at:number; value:number};
 
 // A fresh channel per mount/attempt, never shared storage or a workspace name.
 export function nativePlayer(receive:(event:PlayerEvent)=>void) {
@@ -24,7 +24,7 @@ export function nativePlayer(receive:(event:PlayerEvent)=>void) {
     if (disposed) return;
     // Opposite directions on the channel can cross during a seek or source change.
     if (data.type === 'seek' && data.gen !== source) return;
-    if (data.type === 'playing' || data.type === 'buffer') {
+    if (['playing','buffer','waiting','recovery','skipBuffer'].includes(data.type)) {
       if (source < 0 || data.gen !== source || data.seekId !== seekId) return;
       if (!Number.isFinite(data.buffered) || data.buffered < 0) data.buffered = 0;
     }

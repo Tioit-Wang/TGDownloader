@@ -1,4 +1,8 @@
-import {useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent} from 'react';
+import {BlockedMedia,type MediaBlocks} from './BlockedMedia';
+import OnlineDuplicates from './OnlineDuplicates';
+import {messageLink} from './duplicateMatching';
+import {byDay} from './feedDays';
+import {Fragment, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent} from 'react';
 import {type Preview, type Row, type Variant} from './desktop';
 import {formatBytes} from './queue';
 import {useMedia} from './mediaContext';
@@ -7,6 +11,7 @@ import {CatalogStatus} from './CatalogStatus';
 import {VersionPanel} from './VersionPanel';
 import {Icon, kindIcon} from './CandidateIcons';
 import {ContextMenu, MoreFilters, type MenuEntry} from './CandidateMenu';
+import {useCrossCheck} from './crossCheckContext';
 import {
   MAX_COLS, MAX_SELECTION, MIN_COLS, createItem, dateText, defaultFilter, durationText, extraFilterCount, filterChips,
   isCandidate, kindLabels, kinds, keyOf, loadPosition, loadView, matchesFilter, orientationOptions, qualityOptions,
@@ -15,7 +20,9 @@ import {
 } from './candidateModel';
 import {forDownloadSize} from './quality';
 import './Candidate.css';
+import FeedFilters, {type Feed} from './FeedFilters';
 import {useFeedWater,type Water} from './feedWater';
+import {useSearchCovers} from './useSearchCovers';
 import {useReadingPosition} from './useReadingPosition';
 import type {GridReading} from './readingBridge';
 
@@ -78,23 +85,35 @@ function downloadSizeOf(item: CandidateItem): number {
   }
 }
 
-type Props = {reading?:GridReading;onWater?:(value:Water)=>void; category?:string; result: Preview; busy: boolean; enqueue: (indices: number[]) => Promise<void|import('./desktop').EnqueueResult>; proxy: string; group?: boolean; scope?: string; onQuery?: (query:string,sorted:boolean)=>void; localOnly?:boolean; onLocate?:(row:Row)=>void; cacheOnly?:boolean};
+type Props = {blocks?:MediaBlocks;reading?:GridReading;onWater?:(value:Water)=>void; category?:string; result: Preview; busy: boolean; enqueue: (indices: number[]) => Promise<void|import('./desktop').EnqueueResult>; proxy: string; group?: boolean; scope?: string; onQuery?: (query:string,sorted:boolean)=>void; localOnly?:boolean; onLocate?:(row:Row)=>void; cacheOnly?:boolean; feed?:Feed;searchCovers?:{key:string;rows:import('./ResourceSearch').SearchRow[]}};
 
-export default function CandidateGrid({reading,onWater, category, result, busy, enqueue, group, scope: feedScope, onQuery, localOnly=false, onLocate, cacheOnly}: Props) {
+export default function CandidateGrid({blocks,reading,onWater, category, result, busy, enqueue, group, scope: feedScope, onQuery, localOnly=false, onLocate, cacheOnly, feed,searchCovers}: Props) {
   const media = useMedia();
+  const crossCheck=useCrossCheck();
   const scope = feedScope ?? JSON.stringify(['links', media.scope, result.rows.map(r=>[r.peer,r.message_id])]);
   const [view, setView] = useState<ViewState>(() => loadView(scope));
   const [fitCols, setFitCols] = useState(view.cols);
-  const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const [menu, setMenu] = useState<{x: number; y: number; key: string; bulk: boolean} | null>(null);
   const [more, setMore] = useState<{anchor: HTMLElement} | null>(null);
   const [confirmKeys, setConfirmKeys] = useState<string[] | null>(null);
   const [failure, setFailure] = useState('');
+  const [copyNotice, notifyCopy] = useState('');
+  const copyTimer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(copyTimer.current), []);
+  async function copyLink(link: string) {
+    let message = '消息链接已复制';
+    try { await navigator.clipboard.writeText(link); }
+    catch { message = '复制失败，请检查剪贴板权限'; }
+    window.clearTimeout(copyTimer.current);
+    notifyCopy(message);
+    copyTimer.current = window.setTimeout(() => notifyCopy(''), 2400);
+  }
   const [resetTick, setResetTick] = useState(0);
 
   const rootRef = useRef<HTMLDivElement>(null);
   const moreBtnRef = useRef<HTMLButtonElement>(null);
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const submitting = useRef(false);
   const scopeRef = useRef(scope);
   const mediaRef = useRef(media);
   mediaRef.current = media;
@@ -106,14 +125,20 @@ export default function CandidateGrid({reading,onWater, category, result, busy, 
   const anchorIndexRef = useRef<{key: string; index: number} | null>(null);
   const hoverRef = useRef<string | null>(null);
 
-  const filter = localOnly ? defaultFilter : reading && ['local','remote'].includes(view.filter.status)
+  const feedActive = !localOnly && !!feed;
+  const feedIndexed = feedActive && !!feed?.settings?.status;
+  const activeSort: SortKey = feedIndexed ? 'default' : view.sort;
+  const [filterEdited,setFilterEdited]=useState(false);
+  const temporary=feed?.locating&&!filterEdited;
+  const baseFilter = localOnly||temporary ? defaultFilter : reading && ['local','remote'].includes(view.filter.status)
     ? {...view.filter,status:'any' as const} : view.filter;
+  const filter = feedActive ? {...baseFilter, kind: 'all' as const} : baseFilter;
   useLayoutEffect(()=>{
     if(reading?.jump.top)setView(v=>v.sort==='default'?v:{...v,sort:'default'});
   },[reading?.jump]);
-  const searching = view.sort !== 'default' || (Object.keys(defaultFilter) as (keyof CandidateFilter)[]).some(k => filter[k] !== defaultFilter[k]);
-  const query = searching ? JSON.stringify([view.sort, filter]) : '';
-  useEffect(() => { onQuery?.(query,view.sort!=='default'); }, [onQuery, query,view.sort]);
+  const searching = activeSort !== 'default' || (Object.keys(defaultFilter) as (keyof CandidateFilter)[]).some(k => filter[k] !== defaultFilter[k]);
+  const query = searching ? JSON.stringify([activeSort, filter]) : '';
+  useEffect(() => { onQuery?.(query,activeSort!=='default'); }, [onQuery, query,activeSort]);
 
   /* Persist per-scope view state. This effect runs before the scope reset effect below. */
   useEffect(() => {
@@ -172,8 +197,10 @@ export default function CandidateGrid({reading,onWater, category, result, busy, 
   const counts: Record<'all' | CandidateItem['kind'], number> = {all: items.length, video: 0, image: 0, gif: 0, audio: 0, file: 0};
   for (const item of items) counts[item.kind] += 1;
 
-  const visible = localOnly ? items : sortItems(items.filter(item => matchesFilter(item, filter, now)), view.sort);
-  const sig = visible.map(item => item.key).join('\u0001');
+  const ordered = localOnly ? items : sortItems(items.filter(item => matchesFilter(item, filter, now)), activeSort);
+  const grouped = feedActive && !!feed?.grouped;
+  const {visible, headings} = byDay(ordered, grouped, now);
+  const sig = (grouped ? 'days:' : 'sequence:') + visible.map(item => item.key).join('\u0001');
   useEffect(() => {
     const key = hoverRef.current;
     if (key === null || visible.some(item => item.key === key)) return;
@@ -189,6 +216,10 @@ export default function CandidateGrid({reading,onWater, category, result, busy, 
     }
     return size;
   };
+  // A link preview is mounted per ticket. Select its entire eligible album, not just the visible page.
+  const [selected, setSelected] = useState<Set<string>>(() => new Set(
+    group || !result.ticket ? [] : items.filter(item => !item.row.downloadBlocked).map(item => item.key)
+  ));
   const selectable = visible.filter(item => !item.row.downloadBlocked);
   const chosen = items.filter(item => !item.row.downloadBlocked && selected.has(item.key));
   const chosenBytes = chosen.reduce((sum, item) => sum + downloadBytes(item), 0);
@@ -253,6 +284,31 @@ export default function CandidateGrid({reading,onWater, category, result, busy, 
   }, [view.cols, view.layout]);
 
   useReadingPosition(rootRef,reading,JSON.stringify([sig,effectiveCols,view.layout,view.pure,query]));
+  // A head refresh or lower-page read can still be pending when the user
+  // reaches the upper edge. Honour that scroll once the cursor is available.
+  const approachingHead=useRef(false);
+  const newer=useRef(feed?.newer);
+  newer.current=feed?.newer;
+  useEffect(()=>{
+    if(!reading?.jump.highlight)approachingHead.current=false;
+    if(approachingHead.current&&feed?.newer){approachingHead.current=false;feed.newer()}
+  },[feed?.newer,reading?.jump]);
+  useEffect(()=>{
+    const host=rootRef.current?.closest('main');
+    if(!host||!feed?.locating||!reading?.jump.highlight)return;
+    const doc=getComputedStyle(host).overflowY==='visible';
+    const scroller=doc?window:host;
+    const offset=()=>doc?-host.getBoundingClientRect().top:host.scrollTop;
+    let last=offset();
+    const scroll=()=>{
+      const top=offset();
+      approachingHead.current=top<last&&top<(doc?innerHeight:host.clientHeight)*1.5;
+      if(approachingHead.current&&newer.current){approachingHead.current=false;newer.current()}
+      last=top;
+    };
+    scroller.addEventListener('scroll',scroll,{passive:true});
+    return ()=>scroller.removeEventListener('scroll',scroll);
+  },[feed?.locating,reading?.jump]);
   /* Restore the per-scope anchor once, keep the visible row pinned when new pages/items
      arrive above, and jump back to the top of the grid when filters/sort change. */
   useLayoutEffect(() => {
@@ -301,6 +357,7 @@ export default function CandidateGrid({reading,onWater, category, result, busy, 
   }, [sig, resetTick, scope]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const water=useFeedWater(rootRef,view.layout==='grid'?effectiveCols:1,sig,JSON.stringify([category,query]),onWater);
+  const searchWindow=useSearchCovers(rootRef,searchCovers?.key,sig,'.candidate-grid > .candidate-slot');
   /* Track the first visible row and persist it per scope (debounced). */
   useEffect(() => {
     if(reading)return;
@@ -333,10 +390,12 @@ export default function CandidateGrid({reading,onWater, category, result, busy, 
   }
   function patchFilter(patch: Partial<CandidateFilter>, reset = true) {
     if (reset) markReset();
-    setView(v => ({...v, filter: {...v.filter, ...patch}}));
+    setFilterEdited(true);
+    setView(v => ({...v, filter: {...(temporary?defaultFilter:v.filter), ...patch}}));
   }
   function resetFilters() {
     markReset();
+    setFilterEdited(true);
     setView(v => ({...v, filter: {...defaultFilter}}));
   }
   function changeSort(sort: SortKey) {
@@ -451,6 +510,11 @@ export default function CandidateGrid({reading,onWater, category, result, busy, 
     try { media.hover(); } catch { /* ignore */ }
   }
   function openItem(item: CandidateItem) {
+    if (searchCovers) {
+      stopHover();
+      attempt(() => media.open(item.row, [item.row]));
+      return;
+    }
     if (localOnly && !item.local) { setFailure('此资源尚未下载，请定位到原群查看'); return; }
     if (!item.previewable) {
       toggleItem(item);
@@ -458,7 +522,7 @@ export default function CandidateGrid({reading,onWater, category, result, busy, 
     }
     stopHover();
     attempt(() => media.open(item.row, visible.map(v => v.row), group ? {
-      root: result.root, next: result.next, filter: {...filter}, sort: view.sort, now,
+      root: result.root, next: result.next, filter: {...filter}, sort: activeSort, now,
     } : undefined));
   }
   function onCardClick(e: ReactMouseEvent<HTMLElement>, item: CandidateItem) {
@@ -505,6 +569,26 @@ export default function CandidateGrid({reading,onWater, category, result, busy, 
     setMore(null);
     setMenu({x, y, key: item.key, bulk});
   }
+  function downloadGroup(targets: CandidateItem[], variant?: string) {
+    if (busy || submitting.current || !targets.length) return;
+    submitting.current = true;
+    attempt(async () => {
+      try {
+        const result = variant
+          ? await media.download(targets.map(item => item.row), variant)
+          : await enqueue(targets.map(item => item.index));
+        if (result?.status !== 'added' || scopeRef.current !== scope) return;
+        // A later selection made while the request was pending is unrelated.
+        setSelected(previous => {
+          const next = new Set(previous);
+          for (const item of targets) next.delete(item.key);
+          return next.size === previous.size ? previous : next;
+        });
+      } finally {
+        submitting.current = false;
+      }
+    });
+  }
   function openConfirm(keys: string[]) {
     setConfirmKeys(keys);
   }
@@ -541,7 +625,27 @@ export default function CandidateGrid({reading,onWater, category, result, busy, 
       kind: 'heading', id: 'head',
       label: single ? `#${item.row.message_id ?? '—'} · ${kindLabels[item.kind]} · ${formatBytes(downloadBytes(item))}` : `已选 ${targets.length} 项 · ${formatBytes(totalBytes)}`,
     });
-    if (single && item.previewable && (!localOnly || item.local)) {
+    if (group || item.row.peer) {
+      const link = messageLink(item.row);
+      entries.push({kind:'item', id:'copy-link', label:'复制链接', disabled:!link,
+        hint: !link ? '无可用消息链接' : !single ? '当前消息' : undefined,
+        onSelect: () => { if (link) void copyLink(link); }});
+    }
+    if (blocks && item.previewable) {
+      const id = item.row.media_id;
+      entries.push({kind:'item', id:'block-media', label:'屏蔽此媒体 ID', disabled:!id,
+        hint:id?'所有群组':'无媒体 ID', onSelect:()=>{
+          if (!id) return;
+          stopHover();
+          attempt(()=>blocks.update(id,true));
+        }});
+    }
+    if(single&&group&&item.kind==='video'&&crossCheck){
+      entries.push({kind:'item',id:'cross-check',label:'对查',hint:'指定群组',onSelect:()=>{
+        stopHover();crossCheck(searchCovers?.rows[item.index]??item.row);
+      }});
+    }
+    if (single && item.previewable && (!localOnly || item.local || searchCovers)) {
       entries.push({kind: 'item', id: 'open', icon: item.kind === 'image' ? 'eye' : 'play', label: '预览', onSelect: () => openItem(item)});
     }
     if (single && item.local) {
@@ -556,7 +660,7 @@ export default function CandidateGrid({reading,onWater, category, result, busy, 
         label: single ? '下载此媒体' : `下载所选（${targets.length} 项）`,
         hint: item.row.downloadBlocked || (single ? '默认画质' : undefined),
         disabled: busy || !!item.row.downloadBlocked,
-        onSelect: () => attempt(() => media.download(targets.map(t => t.row))),
+        onSelect: () => downloadGroup(targets),
       });
       if (single && !item.row.downloadBlocked && item.row.variants && item.row.variants.length > 1) {
         entries.push({kind: 'heading', id: 'vhead', label: '指定版本下载'});
@@ -567,7 +671,7 @@ export default function CandidateGrid({reading,onWater, category, result, busy, 
             label: variantLabel(v),
             hint: current ? '当前' : undefined,
             disabled: busy,
-            onSelect: () => attempt(() => media.download([item.row], v.media_id)),
+            onSelect: () => downloadGroup([item], v.media_id),
           });
         }
       }
@@ -625,106 +729,128 @@ export default function CandidateGrid({reading,onWater, category, result, busy, 
     ...kinds.map(kind => ({value: kind, label: kindLabels[kind]})),
   ];
   const menuEntries = menu && menuItem ? buildMenu(menuItem, menu.bulk) : [];
+  const layoutControls = <>
+    <div className="cg-seg" role="group" aria-label="布局">
+      <button type="button" className="cg-seg-btn" aria-pressed={view.layout === 'grid'} aria-label="网格视图" title="网格视图（3–8 列）" onClick={() => setView(v => ({...v, layout: 'grid'}))}><Icon name="grid" size={15}/></button>
+      <button type="button" className="cg-seg-btn" aria-pressed={view.layout === 'list'} aria-label="紧凑列表" title="紧凑列表" onClick={() => setView(v => ({...v, layout: 'list'}))}><Icon name="list" size={15}/></button>
+    </div>
+    {view.layout === 'grid' && <label className="cg-cols" title="每行卡片数量（3–8 列）"><span>列</span>
+      <select className="cg-select" aria-label="网格列数" value={view.cols} onChange={e => {
+        const cols = Math.max(MIN_COLS, Math.min(MAX_COLS, Number(e.target.value) || 5));
+        setFitCols(cols);
+        setView(v => ({...v, cols}));
+      }}>{Array.from({length: MAX_COLS - MIN_COLS + 1}, (_, i) => MIN_COLS + i).map(n => <option key={n} value={n}>{n}</option>)}</select>
+    </label>}
+    <button type="button" className="cg-btn cg-toggle" aria-pressed={view.pure} title="纯净模式：隐藏角标与次要信息" onClick={() => setView(v => ({...v, pure: !v.pure}))}><Icon name="sparkle" size={15}/><span>纯净</span></button>
+  </>;
+  const selectionControls = !localOnly && <>
+    <button
+      type="button"
+      className="cg-btn soft cg-select-all"
+      disabled={!canDownload || !selectable.length || (selectionFull && !allVisibleSelected)}
+      title={`当前筛选已加载 ${selectable.length} 项可下载资源，最多选择 ${MAX_SELECTION} 项（Ctrl+A）`}
+      onClick={selectVisible}
+    >{allVisibleSelected ? '取消全选' : selectable.length > capacity ? `选择前 ${capacity} 项` : '全选当前'}</button>
+    <button type="button" className="cg-btn cg-invert" title={invertHint} disabled={!canDownload || !selectable.length || invertOverflow} onClick={invertVisible}>反选</button>
+    {chosen.length > 0 && <button type="button" className="cg-btn plain cg-clear" title="清空全部选择，包括筛选外的资源（Esc）" onClick={() => setSelected(new Set())}>清空选择</button>}
+    {invertOverflow && <small className="dim" role="status">反选将超过 {MAX_SELECTION} 项，请缩小范围</small>}
+  </>;
 
   return <div className="candidate-shell" ref={rootRef} data-screen={onWater?water.screen:undefined} data-first={onWater?water.first:undefined} data-fast={onWater?String(water.fast):undefined} data-pure={view.pure ? 'true' : undefined} onKeyDown={onRootKeyDown}>
-    <div className="preview-tools cg-toolbar" role="toolbar" aria-label="媒体视图、排序与批量选择">
-      {!localOnly && <div className="cg-kinds" role="group" aria-label="媒体分类">
-        {kindTabs.map(tab => <button
-          key={tab.value}
-          type="button"
-          className="cg-kind-tab"
-          aria-pressed={filter.kind === tab.value}
-          onClick={() => { if (filter.kind !== tab.value) patchFilter({kind: tab.value}); }}
-        ><span>{tab.label}</span><em>{counts[tab.value]}</em></button>)}
-      </div>}
-      <span className="cg-spacer"/>
-      <div className="cg-seg" role="group" aria-label="布局">
-        <button type="button" className="cg-seg-btn" aria-pressed={view.layout === 'grid'} aria-label="网格视图" title="网格视图（3–8 列）" onClick={() => setView(v => ({...v, layout: 'grid'}))}><Icon name="grid" size={15}/></button>
-        <button type="button" className="cg-seg-btn" aria-pressed={view.layout === 'list'} aria-label="紧凑列表" title="紧凑列表" onClick={() => setView(v => ({...v, layout: 'list'}))}><Icon name="list" size={15}/></button>
+    {feedActive && feed ? <FeedFilters
+      feed={feed}
+      filter={filter}
+      patchFilter={patchFilter}
+      reset={resetFilters}
+      sort={activeSort}
+      changeSort={changeSort}
+      hideLocalRemote={feedIndexed}
+      total={items.length}
+      visible={visible.length}
+      bytes={visibleBytes}
+      chips={chips}
+      actions={<><OnlineDuplicates key={scope} items={visible} cacheOnly={!!cacheOnly}/>{blocks&&<BlockedMedia blocks={blocks}/>}{layoutControls}{selectionControls}</>}
+    /> : <>
+      <div className="preview-tools cg-toolbar" role="toolbar" aria-label="媒体视图、排序与批量选择">
+        {!localOnly && <div className="cg-kinds" role="group" aria-label="媒体分类">
+          {kindTabs.map(tab => <button
+            key={tab.value}
+            type="button"
+            className="cg-kind-tab"
+            aria-pressed={filter.kind === tab.value}
+            onClick={() => { if (filter.kind !== tab.value) patchFilter({kind: tab.value}); }}
+          ><span>{tab.label}</span><em>{counts[tab.value]}</em></button>)}
+        </div>}
+        <span className="cg-spacer"/>
+        {layoutControls}
+        {!localOnly && <>
+          <select className="cg-select cg-sort" aria-label="媒体排序" value={view.sort} onChange={e => changeSort(e.target.value as SortKey)}>
+            {sortOptions.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+          </select>
+          {selectionControls}
+        </>}
       </div>
-      {view.layout === 'grid' && <label className="cg-cols" title="每行卡片数量（3–8 列）"><span>列</span>
-        <select className="cg-select" aria-label="网格列数" value={view.cols} onChange={e => {
-          const cols = Math.max(MIN_COLS, Math.min(MAX_COLS, Number(e.target.value) || 5));
-          setFitCols(cols);
-          setView(v => ({...v, cols}));
-        }}>{Array.from({length: MAX_COLS - MIN_COLS + 1}, (_, i) => MIN_COLS + i).map(n => <option key={n} value={n}>{n}</option>)}</select>
-      </label>}
-      <button type="button" className="cg-btn cg-toggle" aria-pressed={view.pure} title="纯净模式：隐藏角标与次要信息" onClick={() => setView(v => ({...v, pure: !v.pure}))}><Icon name="sparkle" size={15}/><span>纯净</span></button>
+
       {!localOnly && <>
-      <select className="cg-select cg-sort" aria-label="媒体排序" value={view.sort} onChange={e => changeSort(e.target.value as SortKey)}>
-        {sortOptions.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
-      </select>
-      <button
-        type="button"
-        className="cg-btn soft cg-select-all"
-        disabled={!canDownload || !selectable.length || (selectionFull && !allVisibleSelected)}
-        title={`当前筛选已加载 ${selectable.length} 项可下载资源，最多选择 ${MAX_SELECTION} 项（Ctrl+A）`}
-        onClick={selectVisible}
-      >{allVisibleSelected ? '取消全选' : selectable.length > capacity ? `选择前 ${capacity} 项` : '全选当前'}</button>
-      <button type="button" className="cg-btn cg-invert" title={invertHint} disabled={!canDownload || !selectable.length || invertOverflow} onClick={invertVisible}>反选</button>
-      {chosen.length > 0 && <button type="button" className="cg-btn plain cg-clear" title="清空全部选择，包括筛选外的资源（Esc）" onClick={() => setSelected(new Set())}>清空选择</button>}
-      {invertOverflow && <small className="dim" role="status">反选将超过 {MAX_SELECTION} 项，请缩小范围</small>}
+        <div className="cg-filters" role="search" aria-label="筛选已加载媒体">
+          <label className="cg-search">
+            <Icon name="search" size={14}/>
+            <input
+              type="search"
+              className="cg-search-input"
+              placeholder="搜索标题、文件名或 #编号"
+              aria-label="搜索已加载媒体"
+              value={filter.query}
+              onChange={e => patchFilter({query: e.target.value})}
+            />
+            {filter.query && <button type="button" className="cg-search-clear" aria-label="清除搜索" title="清除搜索" onClick={() => patchFilter({query: ''})}><Icon name="close" size={12}/></button>}
+          </label>
+          <select className="cg-select" aria-label="时间范围" value={filter.time} onChange={e => {
+            const time = e.target.value as CandidateFilter['time'];
+            patchFilter({time});
+            if (time === 'custom' && !filter.from && !filter.to && moreBtnRef.current) setMore({anchor: moreBtnRef.current});
+          }}>{timeOptions.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}</select>
+          <select className="cg-select" aria-label="画质" title="按最高可用版本短边筛选" value={filter.quality} onChange={e => patchFilter({quality: e.target.value as CandidateFilter['quality']})}>
+            {qualityOptions.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+          </select>
+          <select className="cg-select" aria-label="画面方向" value={filter.orientation} onChange={e => patchFilter({orientation: e.target.value as CandidateFilter['orientation']})}>
+            {orientationOptions.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+          </select>
+          <select className="cg-select" aria-label="下载与观看状态" title="下载与观看状态" value={filter.status} onChange={e => patchFilter({status: e.target.value as CandidateFilter['status']})}>
+            {statusOptions.filter(o=>!reading||!['local','remote'].includes(o.value)).map(o => <option key={o.value} value={o.value}>{reading&&o.value==='any'?'全部观看进度':o.label}</option>)}
+          </select>
+          <button
+            type="button"
+            ref={moreBtnRef}
+            className="cg-btn cg-more-btn"
+            aria-expanded={!!more}
+            aria-haspopup="dialog"
+            onClick={() => {
+              if (more) setMore(null);
+              else if (moreBtnRef.current) {
+                setMenu(null);
+                setMore({anchor: moreBtnRef.current});
+              }
+            }}
+          ><Icon name="sliders" size={15}/><span>更多</span>{moreCount > 0 && <em>{moreCount}</em>}</button>
+          {chips.length > 0 && <button type="button" className="cg-btn cg-reset" title="重置全部筛选条件" onClick={resetFilters}><Icon name="close" size={13}/><span>重置</span></button>}
+          <span className="cg-count" role="status">显示 {visible.length} / {items.length} 项 · {formatBytes(visibleBytes)}</span>
+        </div>
+
+        {chips.length > 0 && <div className="cg-chips" aria-label="当前筛选条件">
+          {chips.map(chip => <button
+            key={chip.id}
+            type="button"
+            className="cg-chip"
+            aria-label={`移除条件：${chip.label}`}
+            onClick={() => patchFilter(chip.patch)}
+          ><span>{chip.label}</span><Icon name="close" size={11}/></button>)}
+          <button type="button" className="cg-chip cg-chip-clear" onClick={resetFilters}>清除全部</button>
+        </div>}
       </>}
-    </div>
-
-    {!localOnly && <>
-    <div className="cg-filters" role="search" aria-label="筛选已加载媒体">
-      <label className="cg-search">
-        <Icon name="search" size={14}/>
-        <input
-          type="search"
-          className="cg-search-input"
-          placeholder="搜索标题、文件名或 #编号"
-          aria-label="搜索已加载媒体"
-          value={filter.query}
-          onChange={e => patchFilter({query: e.target.value})}
-        />
-        {filter.query && <button type="button" className="cg-search-clear" aria-label="清除搜索" title="清除搜索" onClick={() => patchFilter({query: ''})}><Icon name="close" size={12}/></button>}
-      </label>
-      <select className="cg-select" aria-label="时间范围" value={filter.time} onChange={e => {
-        const time = e.target.value as CandidateFilter['time'];
-        patchFilter({time});
-        if (time === 'custom' && !filter.from && !filter.to && moreBtnRef.current) setMore({anchor: moreBtnRef.current});
-      }}>{timeOptions.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}</select>
-      <select className="cg-select" aria-label="画质" title="按最高可用版本短边筛选" value={filter.quality} onChange={e => patchFilter({quality: e.target.value as CandidateFilter['quality']})}>
-        {qualityOptions.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
-      </select>
-      <select className="cg-select" aria-label="画面方向" value={filter.orientation} onChange={e => patchFilter({orientation: e.target.value as CandidateFilter['orientation']})}>
-        {orientationOptions.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
-      </select>
-      <select className="cg-select" aria-label="下载与观看状态" title="下载与观看状态" value={filter.status} onChange={e => patchFilter({status: e.target.value as CandidateFilter['status']})}>
-        {statusOptions.filter(o=>!reading||!['local','remote'].includes(o.value)).map(o => <option key={o.value} value={o.value}>{reading&&o.value==='any'?'全部观看进度':o.label}</option>)}
-      </select>
-      <button
-        type="button"
-        ref={moreBtnRef}
-        className="cg-btn cg-more-btn"
-        aria-expanded={!!more}
-        aria-haspopup="dialog"
-        onClick={() => {
-          if (more) setMore(null);
-          else if (moreBtnRef.current) {
-            setMenu(null);
-            setMore({anchor: moreBtnRef.current});
-          }
-        }}
-      ><Icon name="sliders" size={15}/><span>更多</span>{moreCount > 0 && <em>{moreCount}</em>}</button>
-      {chips.length > 0 && <button type="button" className="cg-btn cg-reset" title="重置全部筛选条件" onClick={resetFilters}><Icon name="close" size={13}/><span>重置</span></button>}
-      <span className="cg-count" role="status">显示 {visible.length} / {items.length} 项 · {formatBytes(visibleBytes)}</span>
-    </div>
-
-    {chips.length > 0 && <div className="cg-chips" aria-label="当前筛选条件">
-      {chips.map(chip => <button
-        key={chip.id}
-        type="button"
-        className="cg-chip"
-        aria-label={`移除条件：${chip.label}`}
-        onClick={() => patchFilter(chip.patch)}
-      ><span>{chip.label}</span><Icon name="close" size={11}/></button>)}
-      <button type="button" className="cg-chip cg-chip-clear" onClick={resetFilters}>清除全部</button>
-    </div>}
     </>}
 
+    {copyNotice && <span role="status" className="od-notice">{copyNotice}</span>}
     {failure && <p className="cg-alert" role="alert"><Icon name="alert" size={15}/><span>{failure}</span><button type="button" className="cg-btn plain" onClick={() => setFailure('')}>关闭</button></p>}
 
     {!!skipped.length && <details className="cg-skipped"><summary>查看跳过原因 · {skipped.length}</summary>{skipped.map((row, i) => <p key={i}>第 {row.line} 行 · {row.reason}</p>)}</details>}
@@ -750,6 +876,7 @@ export default function CandidateGrid({reading,onWater, category, result, busy, 
     >
       {visible.map((item, index) => {
         const checked = selected.has(item.key);
+        const source=searchCovers?.rows[item.index];
         const disabledCheck = !!item.row.downloadBlocked || (selectionFull && !checked) || !canDownload;
         const duration = durationText(item.duration);
         const resText = item.dim ? `${item.dim.w}×${item.dim.h}` : '';
@@ -757,8 +884,10 @@ export default function CandidateGrid({reading,onWater, category, result, busy, 
         const watched = item.progress >= 0.95;
         const wrapped = item.progress > 0 && item.progress < 0.95;
         const tooltip = [item.title, item.row.path, resText, duration ? `时长 ${duration}` : '', formatBytes(item.size), dateText(item.date, 'full')].filter(Boolean).join(' · ');
-        return <div
-          key={item.key}
+        const heading = headings.get(item.key);
+        return <Fragment key={item.key}>
+        {heading && <h3 className="feed-day" title={heading.date}>{heading.label}<small>{heading.count} 项</small></h3>}
+        <div
           className="candidate-slot"
           role="listitem"
           data-key={item.key}
@@ -778,7 +907,8 @@ export default function CandidateGrid({reading,onWater, category, result, busy, 
             <button
               type="button"
               className="candidate-open"
-              title={tooltip}
+              title={item.kind === 'video' ? undefined : tooltip}
+              aria-description={item.kind === 'video' ? tooltip : undefined}
               aria-label={`${item.previewable ? '预览' : '选择'} ${item.title}`}
               aria-keyshortcuts="X F"
               onClick={e => onCardClick(e, item)}
@@ -789,7 +919,9 @@ export default function CandidateGrid({reading,onWater, category, result, busy, 
                 onMouseEnter={item.hoverable ? e => onFaceEnter(e.currentTarget, item) : undefined}
               >
                 <span className="cg-fallback" aria-hidden="true"><Icon name={kindIcon(item.kind)} size={26}/><em>{item.ext}</em></span>
-                {(!onWater || (water.margin>0 && index>=water.first && index<water.first+water.screen*5)) &&
+                {source ? searchWindow&&index>=searchWindow.first&&index<searchWindow.end&&
+                  <Cover row={source} search searchPrefetch={searchWindow.started} localOnly={source.removed} ahead={searchWindow.ahead}/> :
+                  (!onWater || (water.margin>0 && index>=water.first-water.screen*2 && index<water.first+water.screen*5)) &&
                   <Cover row={item.row} localOnly={localOnly || cacheOnly} ahead={onWater?water.margin:undefined}/>}
                 <span className="cg-badge cg-kind">{kindLabels[item.kind]}</span>
                 {duration && <span className="cg-badge cg-duration">{duration}</span>}
@@ -836,7 +968,7 @@ export default function CandidateGrid({reading,onWater, category, result, busy, 
                 title={item.favorite ? '取消收藏 (F)' : '收藏 (F)'}
                 onClick={e => { e.stopPropagation(); toggleFavorite(item); }}
               ><Icon name="star" size={13} filled={item.favorite}/></button>
-              {item.previewable && (!localOnly || item.local) && <button
+              {item.previewable && (!localOnly || item.local || (source&&!source.removed&&source.previewAllowed)) && <button
                 type="button"
                 className="candidate-play"
                 data-icon={item.kind === 'image' ? 'eye' : 'play'}
@@ -850,7 +982,8 @@ export default function CandidateGrid({reading,onWater, category, result, busy, 
               ><Icon name={item.kind === 'image' ? 'eye' : 'play'} size={19} filled={item.kind !== 'image'}/></button>}
             </span>
           </div>
-        </div>;
+        </div>
+        </Fragment>;
       })}
     </div>}
 
@@ -860,12 +993,12 @@ export default function CandidateGrid({reading,onWater, category, result, busy, 
         <Icon name="star" size={14} filled={allChosenFavorite}/><span>{allChosenFavorite ? '取消收藏' : '收藏'}</span>
       </button>
       <button type="button" className="cg-btn plain cg-sel-clear" onClick={() => setSelected(new Set())}>清空</button>
-      <button type="button" className="cg-btn cg-primary cg-sel-go" disabled={busy} onClick={() => openConfirm(chosen.map(item => item.key))}>{group ? '加入队列…' : '预览并入队'}</button>
+      <button type="button" className="cg-btn cg-primary cg-sel-go" disabled={busy} onClick={() => group ? downloadGroup(chosen) : openConfirm(chosen.map(item => item.key))}>下载所选</button>
     </div>}
 
     {confirmKeys !== null && <dialog ref={dialogRef} className="desk-dialog cg-dialog" aria-labelledby="cg-confirm-title" onClose={() => setConfirmKeys(null)}>
-      <h2 id="cg-confirm-title">{group ? '加入下载队列' : '下载预览'}</h2>
-      <p className="cg-dialog-sum">{confirmItems.length} 个文件 · {formatBytes(confirmBytes)} · 确认后加入本机队列，不会自动开始下载。写入时按目标卷检查安全预留。</p>
+      <h2 id="cg-confirm-title">确认下载</h2>
+      <p className="cg-dialog-sum">{confirmItems.length} 个文件 · {formatBytes(confirmBytes)} · 确认后自动开始下载，写入前会检查可用空间。</p>
       {result.root && <p className="cg-dialog-root"><span>保存目录</span><code>{result.root}</code></p>}
       <div className="cg-confirm-list">
         {confirmItems.slice(0, MAX_ROWS_DIALOG).map(item => <p key={item.key} title={item.row.path}><span>{item.title}</span><small>{item.ext} · {formatBytes(downloadBytes(item))}</small></p>)}
@@ -873,7 +1006,7 @@ export default function CandidateGrid({reading,onWater, category, result, busy, 
       </div>
       <footer>
         <button type="button" className="soft" onClick={() => dialogRef.current?.close()}>返回</button>
-        <button type="button" disabled={busy || !confirmItems.length || !canDownload} onClick={confirmEnqueue}>确认入队</button>
+        <button type="button" disabled={busy || !confirmItems.length || !canDownload} onClick={confirmEnqueue}>开始下载</button>
       </footer>
     </dialog>}
 

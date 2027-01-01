@@ -178,8 +178,8 @@ fn a3_restart_dual_cursors_replay_no_queue() {
             r#"CREATE TABLE IF NOT EXISTS account_proxy(account INTEGER PRIMARY KEY REFERENCES accounts(id), port INTEGER NOT NULL CHECK(port BETWEEN 1 AND 65535)) STRICT;
     INSERT INTO account_proxy VALUES(1,9876);
     INSERT INTO tracked_groups(account,peer,dialog,sort_key) VALUES
-    (1,-7,'{"id":"-7","kind":"group","protected":false}',1),
-    (1,-8,'{"id":"-8","kind":"group","protected":true}',2),
+    (1,-7,'{"id":"-7","kind":"group","protected":true}',1),
+    (1,-8,'{"id":"-8","kind":"group","protected":null}',2),
     (1,-9,'{"id":"-9","kind":"group","protected":false}',3);
     UPDATE tracked_groups SET permission='lost' WHERE peer=-9;
     INSERT INTO tasks(account,peer,message,media,bytes) VALUES(1,-7,88,'document:88',100);
@@ -231,7 +231,7 @@ fn a3_restart_dual_cursors_replay_no_queue() {
     assert!(db.discovery_fence(1, -7).is_err());
     assert_eq!(db.task_count(1).unwrap(), 1);
     println!(
-        "FIXTURE A3 restart catalog-next=95 subscription-cursor=104->null watermark=100->106 replay=6 unique candidates manual waiting=1 started=0 paused=0 requests protected/lost=excluded"
+        "FIXTURE A3 restart catalog-next=95 subscription-cursor=104->null watermark=100->106 replay=6 unique candidates manual waiting=1 started=0 paused=0 requests protected=eligible malformed/lost=excluded"
     );
 }
 

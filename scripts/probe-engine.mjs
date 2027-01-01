@@ -7,6 +7,16 @@ import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 
 const binary = resolve(process.argv[2]);
+if(process.platform==='win32'){
+  // A runtime probe does not fetch AppConfig, so verify the main stack reserve
+  // here too. Nested TL config decoding previously overflowed MSVC's 1 MiB.
+  const image=readFileSync(binary),pe=image.readUInt32LE(0x3c);
+  assert.equal(image.toString('ascii',pe,pe+2),'PE');
+  const header=pe+24,stack=header+72;
+  const reserve=image.readUInt16LE(header)===0x20b?Number(image.readBigUInt64LE(stack)):image.readUInt32LE(stack);
+  assert(reserve>=8*1024*1024,'engine stack reserve below 8 MiB');
+  console.log('PASS engine stack reserve',reserve);
+}
 const capabilities = JSON.parse(readFileSync(new URL('../src-tauri/src/ipc/capabilities.json', import.meta.url)));
 const work = realpathSync(mkdtempSync(join(tmpdir(), 'tgd-probe-')));
 try {

@@ -137,9 +137,11 @@ window.exercisePages = async () => {
       check(same(request,[null,9,mode==='stall'?9:5])&&!main.querySelector('[role=alert]'),'wrong-resume');
       verify([10,9,2]);
     } else if(mode==='sync'){
-      await wait(()=>anchors.length===2&&main.innerText.includes('已同步'),'initial-sync');
+      await wait(()=>anchors.length===2&&main.querySelector('.feed-sync time'),'initial-sync');
       verify([4,3]);
       check(!syncCalls.length,'unexpected-auto-sync');
+      main.querySelector('.cg-more-btn')?.click();
+      await wait(()=>main.querySelector('.sync-all button')?.checkVisibility(),'history in more');
       const button=main.querySelector('.sync-all button');
       check(button?.innerText==='同步全部'&&!button.disabled,'missing-sync-all');
       button.click();

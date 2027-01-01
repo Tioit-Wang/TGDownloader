@@ -303,6 +303,7 @@ pub async fn save_proxy(
         let data = crate::workspace::data_dir(&app)?;
         let db = Store::open(&data.join("tasks.db")).map_err(|_| "数据库不可用")?;
         let saved = update_proxy(&db, account, &proxy)?;
+        crate::links::browse::release_browse();
         crate::links::discovery::watch::stop_all();
         Ok(saved)
     })

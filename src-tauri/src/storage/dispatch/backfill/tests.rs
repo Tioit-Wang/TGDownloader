@@ -108,6 +108,7 @@ fn concurrent_claims_stop_activity_and_playback() {
         seq,
         phase,
         buffered: 10.,
+        reserve: None,
     };
     d.report(sample(1, Phase::Playing), now).unwrap();
     assert!(!ready(&d, 1, 2, now));

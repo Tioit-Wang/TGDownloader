@@ -11,10 +11,10 @@ type OriginMeta = {label: string; description: string};
 
 export const ORIGIN_META: Record<QueueOrigin, OriginMeta> = {
   manual: {label: '手动', description: '手动提交：链接预览、群组媒体选择或播放器下载'},
-  history: {label: '历史', description: '历史批量入队'},
-  subscription: {label: '订阅', description: '订阅自动发现；只有有效授权与空位复核通过后才会自动起传'},
+  history: {label: '历史', description: '历史批量下载'},
+  subscription: {label: '订阅', description: '订阅自动发现；授权、空位、额度与目标磁盘空间复核通过后自动开始下载'},
   bot: {label: 'Bot', description: '私人 Bot 提交'},
-  legacy: {label: '旧记录', description: '旧版本记录，来源未标记；不会被订阅自动派发'},
+  legacy: {label: '旧记录', description: '旧版本记录，来源未标记；不会由订阅自动开始下载'},
 };
 
 /** Unknown or missing origins from old rows are shown as legacy, never dropped. */

@@ -39,6 +39,15 @@ export default function installSearchWorkspace(installWorkspace) {
     [B]:[video(B,84,{name:'blue-only.mp4'}),video(B,42,{name:'blue-lake.mp4',caption:'lake and blue'})],
     [C]:[video(C,25,{name:'lake-blue.mp4'})],
   };
+  // Realistic window: newer and older history, another reference to the
+  // same video, and a saved filter which excludes the target.
+  const context=Array.from({length:360},(_,i)=>video(B,360-i));
+  const target={...index[B][1]};
+  context[180]=target;
+  context[318]=video(B,180);
+  context[179]={...context[179],media_id:target.media_id,catalog:{...target.catalog}};
+  for(let i=0;i<context.length;i++)context[i].date=1700000360-i;
+  const cursor=i=>i?{id:i,rank:context[i-1].date,epoch:1,generation}:null;
   const groups = [A,B,C].map(peer=>({peer,dialog:{id:peer,title:titles[peer],username:null,kind:'supergroup',
     archived:false,favorite:false,protected:false}, removed:peer===C,pinned:false,revision:3,permission:'allowed',
     pending:false,subscribed:false,unread:0,resources:index[peer].length,trackedAt:1,visited:0,latest:1}));
@@ -61,7 +70,21 @@ export default function installSearchWorkspace(installWorkspace) {
     const relation = groups.find(g=>g.peer===peer);
     const opening = cmd==='tracking_manage' && action?.kind==='visit' && peer===probe.opening;
     const invalid = () => fail(`${phase}:${cmd}:invalid(${Object.keys(args)})`);
-    if (search && !['catalog_preferences','catalog_search','preview_cache'].includes(cmd) &&
+    if(cmd==='plugin:event|listen')return 1;
+    if(cmd==='plugin:event|unlisten')return;
+    if(cmd==='sync_center'){
+      if(!scoped||args.generation!==generation||action!=='snapshot'||peer!==null)return invalid();
+      return {account,generation,sequence:1,paused:false,groups:[],downloadBps:0,playbackBps:0,backgroundBps:0};
+    }
+    if(cmd==='cadence_focus'){
+      if(args.account!==account||args.generation!==generation||args.visit!==null||(peer!==null&&!relation))return invalid();
+      return;
+    }
+    if(cmd==='report_playback'&&probe.intent)return;
+    if(cmd==='preview_video'&&search&&probe.intent&&peer===B&&args.message===42&&args.media===target.media_id&&args.proxy===proxy){
+      probe.played=(probe.played??0)+1;throw Error('合成网络离线');
+    }
+    if (search && !['catalog_preferences','catalog_search','preview_cache','media_covers'].includes(cmd) &&
       !(cmd==='idle_dispatch' && args.signal==='stop') && !opening) fail(`search:forbidden:${cmd}`);
     switch (cmd) {
       case 'desktop_version': case 'login_state':
@@ -105,13 +128,36 @@ export default function installSearchWorkspace(installWorkspace) {
           if (!validPrefs(settings) || !equal(settings,probe.saving) || peer!==probe.savePeer) return invalid();
           probe.saving=null; prefs.set(peer,settings); probe.writes.push([peer,settings]);
         } else probe.reads[peer]=(probe.reads[peer]??0)+1;
+        if(phase==='located'&&peer===B)return {...defaults(peer),category:'files',status:'downloaded',sort:'oldest'};
         return structuredClone(prefs.get(peer)??defaults(peer));
       }
+      case 'catalog_anchor': {
+        const r=args.request;
+        if(phase!=='located'||peer!==B||args.account!==account||r.root!==root)return invalid();
+        if(r.op==='save')return {saved:true};
+        if(!['locate','restore'].includes(r.op)||r.query.category!=='all'||r.query.sort!=='newest'||r.query.status!=='all')return invalid();
+        const at=r.op==='locate'?context.findIndex(row=>row.message_id===r.key.message&&row.catalog.item===r.key.item):0;
+        if(at<0)return invalid();
+        const row=context[at];
+        return {fence:{epoch:1,generation},target:{message:row.message_id,item:row.catalog.item,published:row.date},after:cursor(Math.max(0,at-60)),exact:true,offset:0,newCount:0,seen:360};
+      }
       case 'catalog_feed': {
+        if(q&&phase==='located'&&peer===B&&scoped){
+          if(q.category!=='all'||q.status!=='all'||q.sort!=='newest')return invalid();
+          const i=q.after?.id??0,rows=context.slice(i,i+120);
+          if(!equal(q.after??null,cursor(i)))return invalid();
+          trace.push(`page:${i}`);
+          return structuredClone({rows,root,count:rows.length,bytes:0,after:i+120<context.length?cursor(i+120):null,newest:360,next:null,gaps:[],anchor:null});
+        }
         if (!scoped || !keys(args,'account root peer') || !relation || relation.removed || peer!==selected) return invalid();
         const rows = index[peer].map((row,i)=>({...row,line:i+1}));
         return structuredClone({rows,root,count:rows.length,bytes:rows.reduce((sum,r)=>sum+r.size,0),newest:rows[0].message_id,
           next:mode==='W3'&&peer===A?329:null,gaps:[],anchor:null});
+      }
+      case 'cadence_head': {
+        if(!keys(args,'peer proxy visit force')||!selected||selected!==peer||args.visit!==null||args.force!==false||args.proxy!==proxy||probe.heads>=probe.visits.length)return invalid();
+        probe.heads++;
+        return {root,count:0,rows:[],bytes:0,next:mode==='W3'?329:null};
       }
       case 'preview_links': {
         if (args.before!=null) return fail(`history:${phase}:${args.before}`);
@@ -127,17 +173,21 @@ export default function installSearchWorkspace(installWorkspace) {
           k.category!=='cover'||k.variant!=='jpeg'||(!search&&k.peer!==selected)) return invalid();
         let fields;
         try { fields=JSON.parse(k.resource); } catch { return invalid(); }
+        if(Array.isArray(fields)&&fields.length===2&&fields[1]==='document-small-v1'){
+          try { fields=JSON.parse(fields[0]); } catch { return invalid(); }
+        }
         if (!Array.isArray(fields)||!/^[a-f0-9]{16}$/.test(fields[0])) return invalid();
         cacheScope??=fields[0];
-        const row=index[k.peer]?.find(r=>r.message_id===fields[2]);
+        const row=(phase==='located'?context:index[k.peer])?.find(r=>r.message_id===fields[2]);
         if (!row || !equal(fields,[cacheScope,k.peer,row.message_id,0,row.catalog.version,row.media_id,row.size,null,row.kind])) return invalid();
         return null;
       }
       case 'media_covers':
-        if (!keys(args,'proxy peer choices') || args.proxy!==proxy || peer!==selected || !relation || relation.removed ||
-          !Array.isArray(args.choices) || !args.choices.length || args.choices.length>2 || !args.choices.every(choice=>
-            index[peer].some(({kind,message_id,media_id,size})=>kind==='video' && equal(choice,{message_id,media_id,size})))) return invalid();
-        return args.choices.map(()=>null);
+        if (!keys(args,'proxy peer choices small token stream') || args.small!==true || !/^[a-f0-9-]{36}$/.test(args.token) ||
+          !/^__CHANNEL__:\d+$/.test(args.stream) || args.proxy!==proxy || (!search&&peer!==selected) || !relation || relation.removed ||
+          !Array.isArray(args.choices) || !args.choices.length || args.choices.length>32 || !args.choices.every(choice=>
+            (phase==='located'?context:index[peer]).some(({kind,message_id,media_id,size})=>kind==='video' && equal(choice,{message_id,media_id,size})))) return invalid();
+        return args.choices.map(()=>search?{frame:true}:null);
       case 'catalog_search': {
         if (!scoped || !search || !keys(args,'account root query') || !q || !probe.expected) return invalid();
         const {peer:scope,text,includeRemoved,...filter}=q;
@@ -147,7 +197,7 @@ export default function installSearchWorkspace(installWorkspace) {
         const rows=groups.filter(g=>(!scope||scope===g.peer) && (!g.removed||includeRemoved)).flatMap(g=>
           index[g.peer].filter(row=>text.split(' ').every(word=>(filter.filenameOnly?row.name??'':
             [row.name,row.caption,row.title].join(' ')).includes(word))).map(row=>({...row,name:row.name??'未命名资源',
-            sourceTitle:g.dialog.title,removed:g.removed}))).sort((a,b)=>filter.sort==='oldest'?a.date-b.date:b.date-a.date);
+            sourceTitle:g.dialog.title,removed:g.removed,previewAllowed:!g.removed,downloadBlocked:'请定位到原群核验后下载'}))).sort((a,b)=>filter.sort==='oldest'?a.date-b.date:b.date-a.date);
         const n=rows.length, number=probe.searches.push(q);
         trace.push(`query${number}:${scope??'*'}:${filter.sort}:${filter.filenameOnly?'name':'text'}:removed=${includeRemoved}`);
         if (number===1) await gate.promise;
@@ -204,7 +254,7 @@ export async function exerciseSearchWorkspace() {
   const pane=()=>find('main.desk-pane');
   const active=peer=>group(peer)?.closest('.tracked-entry').dataset.active==='true' &&
     find('.work-header h1')?.textContent===group(peer).title;
-  const synced=()=>find('.links .preview-tools [role=status]')?.textContent.includes('已同步');
+  const synced=()=>!!find('.links .feed-sync time')&&!find('.links .feed-sync button').disabled;
   const setting=(category,sort='newest',filenameOnly=false)=>({category,sort,filenameOnly,alwaysMedia:false});
   async function open(peer) {
     const reads=p.reads[peer]??0;
@@ -212,6 +262,8 @@ export async function exerciseSearchWorkspace() {
     p.phase='browse'; p.opening=peer; click(group(peer),'open:'+peer);
     await wait(()=>!p.opening && active(peer) && p.reads[peer]>reads && synced() &&
       control('群内资源分类') && slots().every(el=>JSON.parse(el.dataset.key)[0]===peer),`opened:${peer}`);
+    const expectedHeads=mode==='W6'&&p.visits.length>=3?p.visits.length-1:p.visits.length;
+    await wait(()=>p.heads>=expectedHeads,'current head verification');
     if(mode==='W6'&&p.visits.length===3)check(p.heads===2,'short-check-not-shared');
     else if(mode==='W6'&&p.visits.length===4)check(p.heads===3,'restored-reused-stale-check');
     else check(p.heads===p.visits.length,'missing-head');
@@ -229,7 +281,13 @@ export async function exerciseSearchWorkspace() {
       violations.push(`category:${value}:expected=${expected}:got=${result}`);
   }
   async function search() {
-    const input=find('.group-column input[aria-label="搜索资源"]');
+    const nav=all('.desk-rail .nav-item');
+    check(nav.slice(0,3).map(el=>el.ariaLabel).join()==='工作台,搜索,下载中心'&&!find('.group-column input[type=search]')&&!!control('筛选群组'),'separate search entry');
+    p.phase='search';
+    nav[0].focus();nav[0].dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true,cancelable:true}));
+    await wait(()=>nav[1].ariaCurrent==='page'&&find('.search-page .ms-empty'),'keyboard search');
+    const input=find('.search-page input[type=search]');
+    check(document.activeElement===nav[1]&&pane().dataset.view==='search'&&!find('.group-column').checkVisibility()&&!find('.group-feed')&&!find('#queue-title').checkVisibility(),'standalone search');
     const expected=(peer,sort='newest',only=false,removed=false)=>{
       p.expected={...setting(peer?'media':'all',sort,only),peer,text:'blue lake',includeRemoved:removed};
     };
@@ -240,14 +298,17 @@ export async function exerciseSearchWorkspace() {
       trace.push({label,actual,status});
       check(status.includes(`本地命中 ${order.length} 项`) && status.includes('总量统计中') && status.includes('尚未收全') && !status.includes('%'),label+':coverage');
       check(actual.join('|')===order.map(([letter,num])=>`Fixture_${letter} · 定位原群/#${num}`).join('|'),label+':order');
-      check(!find('.resource-search .candidate-check,.resource-search .candidate-play,.resource-search .cg-sel-go'),label+':local-only');
+      check(!find('.resource-search .candidate-check,.resource-search .cg-sel-go')&&all('.resource-search .candidate-play').length===order.filter(([peer])=>peer!=='C').length,label+':preview-without-download');
     };
     const toggle=label=>click(all('.rs-tools label').find(el=>el.textContent===label)?.querySelector('input'),label);
     const a=['A',84], b=['B',42], c=['C',25];
-    p.phase='search'; expected();
-    check(input?.checkVisibility()&&!input.disabled,'rail-input');
+    expected();
+    check(input?.checkVisibility()&&!input.disabled,'search-input');
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,'blue lake');
     input.dispatchEvent(new Event('input',{bubbles:true}));
+    await wait(()=>find('.ms-mode button'),'message search default');
+    check(find('.ms-mode button').ariaPressed==='true','message search selected');
+    click(all('.ms-mode button').find(b=>b.textContent==='按资源'),'legacy resource view');
     await wait(()=>p.searches.length===1,'first pending');
     check(control('搜索范围').value==='all' && control('资源排序').value==='newest' && !slots().length,'default-scope');
     p.savePeer=null; p.saving=setting('all','oldest'); expected(undefined,'oldest');
@@ -267,19 +328,32 @@ export async function exerciseSearchWorkspace() {
     expected(undefined,'newest'); p.saving=setting('all'); toggle('仅文件名'); await result([a,b],'before-origin');
     const slot=slots()[1];
     find('.cg-face',slot).dispatchEvent(new MouseEvent('mouseover',{bubbles:true}));
-    await delay(1000); click(find('.candidate-open',slot),'undownloaded');
-    await wait(()=>find('.cg-alert')?.textContent.includes('尚未下载'),'offline-open');
-    check(p.searches.length===9 && p.ipc.search.idle_dispatch===1 && p.ipc.search.preview_cache>0,'search-ipc');
+    await delay(1000);check(!p.ipc.search.preview_video&&!find('.fp-btn-close'),'hover-passive');
+    p.intent=true;click(find('.candidate-open',slot),'undownloaded');
+    await wait(()=>p.played===1&&find('.fp-btn-close'),'online-open');
+    check(!p.ipc.search.enqueue_group&&input.isConnected&&nav[1].ariaCurrent==='page','no-download-or-navigation');
+    click(find('.fp-btn-close'),'close-player');await wait(()=>!find('.fp-btn-close'),'player-closed');
+    check(p.searches.length===9 && p.ipc.search.idle_dispatch===1 && p.ipc.search.preview_cache>0 && p.ipc.search.media_covers>0,'search-ipc');
     const origin=find('.cg-origin',slot), rect=origin.getBoundingClientRect();
     check(origin.contains(document.elementFromPoint(rect.x+rect.width/2,rect.y+rect.height/2)),'origin-obstructed');
     p.opening=B; click(origin,'card-origin');
-    const located=()=>control('已定位资源');
+    const located=()=>find('.group-feed .candidate-slot[data-located=true]');
     await wait(()=>p.phase==='located' && active(B) && located()?.checkVisibility() && synced(),'located');
-    const match=all('.candidate-slot',located());
-    trace.push({located:find('h3',located()).textContent,keys:match.map(el=>el.dataset.key)});
-    check(!input.value && !find('.resource-search') && find('h3',located()).textContent==='Fixture_B · #42' &&
+    const match=all('.candidate-slot[data-located=true]');
+    trace.push({located:match.map(el=>el.dataset.message),count:slots().length});
+    check(!input.isConnected && nav[0].ariaCurrent==='page' && !find('.resource-search') && !control('已定位资源') &&
       match.length===1 && id(match[0])==='#42' && JSON.parse(match[0].dataset.key).slice(0,3).join(',')===`${B},42,document:212042` &&
       find('.cg-title',match[0]).textContent==='lake and blue' && p.visits.join(',')===`${A},${B}`,'exact-origin');
+    const center=el=>{const box=el.getBoundingClientRect();return box.top+box.height/2};
+    check(Math.abs(center(match[0])-center(pane()))<3&&match[0].contains(document.activeElement)&&getComputedStyle(find('.candidate',match[0])).outlineWidth==='3px','center-focus-highlight');
+    check(slots()[60]===match[0]&&slots().length>=120&&!p.writes.some(([peer])=>peer===B),'real context, unchanged saved preferences');
+    await wait(()=>!located(),'highlight-cleared');
+    pane().scrollTop=220;await delay(50);
+    await wait(()=>trace.includes('page:60')&&slots()[120]===match[0],'newer-history');
+    check(pane().scrollTop>500,'prepend retains viewport');
+    pane().scrollTop=pane().scrollHeight;await wait(()=>trace.includes('page:240')&&slots().at(-1).dataset.message==='1','older-history');
+    check(new Set(slots().map(s=>s.dataset.message)).size===slots().length&&slots().includes(match[0])&&!located(),'unique continuous history, no repeated highlight');
+    click(find('.feed-top'),'latest');await wait(()=>slots()[0]?.dataset.message==='360'&&pane().scrollTop===0,'return to head');
   }
   function position() {
     const top=pane().getBoundingClientRect().top;

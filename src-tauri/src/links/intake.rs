@@ -128,7 +128,7 @@ fn resource(row: &mut Value, edited: Option<i32>) -> Result<Resource> {
     })
 }
 
-/// Authoritative bounds come from scanned messages, including non-media and protected
+/// Authoritative bounds come from scanned messages, including non-media and expiring
 /// items. A filtered or transport-empty page must never bridge a history gap.
 pub(crate) fn scanned_page(
     ticket: Ticket,
@@ -157,7 +157,7 @@ pub(crate) fn scanned_page(
         })
     });
     // Candidate validates peer and strictly descending IDs, but filters out
-    // protected and non-media messages. Never zip raw items with output rows.
+    // expiring and non-media messages. Never zip raw items with output rows.
     let edits: HashMap<_, _> = items
         .iter()
         .filter(|m| !m["edit_date"].is_null())
@@ -227,12 +227,11 @@ pub(super) fn review_history(
             }
             Some("unknown") => Observation::Unavailable(Remote::Unknown),
             Some("present") if msg["id"] == key.message && msg["chat"]["id"] == peer => {
-                if msg["protected"] == true || msg["chat"]["protected"] == true {
-                    Observation::Unavailable(Remote::Denied)
-                } else if let Ok(mut row) = Filter::browsing().select(msg) {
-                    Observation::Media(resource(&mut row, edit_date(msg)?)?, row)
-                } else {
-                    Observation::Unavailable(Remote::Unknown)
+                match Filter::browsing().select(msg) {
+                    Ok(mut row) => Observation::Media(resource(&mut row, edit_date(msg)?)?, row),
+                    Err(super::EXPIRY_UNKNOWN) => return Err(super::EXPIRY_UNKNOWN),
+                    Err(_) if msg["expiring"] == true => Observation::Unavailable(Remote::Denied),
+                    Err(_) => Observation::Unavailable(Remote::Unknown),
                 }
             }
             _ => return Err("复核消息不匹配"),

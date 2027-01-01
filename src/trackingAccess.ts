@@ -20,7 +20,7 @@ export function checkTracking(account:string,generation:number,row:Tracked,proxy
 export function accessReason(row:AccessRow){
  if(row.accessStatus==='cooling')return '平台等待中';
  if(row.accessStatus==='unavailable')return '暂时无法核验';
- if(row.permission==='restricted')return '群组限制保存';
+ if(row.permission==='restricted')return '需要重新核验访问权限';
  if(row.permission==='lost')return '已失去访问权限';
  return row.permission==='allowed'?'':'权限待核验';
 }

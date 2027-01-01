@@ -28,6 +28,8 @@ function send(method, params = {}) {
 }
 try {
   vite = await viteServer({configFile: false, envFile: false, cacheDir: join(work, 'cache'),
+    resolve: {dedupe:['react','react-dom']},
+    optimizeDeps: {include:['react','react-dom/client','react/jsx-runtime','react/jsx-dev-runtime','@tauri-apps/api/core','@tauri-apps/api/event']},
     plugins: [{name: 'playback-signal', transformIndexHtml(html) {
       return html.replace('/src/main.tsx', '/scripts/playback-signal-fixture.mjs');
     }}],
@@ -57,7 +59,7 @@ try {
     const {id, method, params, ...message} = JSON.parse(data);
     if (id) { pending.get(id)?.(message); pending.delete(id); return; }
     if (method === 'Page.loadEventFired') loaded = true;
-    if (method === 'Runtime.exceptionThrown') errors.push('page-exception');
+    if (method === 'Runtime.exceptionThrown') errors.push(params.exceptionDetails.exception?.description?.split('\n').slice(0,4).join(' ')??'page-exception');
     if (method === 'Fetch.requestPaused') {
       const {requestId, request} = params;
       const local = new URL(request.url).origin === origin;

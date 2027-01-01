@@ -79,7 +79,7 @@ async function exercise(React,createRoot,PreviewSettings,trace){
  render('a','');await tick();check(!calls.length,'missing context invoked');
  render();await wait(()=>$('table'),'initial');
  check(calls.length===1&&calls[0].cmd==='preview_usage'&&JSON.stringify(calls[0].args)==='{"account":"a","root":"D:/fixture"}','initial IPC');
- check(button('预览清理').disabled&&!button('确认清理')&&text().includes('不自动清理')&&text().includes('43'),'passive mount');
+ check(button('预览清理').disabled&&!button('确认清理')&&text().includes('磁盘缓存默认不限容量、不过期')&&text().includes('43'),'passive mount');
  check(all('label').map(el=>el.textContent).join()==='图片预览,视频封面'&&all('input[type=checkbox]').length===2,'only preview categories selectable');
  check(text().includes('资源索引（只读）')&&text().includes('播放缓存（只读）')&&text().includes('查重索引（只读）')&&
   text().includes('仅图片预览和视频封面可勾选清理')&&text().includes('播放缓存、资源索引、查重索引和下载文件均不清理、不迁移'),'read-only playback and indexes');
