@@ -336,7 +336,13 @@ mod tests {
 
     fn setup() -> (tempfile::TempDir, Store, String) {
         let tmp = tempfile::tempdir().unwrap();
-        let directory = tmp.path().to_str().unwrap().to_string();
+        let directory = tmp
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
         let db = Store::open(&tmp.path().join("tasks.db")).unwrap();
         db.register(1, "a".repeat(64)).unwrap();
         (tmp, db, directory)

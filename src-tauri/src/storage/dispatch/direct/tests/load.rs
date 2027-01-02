@@ -71,7 +71,15 @@ fn two_p5_lanes_share_one_fixed_link() {
                 assert_eq!(shared.lock().unwrap().level, 0);
             }
             let before = sums;
-            while at.elapsed() < Duration::from_millis(400) {
+            // Recovery needs six fast samples (three paired transfers). At
+            // 64 KiB/s each pair incurs 17 KiB of debt, plus scheduling time.
+            // Keep the fault window short and observe sustained recovery.
+            let window = if mode == Mode::Auto && bin == 2 {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_millis(400)
+            };
+            while at.elapsed() < window {
                 let Some(mut a) = p5(&shared, -1, Work::IdleCover(1)) else {
                     sleep(Duration::from_millis(2));
                     continue;

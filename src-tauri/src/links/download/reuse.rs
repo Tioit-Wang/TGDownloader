@@ -7,7 +7,6 @@ mod tests;
 
 // Only use a local receipt after the current message has passed validate_source.
 pub(super) fn find(db: &Store, root: &Path, job: &Job, start: Instant) -> Result<Option<Value>> {
-    let canonical_root = root.canonicalize().map_err(|_| "下载目录不可用")?;
     let target = job.clone();
     let candidates = db
         .call(move |db| {
@@ -16,9 +15,7 @@ pub(super) fn find(db: &Store, root: &Path, job: &Job, start: Instant) -> Result
         })
         .map_err(|_| "查询媒体回执失败")?;
     for candidate in candidates {
-        if Path::new(&candidate.root).canonicalize().ok().as_ref() != Some(&canonical_root)
-            || candidate.open().is_err()
-        {
+        if root.to_str() != Some(&candidate.root) || candidate.open().is_err() {
             continue;
         }
         return Ok(Some(json!({

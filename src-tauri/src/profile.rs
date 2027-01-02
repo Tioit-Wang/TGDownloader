@@ -9,6 +9,7 @@ use std::{
     num::NonZeroU64,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::Arc,
 };
 
 #[cfg(windows)]
@@ -119,11 +120,21 @@ fn is_cache(name: &str) -> bool {
         && nonce.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+// A fork can keep the same open file description alive until exec, even with
+// CLOEXEC. Unlock explicitly when the last profile (including login stages) drops.
+struct ProfileLease(File);
+
+impl Drop for ProfileLease {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 pub struct Profile {
     home: PathBuf,
     tuning: Tuning,
-    reserve: Option<std::sync::Arc<crate::storage::volume::live::Policy>>,
-    _lease: File,
+    reserve: Option<Arc<crate::storage::volume::live::Policy>>,
+    lease: Arc<ProfileLease>,
 }
 
 impl Profile {
@@ -180,13 +191,14 @@ impl Profile {
         check_private(&lease.metadata()?)?;
         check_file(&lock)?;
         lease.try_lock().map_err(io::Error::from)?;
+        let lease = Arc::new(ProfileLease(lease));
         let home = base.join(slot.to_string());
         directory(&home)?;
         let profile = Self {
             home,
             tuning: Tuning::default(),
             reserve: None,
-            _lease: lease,
+            lease,
         };
         profile.validate()?;
         Ok(profile)
@@ -264,7 +276,7 @@ impl Profile {
             home,
             tuning: self.tuning,
             reserve: None,
-            _lease: self._lease.try_clone()?,
+            lease: Arc::clone(&self.lease),
         };
         stage.validate()?;
         Ok(stage)
@@ -601,6 +613,23 @@ impl Tuning {
         Ok(Self { connections, bps })
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn active_lock_follows_profiles_not_inherited_descriptors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let acquire = || Profile::acquire(tmp.path(), NonZeroU64::MIN);
+    let profile = acquire().unwrap();
+    // dup shares the open file description just like a descriptor across fork.
+    let inherited = profile.lease.0.try_clone().unwrap();
+    let stage = profile.login_stage(&"a".repeat(32), true).unwrap();
+    drop(profile);
+    assert!(matches!(acquire(), Err(e) if e.kind() == ErrorKind::WouldBlock));
+    drop(stage);
+    let _next = acquire().unwrap();
+    drop(inherited);
+}
+
 #[test]
 fn tuning_bounds_and_defaults() {
     assert_eq!(Tuning::new(4, 10_000_000), Ok(Tuning::default()));

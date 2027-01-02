@@ -117,21 +117,29 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-      - name: Test and link the desktop app with embedded assets
+      - name: Install frontend dependencies and prepare browser for playback tests
         run: |
           npm ci
-          npm run build
-          cargo test --locked --lib --test isolation --test queue_crash
           if [[ "$RUNNER_OS" == Windows ]]; then
             browser='/c/Program Files/Google/Chrome/Application/chrome.exe'
             [[ -x "$browser" ]] || browser='/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'
-            test -x "$browser"
           else
             if [[ "$RUNNER_OS" == Linux ]]; then npx playwright install-deps chromium; fi
             npx playwright install chromium
             browser=$(node -e "process.stdout.write(require('playwright').chromium.executablePath())")
           fi
+          test -x "$browser"
+          if [[ "$RUNNER_OS" == Windows ]]; then browser=$(cygpath -m "$browser"); fi
+          node -e "require('node:fs').accessSync(process.argv[1], require('node:fs').constants.X_OK)" "$browser"
           echo "T1D_CHROME=$browser" >> "$GITHUB_ENV"
+      - name: Test and link the desktop app with embedded assets
+        run: |
+          npm run build
+          # Runner temp paths may contain aliases (e.g. /var on macOS or 8.3 names
+          # on Windows). Use the physical directory for path-bound receipt fixtures.
+          test_tmp=$(node -e "process.stdout.write(require('node:fs').realpathSync.native(process.env.RUNNER_TEMP))")
+          export TMPDIR="$test_tmp" TEMP="$test_tmp" TMP="$test_tmp"
+          cargo test --locked --lib --test isolation --test queue_crash
           cargo test --locked --features custom-protocol --bin tg-downloader
           cargo build --locked --features custom-protocol --bin tg-downloader
       - name: Build pinned engine and probe isolated storage and IPC
