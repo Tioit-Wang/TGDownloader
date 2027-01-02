@@ -122,6 +122,16 @@ jobs:
           npm ci
           npm run build
           cargo test --locked --lib --test isolation --test queue_crash
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            browser='/c/Program Files/Google/Chrome/Application/chrome.exe'
+            [[ -x "$browser" ]] || browser='/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'
+            test -x "$browser"
+          else
+            if [[ "$RUNNER_OS" == Linux ]]; then npx playwright install-deps chromium; fi
+            npx playwright install chromium
+            browser=$(node -e "process.stdout.write(require('playwright').chromium.executablePath())")
+          fi
+          echo "T1D_CHROME=$browser" >> "$GITHUB_ENV"
           cargo test --locked --features custom-protocol --bin tg-downloader
           cargo build --locked --features custom-protocol --bin tg-downloader
       - name: Build pinned engine and probe isolated storage and IPC

@@ -69,7 +69,7 @@ async function decodeLease({id,bytes}) {
 }
 const plan=process.argv[2]==='--plan-f'?JSON.parse(readFileSync(process.argv[3],'utf8')):null;
 const scratch=process.env.PI_SCRATCH_DIR;
-const browser=['C:/Program Files/Google/Chrome/Application/chrome.exe','C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'].find(existsSync);
+  const browser=[process.env.T1D_CHROME,'C:/Program Files/Google/Chrome/Application/chrome.exe','C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'].filter(Boolean).find(existsSync);
 assert(scratch && browser,'PI_SCRATCH_DIR and local Chromium required');
 const dir=mkdtempSync(join(scratch,'versions-'));
 try {
@@ -84,7 +84,7 @@ try {
     writeFileSync(html,readFileSync(html,'utf8').replace('<main></main>',()=>`<main></main><script>window.planF=${input}</script>`));
   }
   const res=spawnSync(browser,['--headless','--disable-background-networking','--disable-sync','--no-first-run','--disable-extensions','--disable-gpu','--host-resolver-rules=MAP * ~NOTFOUND',`--user-data-dir=${join(dir,'browser')}`,'--dump-dom',pathToFileURL(html).href],{encoding:'utf8',timeout:30000,maxBuffer:8000000});
-  assert.equal(res.status,0);
+  assert.equal(res.status,0,`browser failed: ${res.error?.message ?? res.signal ?? res.status}; ${res.stderr?.slice(-1000)}`);
   const results=[...res.stdout.matchAll(/<output>([a-z0-9 ]+)<\/output>/g)];
   for(const [,name] of results)console.log('UI_ASSERT '+name);
   assert.equal(results.length,plan?9:6,res.stdout.replace(/<script>[\s\S]*?<\/script>/g,'').slice(-400));

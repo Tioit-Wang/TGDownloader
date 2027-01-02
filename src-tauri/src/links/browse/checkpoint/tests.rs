@@ -39,8 +39,8 @@ struct Fixture {
 impl Fixture {
     fn new(block: u64, size: u64) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join("Movie.MP4");
-        let stable = dir.path().canonicalize().unwrap().join("Movie.MP4");
+        let dest = dir.path().canonicalize().unwrap().join("Movie.MP4");
+        let stable = dest.clone();
         let row = row(size);
         let (key, _) = identity(&stable, 7, &row).unwrap();
         let [data, hashes] = names(&key, size, block).map(|name| dest.with_file_name(name));
