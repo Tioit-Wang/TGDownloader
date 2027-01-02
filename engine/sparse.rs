@@ -296,8 +296,7 @@ impl DownloadWindow {
         guards
     }
 
-    // A background transfer may be rate-limited for tens of seconds. Give it
-    // a short chance to publish, then recheck memory/disk before an urgent read.
+    // Pacing happens before claim. A timed-out waiter must never fetch unlocked.
     pub async fn claim_preview(
         &self,
         media: Media,
@@ -305,7 +304,7 @@ impl DownloadWindow {
         len: usize,
     ) -> Vec<tokio::sync::MutexGuard<'_, ()>> {
         tokio::time::timeout(
-            std::time::Duration::from_millis(750),
+            std::time::Duration::from_secs(8),
             self.claim(media, offset, len),
         )
         .await
@@ -411,9 +410,28 @@ mod tests {
                 .await
                 .is_empty()
         );
-        assert_eq!(started.elapsed(), std::time::Duration::from_millis(750));
+        assert_eq!(started.elapsed(), std::time::Duration::from_secs(8));
         drop(download);
         assert_eq!(window.claim_preview(media, 0, PART as usize).await.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_inflight_download_is_not_fetched_twice() {
+        let window = DownloadWindow::default();
+        let media = sample(PART);
+        let n = PART as usize;
+        let ((), data) = tokio::join!(biased;
+            async {
+                let _lock = window.claim(media, 0, n).await;
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                window.publish(media, 0, &vec![5; n]);
+            },
+            async {
+                let _lock = window.claim_preview(media, 0, n).await;
+                window.get(media, 0).expect("preview would repeat the network read")
+            }
+        );
+        assert_eq!(data, vec![5; n]);
     }
 
     #[tokio::test]

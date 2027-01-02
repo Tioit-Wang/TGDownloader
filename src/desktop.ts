@@ -1,3 +1,4 @@
+import type {PlaybackCoverage} from './PlaybackCoverage';
 import {Channel, convertFileSrc, invoke, isTauri} from '@tauri-apps/api/core';
 import {cadenceHead} from './cadenceBridge';
 import {downloadQuality} from './quality';
@@ -156,6 +157,7 @@ export const desktop = {
   enqueueGroup: (args:Filter & {group:string;root:string;proxy:string},rows:Row[]) => invoke<number>('enqueue_group',{...args,choices:rows.map(({message_id,media_id,size})=>({message_id,media_id,size}))}),
   covers,previewFrame,
   stream: (proxy:string,row?:Row,close?:number,part?:(sample:[number,number])=>void) => invoke<number>('preview_video',{proxy,peer:row?.peer,message:row?.message_id,media:row?.media_id,close,tuning:close===undefined?previewTuning():undefined,meter:stream(part??(()=>{}))}),
+  playbackCoverage: (id:number) => invoke<PlaybackCoverage | null>('playback_coverage',{id}),
   embeddedVideo: () => isTauri() && navigator.userAgent.includes('Windows') && !!window.tgdMpv,
   testProxy: (proxy:string) => invoke<number>('test_proxy',{proxy}),
   async startup() {

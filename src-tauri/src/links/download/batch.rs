@@ -3,7 +3,10 @@ use crate::storage::queue::{Backoff, Job};
 use crate::storage::speed::MAX_FILES;
 
 fn gates() -> (bool, bool) {
-    (crate::links::cadence::running() && !manual_pending(), crate::links::cadence::subscription_allowed())
+    (
+        crate::links::cadence::running() && !manual_pending(),
+        crate::links::cadence::subscription_allowed(),
+    )
 }
 
 pub(super) struct Batch<'a> {
@@ -53,17 +56,43 @@ fn album_link_starts_automatically_and_verifies_both_files() {
     let plan = Plan::new(1, root.clone(), String::new(), &preview).unwrap();
     let items = plan.select(Some(vec![0, 1])).unwrap();
     assert_eq!(db.enqueue(1, dir.clone(), items).unwrap(), 2);
-    assert!(automatic::pending(&db, 1, dir.clone(), false).unwrap().is_some());
+    assert!(
+        automatic::pending(&db, 1, dir.clone(), false)
+            .unwrap()
+            .is_some()
+    );
     for row in db.queue_rows(1, dir.clone()).unwrap() {
         // The mock engine returns the SHA-256 of each three-byte fixture.
-        std::fs::write(root.join(row["path"].as_str().unwrap()), row["message"].to_string().repeat(3)).unwrap();
+        std::fs::write(
+            root.join(row["path"].as_str().unwrap()),
+            row["message"].to_string().repeat(3),
+        )
+        .unwrap();
     }
     let events = Channel::new(|_| Ok(()));
-    let batch = Batch { db: &db, root: &root, data: &data, user: 1, events: &events };
-    let result = batch.run_scoped(&mut worker, 2, disk::test_guard, true, || (true, false)).unwrap().unwrap();
+    let batch = Batch {
+        db: &db,
+        root: &root,
+        data: &data,
+        user: 1,
+        events: &events,
+    };
+    let result = batch
+        .run_scoped(&mut worker, 2, disk::test_guard, true, || (true, false))
+        .unwrap()
+        .unwrap();
     assert_eq!(result.completed, 2, "{:?}", result.error);
-    assert!(automatic::pending(&db, 1, dir.clone(), false).unwrap().is_none());
-    assert!(db.queue_rows(1, dir).unwrap().iter().all(|r| r["state"] == "completed"));
+    assert!(
+        automatic::pending(&db, 1, dir.clone(), false)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        db.queue_rows(1, dir)
+            .unwrap()
+            .iter()
+            .all(|r| r["state"] == "completed")
+    );
 }
 
 #[cfg(test)]
@@ -94,7 +123,11 @@ fn batch_parallel_receipts_network_and_quota() {
         let dir = root.to_str().unwrap().to_string();
         db.enqueue(1, dir.clone(), rows).unwrap();
         for row in db.queue_rows(1, dir.clone()).unwrap() {
-            std::fs::write(root.join(row["path"].as_str().unwrap()),row["message"].to_string().repeat(3)).unwrap();
+            std::fs::write(
+                root.join(row["path"].as_str().unwrap()),
+                row["message"].to_string().repeat(3),
+            )
+            .unwrap();
         }
         if mode == "batchRetry" {
             db.call(|db| {
@@ -209,9 +242,12 @@ impl<'a> Batch<'a> {
         self.run_scoped(worker, files, disk::Guard::new, true, gates)
     }
     fn run_scoped(
-        &self, worker: &mut Worker, files: usize,
+        &self,
+        worker: &mut Worker,
+        files: usize,
         guard_for: impl Fn(&'a Store, &'a Path, &'a Path, &Value) -> Result<disk::Guard<'a>>,
-        automatic: bool, policy: impl Fn() -> (bool, bool),
+        automatic: bool,
+        policy: impl Fn() -> (bool, bool),
     ) -> Result<Option<Outcome>> {
         if !(1..=MAX_FILES).contains(&files) {
             return Err("并发文件数无效");
@@ -227,7 +263,9 @@ impl<'a> Batch<'a> {
         let start = Instant::now();
         for i in 0..files {
             let (background, subscriptions) = policy();
-            if automatic && !background { break; }
+            if automatic && !background {
+                break;
+            }
             let Some(job) = db
                 .claim_permitted(self.user, dir.into(), automatic, subscriptions)
                 .map_err(|_| "读取任务失败")?
@@ -243,20 +281,30 @@ impl<'a> Batch<'a> {
                 if !db.active(&job).map_err(|_| "下载服务不可用")? {
                     return Err("任务已停止");
                 }
-                if let Some(receipt) = db.verified_delivery(&job).map_err(|_| "读取交付凭证失败")? {
+                if let Some(receipt) = db.verified_delivery(&job).map_err(|_| "读取交付凭证失败")?
+                {
                     let proof = json!({"bytes":receipt["bytes"],"reused_bytes":receipt["reused"],"sha256":receipt["sha256"]});
                     let (file, _) = verify(self.root, &job.row, &proof)?;
-                    if receipt["file"] != file || receipt["at"] != job.id || receipt["owns_file"] != true {
+                    if receipt["file"] != file
+                        || receipt["at"] != job.id
+                        || receipt["owns_file"] != true
+                    {
                         return Err("交付凭证与任务不符");
                     }
                     return Ok(Some(receipt));
                 }
-                if let Some(token) = db.delivery_token(&job, None).map_err(|_| "读取交付凭证失败")? {
+                if let Some(token) = db
+                    .delivery_token(&job, None)
+                    .map_err(|_| "读取交付凭证失败")?
+                {
                     if let Some(proof) = multiplex::published(worker, &job.row, &token)? {
                         let (file, digest) = verify(self.root, &job.row, &proof)?;
                         let receipt = json!({"owns_file":true,"at":job.id,"file":file,"sha256":digest,
                             "reused":0,"bytes":proof["bytes"],"total":proof["bytes"],"ms":start.elapsed().as_millis() as u64});
-                        if !db.recover_delivery(&job, &receipt).map_err(|_| "恢复交付凭证失败")? {
+                        if !db
+                            .recover_delivery(&job, &receipt)
+                            .map_err(|_| "恢复交付凭证失败")?
+                        {
                             return Err("交付凭证与任务不符");
                         }
                         return Ok(Some(receipt));
@@ -298,7 +346,8 @@ impl<'a> Batch<'a> {
                     .map_err(|_| "窗口已关闭")?;
                 let key = db.reserve(job).map_err(|_| "额度预留失败")??;
                 let Ok(Some(token)) = db.delivery_token(job, Some(key)) else {
-                    db.settle(self.user, key, size as i64).map_err(|_| "释放预留失败")?;
+                    db.settle(self.user, key, size as i64)
+                        .map_err(|_| "释放预留失败")?;
                     return Err("无法绑定交付凭证");
                 };
                 let mut request = job.row.clone();
@@ -332,7 +381,10 @@ impl<'a> Batch<'a> {
                     let (background, subscriptions) = policy();
                     let yield_slot = automatic && !background;
                     let paused = jobs[i].row["subscription"] == true && !subscriptions;
-                    if yield_slot || paused || !db.start_transfer(&jobs[i]).map_err(|_| "下载服务不可用")? {
+                    if yield_slot
+                        || paused
+                        || !db.start_transfer(&jobs[i]).map_err(|_| "下载服务不可用")?
+                    {
                         db.defer(&jobs[i]).map_err(|_| "退回未派发任务失败")?;
                         return Err("任务已停止");
                     }
@@ -379,7 +431,12 @@ impl<'a> Batch<'a> {
             let i = sending[k];
             let job = &jobs[i];
             if !submitted[k] {
-                db.settle(self.user,reserved[k],job.row["size"].as_i64().ok_or("大小未知")?).map_err(|_|"释放预留失败")?;
+                db.settle(
+                    self.user,
+                    reserved[k],
+                    job.row["size"].as_i64().ok_or("大小未知")?,
+                )
+                .map_err(|_| "释放预留失败")?;
             }
             results[i]=reply.map_err(|e|guards[k].failure(e)).and_then(|reply|{
                 let (file,digest)=verify(self.root,&job.row,&reply).map_err(|e|guards[k].failure(e))?;
@@ -429,10 +486,14 @@ impl<'a> Batch<'a> {
                     // Keep dispatching independent volumes; paused rows cannot be reclaimed.
                 }
                 Err(reason) => {
-                    let stop = if matches!(reason, remote::DENIED | EXPIRY_UNKNOWN | "资源访问待核验" | "消息已删除或不可见") || reason.contains("无权限") || (job.row["subscription"] == true && reason.contains("禁止保存")) {
-                        Stop::Paused(reason.into())
-                    } else if reason.contains("禁止保存") || reason == remote::DELETED
+                    let stop = if matches!(
+                        reason,
+                        remote::DENIED | EXPIRY_UNKNOWN | "资源访问待核验" | "消息已删除或不可见"
+                    ) || reason.contains("无权限")
+                        || (job.row["subscription"] == true && reason.contains("禁止保存"))
                     {
+                        Stop::Paused(reason.into())
+                    } else if reason.contains("禁止保存") || reason == remote::DELETED {
                         Stop::Skipped(reason.into())
                     } else if disk::pause(reason)
                         || reason.contains("额度")
@@ -465,7 +526,9 @@ impl<'a> Batch<'a> {
     ) -> Result<bool> {
         // Once published, keep the delivered path even when a matching digest
         // appears concurrently. Only explicit, confirmed cleanup may unlink it.
-        if let Some(fields) = receipt.as_object_mut() { fields.remove("cleanup"); }
+        if let Some(fields) = receipt.as_object_mut() {
+            fields.remove("cleanup");
+        }
         if !self
             .db
             .complete_job(job.clone(), receipt.clone())
@@ -476,7 +539,9 @@ impl<'a> Batch<'a> {
         record_event(self.data, Action::Completed);
         // Never expose the internal reuse fence to the webview. Index failure
         // does not roll back a completed transfer: P5 revisits missing entries.
-        if let Some(fields) = receipt.as_object_mut() { fields.remove("sharing_generation"); }
+        if let Some(fields) = receipt.as_object_mut() {
+            fields.remove("sharing_generation");
+        }
         if let Some(root) = self.root.to_str() {
             let _ = self.db.index_completed(job.account, root, job.id);
         }
@@ -503,7 +568,11 @@ fn volume_batch_warning_pause_before_send_then_recover() {
     }).collect();
     db.enqueue(1, dir.into(), rows).unwrap();
     for row in db.queue_rows(1, dir.to_owned()).unwrap() {
-        std::fs::write(root.join(row["path"].as_str().unwrap()),row["message"].to_string().repeat(3)).unwrap();
+        std::fs::write(
+            root.join(row["path"].as_str().unwrap()),
+            row["message"].to_string().repeat(3),
+        )
+        .unwrap();
     }
     let notices = Arc::new(Mutex::new(Vec::new()));
     let sink = notices.clone();
@@ -542,7 +611,7 @@ fn volume_batch_warning_pause_before_send_then_recover() {
     assert!(db.clear_space(candidate, dir.into()).unwrap());
     assert_eq!(
         batch
-            .run_scoped(&mut worker, 2, disk::test_guard, true, || (true,false))
+            .run_scoped(&mut worker, 2, disk::test_guard, true, || (true, false))
             .unwrap()
             .unwrap()
             .completed,

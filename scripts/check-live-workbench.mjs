@@ -8,7 +8,10 @@ import {resolve,dirname} from 'node:path';
 import {promisify} from 'node:util';
 import {setTimeout as delay} from 'node:timers/promises';
 const run=promisify(execFile);
-const exe=resolve(process.argv.includes('--search-build')?'target/message-search-v1/debug/tg-downloader.exe':'target/debug/tg-downloader.exe');
+const playback=process.argv.includes('--queue-playback');
+const baseline=process.argv.includes('--baseline');
+if(baseline&&!playback)throw Error('Requires --queue-playback');
+const exe=resolve(playback && process.argv.includes('--release')?'target/release/tg-downloader.exe':process.argv.includes('--search-build')?'target/message-search-v1/debug/tg-downloader.exe':'target/debug/tg-downloader.exe');
 const ps=command=>run('powershell.exe',['-NoProfile','-NonInteractive','-Command',command],{windowsHide:true,timeout:15000});
 const localMessages=process.argv.includes('--local-messages');
 const synthetic=process.argv.includes('--synthetic-messages');
@@ -22,17 +25,24 @@ const server=createServer();server.listen(0,'127.0.0.1');await once(server,'list
 const {port}=server.address();await new Promise(ok=>server.close(ok));
 const pipeline=process.argv.includes('--cover-pipeline');
 const bench=process.argv.includes('--cover-bench');
-if([pipeline,localMessages,synthetic,bench,searchProbe].filter(Boolean).length>1)throw Error('Choose one test');
+if([playback,pipeline,localMessages,synthetic,bench,searchProbe].filter(Boolean).length>1)throw Error('Choose one test');
 if(bench&&(!process.env.TGD_COVER_TEST_GROUP?.trim()||!process.env.TGD_COVER_PHOTO_GROUP?.trim()))throw Error('Two authorized fixture groups required');
 const isolated=synthetic?await (await import('./message-search-profile.mjs')).createProfile():null;
 if(isolated)process.env.TGD_PROFILE_DIR=isolated;
 if(pipeline&&!process.env.TGD_COVER_TEST_GROUP?.trim())throw Error('Set TGD_COVER_TEST_GROUP for a uniquely matching group');
-const app=spawn(exe,[],{cwd:dirname(exe),stdio:['ignore','ignore','pipe'],env:{...process.env,...(bench?{TGD_COVER_BENCH:'1'}:{}),...(pipeline||bench||process.argv.includes('--verify-search-covers')?{TGD_MEDIA_TRACE:'1'}:{}),TGD_TEST_EXIT_ON_CLOSE:'1',WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:`--remote-debugging-address=127.0.0.1 --remote-debugging-port=${port}`}});
+const playbackTrace={};
+const playbackEvents=[];
+const app=spawn(exe,[],{cwd:dirname(exe),stdio:['ignore','ignore','pipe'],env:{...process.env,...(bench?{TGD_COVER_BENCH:'1'}:{}),...(playback||pipeline||bench||process.argv.includes('--verify-search-covers')?{TGD_MEDIA_TRACE:'1'}:{}),TGD_TEST_EXIT_ON_CLOSE:'1',WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:`--remote-debugging-address=127.0.0.1 --remote-debugging-port=${port}`}});
 let limited=false;
 const startup=Date.now();
 {
  createInterface({input:app.stderr}).on('line',line=>{
   if(/panicked at|failed to run app|error while running tauri|stack overflow/i.test(line))console.log('STARTUP_ERROR',/stack overflow/i.test(line)?'stack':/panicked at/i.test(line)?'panic':'tauri');
+  if(playback){
+   const event=/^media \d+ (checkpoint-hit|checkpoint-miss|range-fetched|part-elapsed|part-network) (\d+) (\d+)$/.exec(line);
+   if(event){const [,key,id,n]=event;(playbackTrace[id]??={})[key]=Number(n);playbackEvents.push([key,Number(id),Number(n)]);if(playbackEvents.length>256)playbackEvents.shift()}
+   return;
+  }
   if(/^media \d+ (engine-(?:failure|stack|panic|terminal)|cover-(?:file|target|verify|joined|prepare|rpc|first|finish|waits|remaining|session|cap|queued|config|window|sample|connect|transfer|retries)|wait-(?:engine|fallback)) \d+ \d+$/.test(line)){
    console.log('TRACE',line);
    if(/ (?:cover-waits|cover-remaining|wait-engine|wait-fallback) [1-9]/.test(line))limited=true;
@@ -61,7 +71,15 @@ async function click(expr,which='left'){
  const point=await until(()=>read(`(()=>{const el=${expr};if(!el||el.disabled||!el.checkVisibility())return;el.scrollIntoView({block:'nearest',behavior:'instant'});const r=el.getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2;return el.contains(document.elementFromPoint(x,y))?{x,y}:null})()`));
  for(const type of ['mousePressed','mouseReleased'])await send('Input.dispatchMouseEvent',{type,button:which,clickCount:1,...point});
 }
-async function key(key,code){for(const type of ['keyDown','keyUp'])await send('Input.dispatchKeyEvent',{type,key,code:key,windowsVirtualKeyCode:code})}
+function safePlayerState(){
+ const v=document.querySelector('video.fp-video'),root=document.querySelector('.fp-root');
+ const time=document.querySelector('.fp-time')?.textContent?.trim()||'';
+ return {root:!!root,video:!!v,ready:v?.readyState??0,paused:v?.paused??true,
+   seeking:v?.seeking??false,mediaError:v?.error?.code??0,
+   timeProgress:time.length>0,loaded:document.querySelectorAll('.fp-seek-loaded').length,
+   downloaded:document.querySelectorAll('.fp-seek-downloaded').length,
+   mpv:!!document.querySelector('.fp-mpv[data-active="true"]')};
+}
 const waitFor=expr=>until(()=>read(`!!(${expr})`));
 const config=q('.od-config[open]'),slider=q('.od-dialog .od-threshold input'),summary=q('.od-dialog .od-summary');
 const option=text=>button(text,'.od-config');
@@ -87,9 +105,12 @@ try{
  read=async expression=>{const r=await send('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true});check(!r.exceptionDetails);return r.result.value};
  await send('Runtime.enable');await send('Page.bringToFront');
  await waitFor(`window.__TAURI_INTERNALS__&&document.readyState==='complete'`);passed(stage);
- stage='signed-in workspace';const nav=q('.desk-rail [aria-label="工作台"]');await until(()=>read(`!!${nav}`),25000);
+ stage='signed-in workspace';const nav=q(playback?'.desk-rail [aria-label="下载中心"]':'.desk-rail [aria-label="工作台"]');await until(()=>read(`!!${nav}`),25000);
  if(!await read(`${nav}.hasAttribute('aria-current')`))await click(nav);passed(stage);
- if(searchProbe){
+ if(playback){
+  await (await import('./live-queue-playback.mjs')).default({read,until,click,q,passed,check,baseline,playbackTrace,playbackEvents,setStage:s=>{stage=s}});
+  stage='no WebView exceptions';check(!errors);passed(stage);
+ }else if(searchProbe){
   await (await import('./live-search-image-probe.mjs')).default({read,until,click,q,passed,check,send,limited:()=>limited,setStage:s=>{stage=s}});
   check(!errors);passed('no WebView exceptions');
  }else if(bench){

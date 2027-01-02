@@ -24,9 +24,9 @@ fn receipts_commit_during_scan_and_thumbnail_generation() {
  json!({"peer":"-10","message_id":id,"media_id":format!("photo:{id}"),"size":3,"path":name})}).collect();
     store.enqueue(1, dir.clone(), rows).unwrap();
     for id in 1..=2 {
-        let row=json!({"peer":"-10","message_id":id,"media_id":format!("photo:{id}"),"path":format!("-10/{id}_photo_{id}.jpg")});
-        let path=crate::storage::queue::allocated_path(1,&row,0).unwrap();
-        std::fs::write(root.join(path),id.to_string().repeat(3)).unwrap();
+        let row = json!({"peer":"-10","message_id":id,"media_id":format!("photo:{id}"),"path":format!("-10/{id}_photo_{id}.jpg")});
+        let path = crate::storage::queue::allocated_path(1, &row, 0).unwrap();
+        std::fs::write(root.join(path), id.to_string().repeat(3)).unwrap();
     }
     let png = root.join("generated.png");
     let pages = AtomicUsize::new(0);

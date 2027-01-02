@@ -204,8 +204,11 @@ pub(crate) fn route(tx: &Transaction<'_>, candidate_id: i64) -> Result<Decision>
     let mut promoted_from = None;
     if hit.promote {
         let target = hit.target.as_ref().ok_or(Error::StalePage)?;
-        if tx.execute("UPDATE discovery_candidates SET source=? WHERE rowid=? AND source=?",
-            params![target.media,c.id,c.source])? != 1 {
+        if tx.execute(
+            "UPDATE discovery_candidates SET source=? WHERE rowid=? AND source=?",
+            params![target.media, c.id, c.source],
+        )? != 1
+        {
             return Err(Error::StalePage);
         }
         promoted_from = Some(c.source);

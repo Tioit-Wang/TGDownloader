@@ -52,7 +52,7 @@ impl Store {
     /// A claim is not a transfer. Recheck the exact source and grant after
     /// remote validation and disk probing, before authorizing engine I/O.
     pub(crate) fn start_transfer(&self, job: &Job) -> Result<bool> {
-        let (account,id,attempt)=(job.account,job.id,job.attempt);
+        let (account, id, attempt) = (job.account, job.id, job.attempt);
         self.call(move |db| Ok(db.execute("UPDATE tasks SET started=1,resume_space=0 WHERE account=? AND rowid=? AND attempt=?
             AND state='downloading' AND write_authorized=1 AND user_blocked=0 AND space_blocked=0
             AND account IN (SELECT id FROM active_accounts)

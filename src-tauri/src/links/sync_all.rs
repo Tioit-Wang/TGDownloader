@@ -183,7 +183,13 @@ impl Job<'_> {
             self.port,
             &self.canonical,
         )?;
-        if self.db.sync_paused(self.account,self.peer).map_err(|_| STALE)? {return Err("同步中心已暂停")}
+        if self
+            .db
+            .sync_paused(self.account, self.peer)
+            .map_err(|_| STALE)?
+        {
+            return Err("同步中心已暂停");
+        }
         if self.fence != Fence::read(self.db, self.account, self.peer)? {
             return Err(STALE);
         }

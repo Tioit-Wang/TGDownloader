@@ -233,7 +233,11 @@ async fn shutdown_during_batch() {
     }).collect();
     db.enqueue(1, dir.clone(), rows).unwrap();
     for row in db.queue_rows(1, dir.clone()).unwrap() {
-        std::fs::write(root.join(row["path"].as_str().unwrap()),row["message"].to_string().repeat(3)).unwrap();
+        std::fs::write(
+            root.join(row["path"].as_str().unwrap()),
+            row["message"].to_string().repeat(3),
+        )
+        .unwrap();
     }
     let (server, code) = Server::start(db.clone(), 1, dir.clone(), 0, None)
         .await
@@ -338,17 +342,17 @@ async fn library_with_extra(extra: i32) -> (tempfile::TempDir, Client, Server, S
             .map(|b| format!("{b:02x}"))
             .collect::<String>();
         let folder = if id == 3 {
-            let other=dir.path().join("other");
+            let other = dir.path().join("other");
             std::fs::create_dir_all(&other).unwrap();
             other.canonicalize().unwrap().to_str().unwrap().to_owned()
         } else {
             root.to_str().unwrap().to_owned()
         };
         db.enqueue(42,folder.clone(),vec![json!({"peer":peer.to_string(),"message_id":id,"media_id":"test","size":size,"path":format!("{peer}/{name}")})]).unwrap();
-        let job=db.claim_next(42,folder.clone()).unwrap().unwrap();
-        let output=std::path::Path::new(&folder).join(job.row["path"].as_str().unwrap());
+        let job = db.claim_next(42, folder.clone()).unwrap().unwrap();
+        let output = std::path::Path::new(&folder).join(job.row["path"].as_str().unwrap());
         std::fs::create_dir_all(output.parent().unwrap()).unwrap();
-        std::fs::rename(file,&output).unwrap();
+        std::fs::rename(file, &output).unwrap();
         assert!(db.complete_job(job,json!({"file":output.canonicalize().unwrap(),"bytes":size,"sha256":hash,"reused":0,"ms":1})).unwrap());
     }
     let (server, code) = Server::start(db, 42, root.to_str().unwrap().into(), 0, None)
@@ -397,7 +401,10 @@ async fn library_filter_preview_and_revoke() {
     let images = read("media?peer=-7").await;
     assert_eq!(images, read("media?before=2").await);
     // Exact, independently pinned output identity for (42,-7,1,0,"test",slot 0).
-    assert_eq!(images[0]["name"], "photo-d0230b705fdd2d8b8f7b58ef4d804119-00.png");
+    assert_eq!(
+        images[0]["name"],
+        "photo-d0230b705fdd2d8b8f7b58ef4d804119-00.png"
+    );
     assert_eq!(get("file/3").send().await.unwrap().status(), 404);
     assert_eq!(
         get("thumbnail/1").send().await.unwrap().headers()[header::CONTENT_TYPE],

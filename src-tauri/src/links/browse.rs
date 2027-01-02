@@ -4,9 +4,11 @@ use crate::storage::dispatch::{self, Work};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::sync::Mutex;
 use std::time::Instant;
+mod checkpoint;
 mod cover;
-mod pipeline;
+pub mod coverage;
 pub mod frames;
+mod pipeline;
 
 // A cached row is a hint, never a path or a download grant.
 #[derive(serde::Deserialize)]
@@ -49,7 +51,7 @@ fn open(
     group_id(peer)?;
     check()?;
     let (db, user, root) = download::context(app)?;
-    super::access::guard(&db,user,peer)?;
+    super::access::guard(&db, user, peer)?;
     if db.cooling(user).map_err(|_| "冷却状态异常")? {
         return Err("平台等待尚未结束");
     }
@@ -81,12 +83,26 @@ fn open(
     }
     let verifying = Instant::now();
     mark("groups-check", 0, 0);
-    let generation = if idle {Some(db.tracking(user).map_err(|_|"跟踪状态不可用")?.generation)} else {None};
-    super::access::checked_dialog(&mut worker, &db, user, peer, check, |receipt| {
-        if let Some(generation)=generation && let Ok(mut d) = dispatch::SHARED.lock() {
-            d.idle_metadata(user,generation,receipt, Instant::now());
-        }
-    }, overlapping.is_some())?;
+    let generation = if idle {
+        Some(db.tracking(user).map_err(|_| "跟踪状态不可用")?.generation)
+    } else {
+        None
+    };
+    super::access::checked_dialog(
+        &mut worker,
+        &db,
+        user,
+        peer,
+        check,
+        |receipt| {
+            if let Some(generation) = generation
+                && let Ok(mut d) = dispatch::SHARED.lock()
+            {
+                d.idle_metadata(user, generation, receipt, Instant::now());
+            }
+        },
+        overlapping.is_some(),
+    )?;
     if let Some(request) = overlapping {
         request.publish(&worker);
         mark("cover-verify", verifying.elapsed().as_millis() as u64, 1);
@@ -103,7 +119,7 @@ pub(super) fn read(app: &tauri::AppHandle, worker: &mut Worker, request: Value) 
         if request["method"] == "history" {
             return super::access::history(worker, &db, user, &peer, request);
         }
-        super::access::guard(&db,user,&peer)?;
+        super::access::guard(&db, user, &peer)?;
     }
     let result = query(worker, request);
     enforce_wait(&db, user, worker, result)
@@ -160,7 +176,11 @@ pub async fn enqueue_group(
     })
     .await
     .map_err(|_| "创建下载任务异常")?
-    .inspect(|&added| { if added > 0 { download::automatic::wake(); } })
+    .inspect(|&added| {
+        if added > 0 {
+            download::automatic::wake();
+        }
+    })
 }
 
 #[cfg(test)]
@@ -196,6 +216,7 @@ struct StreamMeter {
     traffic: Option<std::sync::Arc<crate::storage::speed::Video>>,
 }
 struct Playing {
+    source: Option<std::sync::Arc<coverage::Source>>,
     id: i64,
     worker: Option<Worker>,
     tuning: crate::profile::Tuning,
@@ -210,7 +231,8 @@ struct Playing {
 mod session;
 use session::{METADATA, SESSION};
 pub(crate) use session::{
-    QueueLease, begin_handoff, pin_hints, register_idle, release_hints, standalone, retain_browse, release_browse,
+    QueueLease, begin_handoff, pin_hints, register_idle, release_browse, release_hints,
+    retain_browse, standalone,
 };
 #[test]
 fn handoff_blocks_reentry_until_guard_is_dropped() {
@@ -228,6 +250,7 @@ fn handoff_blocks_reentry_until_guard_is_dropped() {
         last: Instant::now(),
         block: None,
         meter: None,
+        source: None,
     });
     assert!(
         acquire().is_err(),
@@ -296,8 +319,15 @@ pub async fn preview_video(
         drop(state);
         let (db, account, directory) = download::context(&app)?;
         let scope = db.traffic_scope(account, &directory);
-        let (mut worker, root, owner, tuning) =
-            open(&app, proxy.clone(), &peer, preferred, || Ok(()), false, None)?;
+        let (mut worker, root, owner, tuning) = open(
+            &app,
+            proxy.clone(),
+            &peer,
+            preferred,
+            || Ok(()),
+            false,
+            None,
+        )?;
         mark("message-check", 0, 0);
         let data = read(
             &app,
@@ -317,10 +347,17 @@ pub async fn preview_video(
         let id = (getrandom::u64().map_err(|_| "播放器初始化失败")? % ((1 << 52) - 1) + (1 << 52))
             as i64;
         let (_, active, current) = download::context(&app)?;
-        if active != account || current != directory || active as u64 != owner || root.to_str() != Some(&directory) {
+        if active != account
+            || current != directory
+            || active as u64 != owner
+            || root.to_str() != Some(&directory)
+        {
             return Err("账号或目录已改变");
         }
+        let source = coverage::destination(&db, account, &directory, &row)
+            .map(|path| coverage::Source::new(path, owner, &row));
         SESSION.lock().map_err(|_| "播放器不可用")?.player = Some(Playing {
+            source,
             id,
             worker: Some(worker),
             tuning,
@@ -528,6 +565,9 @@ pub(crate) fn stream(
     if !p.block.as_ref().is_some_and(|(at, _)| *at == offset) {
         let traffic = p.meter.as_ref().and_then(|m| m.traffic.clone());
         let started = Instant::now();
+        let source = p.source.clone();
+        // An engine prefetch must not jump over a hole into a resumed block.
+        let sequential = sequential && source.is_none();
         let request = json!({"method":"video_part","peer":p.row["peer"],"message_id":p.row["message_id"],"media_id":p.row["media_id"],"size":size,"offset":offset,"sequential":sequential});
         if p.worker.is_none() {
             if db.cooling(user).ok()? {
@@ -549,14 +589,30 @@ pub(crate) fn stream(
         drop(state);
         mark("part-start", seq, offset / PART);
         let mut block = None;
-        let result = video_block(&mut block, offset, size, traffic.as_deref(), || {
-            read(app, &mut worker, request)
-                .inspect(|data| crate::diagnostics::part_timing(seq, &data["timing"]))
-                .inspect_err(|_| mark("part-failed", seq, started.elapsed().as_millis() as u64))
-                .ok()
-        });
+        let local = source.as_ref().and_then(|s| s.reader()?.read(offset));
+        let hit = local.is_some();
+        mark(
+            if hit {
+                "checkpoint-hit"
+            } else {
+                "checkpoint-miss"
+            },
+            seq,
+            offset,
+        );
+        let result = if local.is_some() {
+            Some(Some(0))
+        } else {
+            video_block(&mut block, offset, size, traffic.as_deref(), || {
+                read(app, &mut worker, request)
+                    .inspect(|data| crate::diagnostics::part_timing(seq, &data["timing"]))
+                    .inspect_err(|_| mark("part-failed", seq, started.elapsed().as_millis() as u64))
+                    .ok()
+            })
+        };
         drop(worker);
         drop(pin);
+        mark("part-elapsed", seq, started.elapsed().as_millis() as u64);
         let fetched = result??;
         let ms = started.elapsed().as_millis() as u64;
         mark("part", fetched, ms);
@@ -579,8 +635,15 @@ pub(crate) fn stream(
             let _ = meter.channel.send([fetched, ms]);
         }
         mark("range-fetched", seq, fetched);
-        for i in 0..fetched.div_ceil(PART).max(1) {
-            crate::storage::preview_cache::observe_playback(&db, user, &p.row, offset + i * PART);
+        if !hit {
+            for i in 0..fetched.div_ceil(PART).max(1) {
+                crate::storage::preview_cache::observe_playback(
+                    &db,
+                    user,
+                    &p.row,
+                    offset + i * PART,
+                );
+            }
         }
     } else {
         mark("range-local", seq, 0);
@@ -623,8 +686,15 @@ pub(super) fn with_guarded_worker<T>(
     group_id(peer)?;
     let _pin;
     let meta = METADATA.lock().map_err(|_| "媒体读取异常")?;
-    let (mut worker, path, owner, _) =
-        open(app, proxy.clone(), peer, Default::default(), check, idle, None)?;
+    let (mut worker, path, owner, _) = open(
+        app,
+        proxy.clone(),
+        peer,
+        Default::default(),
+        check,
+        idle,
+        None,
+    )?;
     _pin = session::ReadGuard::register(&SESSION, &worker, owner, &path, &proxy)?;
     // Dialog cursors are serialized, independent message reads are not.
     drop(meta);
@@ -674,7 +744,9 @@ pub async fn comparison_wait(app: tauri::AppHandle, account: String, root: Strin
             return Err("账号或目录已改变");
         }
         db.remaining_wait(owner).map_err(|_| "读取冷却状态失败")
-    }).await.map_err(|_| "读取冷却状态失败")?
+    })
+    .await
+    .map_err(|_| "读取冷却状态失败")?
 }
 
 #[tauri::command]
@@ -683,7 +755,10 @@ pub fn cancel_covers(token: String) -> Result<()> {
 }
 
 #[tauri::command]
-#[expect(clippy::too_many_arguments, reason = "Preserve the original flat media_covers IPC")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Preserve the original flat media_covers IPC"
+)]
 pub async fn media_covers(
     app: tauri::AppHandle,
     proxy: String,
@@ -706,34 +781,69 @@ pub async fn media_covers(
     tauri::async_runtime::spawn_blocking(move || {
         task.check()?;
         group_id(&peer)?;
-        let requests = choices.iter().map(|c| c.cover_request(&peer)).collect::<Result<Vec<_>>>()?;
+        let requests = choices
+            .iter()
+            .map(|c| c.cover_request(&peer))
+            .collect::<Result<Vec<_>>>()?;
         let id = peer.parse::<i64>().map_err(|_| "群组编号无效")?;
         let (db, account, root) = download::context(&app)?;
-        let explain = |error| if !background { db.cover_failure(account, id, error) } else { error };
-        let scope = db.browse_scope(account, id, visit.as_deref(), background).map_err(explain)?;
+        let explain = |error| {
+            if !background {
+                db.cover_failure(account, id, error)
+            } else {
+                error
+            }
+        };
+        let scope = db
+            .browse_scope(account, id, visit.as_deref(), background)
+            .map_err(explain)?;
         let ctx = cover::Context {
-            db: &db, base: crate::workspace::data_dir(&app)?, account, root: &root,
-            peer: &peer, visit: visit.as_deref(),
+            db: &db,
+            base: crate::workspace::data_dir(&app)?,
+            account,
+            root: &root,
+            peer: &peer,
+            visit: visit.as_deref(),
         };
         let check = || {
-            if background && (!super::cadence::cover_allowed() || db.sync_paused(account,id).map_err(|_|"同步状态不可用")?) {
+            if background
+                && (!super::cadence::cover_allowed()
+                    || db.sync_paused(account, id).map_err(|_| "同步状态不可用")?)
+            {
                 return Err("后台封面已暂停");
             }
             let (_, owner, selected) = download::context(&app)?;
-            if owner != account || root != selected || db.browse_scope(account, id, visit.as_deref(), background)? != scope {
+            if owner != account
+                || root != selected
+                || db.browse_scope(account, id, visit.as_deref(), background)? != scope
+            {
                 return Err("跟踪状态已变更");
             }
             Ok(())
         };
         let options = pipeline::Options {
-            id, background, comparison: comparison == Some(true),
+            id,
+            background,
+            comparison: comparison == Some(true),
             small: small == Some(true) && comparison != Some(true),
         };
         let mut delivered = 0;
-        let run = pipeline::run(&app, &ctx, options, proxy, scope, requests, &task, check, stream.as_ref(), &mut delivered);
+        let run = pipeline::run(
+            &app,
+            &ctx,
+            options,
+            proxy,
+            scope,
+            requests,
+            &task,
+            check,
+            stream.as_ref(),
+            &mut delivered,
+        );
         let result = run.map_err(explain);
         if let Err("平台等待尚未结束" | "平台等待，请稍后继续") = result
-            && let Ok(mut d) = dispatch::SHARED.lock() {
+            && let Ok(mut d) = dispatch::SHARED.lock()
+        {
             d.cover_cooldown();
         }
         // IPC callbacks may finish after the invoke promise. Return the exact
@@ -743,5 +853,7 @@ pub async fn media_covers(
             Err(error) if delivered > 0 => Ok(json!({"streamed":delivered,"error":error})),
             other => other,
         }
-    }).await.map_err(|_| "预览图读取失败")?
+    })
+    .await
+    .map_err(|_| "预览图读取失败")?
 }

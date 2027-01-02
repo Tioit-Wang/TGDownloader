@@ -80,7 +80,10 @@ impl Work {
         self.priority() == Priority::P5
     }
     fn cover(self) -> bool {
-        matches!(self, Self::Cover(_) | Self::IdleCover(_) | Self::PreparedCover)
+        matches!(
+            self,
+            Self::Cover(_) | Self::IdleCover(_) | Self::PreparedCover
+        )
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -246,7 +249,11 @@ pub async fn idle_dispatch(
             .map_err(|_| "调度器不可用")?
             .signal(&db, id, generation, signal, Instant::now())
             .map_err(|_| "调度状态已变更或读取失败")?;
-        if matches!(signal, Signal::Tick) && status.idle && !status.cooling && crate::links::cadence::index_allowed() {
+        if matches!(signal, Signal::Tick)
+            && status.idle
+            && !status.cooling
+            && crate::links::cadence::index_allowed()
+        {
             if status.queued > 0 {
                 crate::links::idle::kick(app.clone(), id, generation, proxy);
             }

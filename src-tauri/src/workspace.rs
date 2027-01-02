@@ -292,7 +292,10 @@ fn groups_guarded(
         if frame.id != id || frame.kind != Kind::Result {
             if frame.id == id
                 && frame.kind == Kind::Error
-                && matches!(frame.data.as_str(), Some(crate::links::PLATFORM_WAIT | "transport_flood"))
+                && matches!(
+                    frame.data.as_str(),
+                    Some(crate::links::PLATFORM_WAIT | "transport_flood")
+                )
             {
                 return Err(crate::links::PLATFORM_WAIT);
             }
@@ -507,7 +510,9 @@ pub async fn list_groups(app: AppHandle, proxy: String) -> Result<Value> {
             let mut rows = checked_groups(worker, &db, account)?;
             crate::web::remember_groups(user as i64, &rows);
             let (_, active, current) = crate::links::download::context(&app)?;
-            if active != account || current != root { return Err("账号或目录已改变"); }
+            if active != account || current != root {
+                return Err("账号或目录已改变");
+            }
             crate::links::browse::retain_browse(worker, user, Path::new(&root), &proxy);
             let favorites = db.favorites(account).map_err(|_| "读取本机收藏失败")?;
             for row in &mut rows {

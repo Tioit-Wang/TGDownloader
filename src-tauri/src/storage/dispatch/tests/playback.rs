@@ -222,12 +222,19 @@ fn playback_reserve_target_high_default_and_expired_protection() {
         .unwrap();
     assert_eq!(d.pressure(at(11001)), Stable);
     // Reserve bounds are inclusive; invalid targets reject the sample.
-    assert!(d.report(reserved("bound", 1, Playing, 10., Some(0.)), t).is_ok());
-    assert!(d.report(reserved("bound", 2, Playing, 10., Some(512.)), t).is_ok());
-    for bad in [-0.1, 512.1, f64::NAN, f64::INFINITY] {
-        assert!(d.report(reserved("bad", 1, Playing, 10., Some(bad)), t).is_err());
-    }
-    println!(
-        "FIXTURE reserve high=60s default=8s bounds=0..512 expired heartbeat keeps Protect"
+    assert!(
+        d.report(reserved("bound", 1, Playing, 10., Some(0.)), t)
+            .is_ok()
     );
+    assert!(
+        d.report(reserved("bound", 2, Playing, 10., Some(512.)), t)
+            .is_ok()
+    );
+    for bad in [-0.1, 512.1, f64::NAN, f64::INFINITY] {
+        assert!(
+            d.report(reserved("bad", 1, Playing, 10., Some(bad)), t)
+                .is_err()
+        );
+    }
+    println!("FIXTURE reserve high=60s default=8s bounds=0..512 expired heartbeat keeps Protect");
 }

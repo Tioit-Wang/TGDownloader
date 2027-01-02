@@ -59,8 +59,12 @@ pub(super) fn reopen(
            SELECT revision FROM tracked_groups WHERE account=?1 AND peer=?2)",
         params![account, peer, catch_up.is_some(), catch_up.unwrap_or(false)],
     )?;
-    let Some(catch_up) = catch_up else { return Ok(()) };
-    if changed != 1 { return Err(Error::StalePage); }
+    let Some(catch_up) = catch_up else {
+        return Ok(());
+    };
+    if changed != 1 {
+        return Err(Error::StalePage);
+    }
     let (floor, removed, revoked): (i32, i64, i64) = db.query_row(
         "SELECT i.floor,max(i.removed_at,s.activated_at),i.revoked
          FROM tracking_interruptions i JOIN tracked_groups t USING(account,peer)
@@ -69,12 +73,17 @@ pub(super) fn reopen(
          AND i.removed_at=t.removed_at AND i.revoked=g.revision AND g.enabled=0 AND r.root=s.root
          AND i.restored_at>=i.removed_at AND NOT EXISTS(
            SELECT 1 FROM platform_wait WHERE account=i.account AND until_time>unixepoch())",
-        [account,peer], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        [account, peer],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    let baseline = if catch_up { floor } else { head.filter(|n| *n >= floor).ok_or(Error::StalePage)? };
+    let baseline = if catch_up {
+        floor
+    } else {
+        head.filter(|n| *n >= floor).ok_or(Error::StalePage)?
+    };
     db.execute(
         "UPDATE tracking_grants SET enabled=1,revision=revision+1 WHERE account=? AND peer=?",
-        [account,peer],
+        [account, peer],
     )?;
     db.execute(
         "UPDATE tracking_grant_scope SET baseline=?,activated_at=CASE WHEN ? THEN ? ELSE unixepoch() END
@@ -86,8 +95,11 @@ pub(super) fn reopen(
         "UPDATE discovery_state SET grant_revision=?,revision=revision+1,watermark=?,
          cursor=NULL,ceiling=NULL,last_event=(SELECT coalesce(max(id),0) FROM catalog_replacements),
          pause_head=max(pause_head,?) WHERE account=? AND peer=?",
-        params![revoked+1,baseline,baseline,account,peer],
-    )? != 1 { return Err(Error::StalePage); }
+        params![revoked + 1, baseline, baseline, account, peer],
+    )? != 1
+    {
+        return Err(Error::StalePage);
+    }
     db.execute(
         "INSERT OR REPLACE INTO catalog_replacement_policy
          SELECT c.id,d.last_event FROM catalog_groups c JOIN discovery_state d USING(account,peer)

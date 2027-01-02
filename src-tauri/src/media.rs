@@ -405,7 +405,9 @@ pub(crate) fn open_media(file: &Path, folder: bool) -> Result<()> {
 }
 #[tauri::command]
 pub async fn media_action(app: tauri::AppHandle, id: i64, action: String) -> Result<String> {
-    if !(1..(1_i64 << 51)).contains(&id) { return Err("无效的媒体记录"); }
+    if !(1..(1_i64 << 51)).contains(&id) {
+        return Err("无效的媒体记录");
+    }
     let _permit = if action == "thumb" {
         Some(DECODE.acquire().await.map_err(|_| "缩略图服务关闭")?)
     } else {

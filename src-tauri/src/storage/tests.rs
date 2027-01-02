@@ -61,14 +61,26 @@ fn fresh_upgrade_rollback_and_future_guard() {
 fn upgrade_preserves_old_download_intent() {
     let mut db = Connection::open_in_memory().unwrap();
     migrate(&mut db, &MIGRATIONS[..MIGRATIONS.len() - 2]).unwrap();
-    db.execute("INSERT INTO accounts VALUES(1,?)", ["a".repeat(64)]).unwrap();
-    for (message, state, resume) in [(1, "waiting", 0), (2, "waiting", 1), (3, "completed", 0), (4, "failed", 0)] {
+    db.execute("INSERT INTO accounts VALUES(1,?)", ["a".repeat(64)])
+        .unwrap();
+    for (message, state, resume) in [
+        (1, "waiting", 0),
+        (2, "waiting", 1),
+        (3, "completed", 0),
+        (4, "failed", 0),
+    ] {
         db.execute("INSERT INTO tasks(account,peer,message,media,bytes,state,root,relative,write_authorized,origin,resume_space)
                     VALUES(1,-7,?1,'photo:1',3,?2,'root',?3,1,'manual',?4)",
                    rusqlite::params![message,state,format!("-7/{message}.jpg"),resume]).unwrap();
     }
     migrate(&mut db, MIGRATIONS).unwrap();
-    let states: String = db.query_row("SELECT group_concat(state,',') FROM (SELECT state FROM tasks ORDER BY message)", [], |r| r.get(0)).unwrap();
+    let states: String = db
+        .query_row(
+            "SELECT group_concat(state,',') FROM (SELECT state FROM tasks ORDER BY message)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
     assert_eq!(states, "paused,waiting,completed,failed");
 }
 #[test]

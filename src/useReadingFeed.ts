@@ -40,7 +40,7 @@ export function useReadingFeed({scope,query,snapshot,active,online,visit,proxy,t
   setFailure('');setPending(true);
   if(!append&&mode!=='refresh')setNote('');
   try{
-   let result=append?position.current!:await resolveReading(scope,query,span,slot);
+  let result=append?position.current!:await resolveReading(scope,query,span,slot,mode==='latest'?'latest':'restore');
    if(!valid())return;
    if(slot&&(!result.exact||result.target?.message!==slot.message||result.target.item!==slot.item)){
     throw Error('目标媒体已失效或不在当前群组中，请重新搜索。');
@@ -110,7 +110,7 @@ export function useReadingFeed({scope,query,snapshot,active,online,visit,proxy,t
   if(changed){queryKey.current=key;position.current=undefined;start.current=undefined}
   if(!changed&&seeking.current){dirty.current=true;return}
   if(!target)located.current=undefined;
-  void request(target&&target!==located.current?'locate':changed||!current?'restore':'refresh');
+  void request(target&&target!==located.current?'locate':changed||!current?'latest':'refresh');
  },[key,snapshot,retry,active,target]);
  const report:GridReading['report']=useCallback((slot,offset,save)=>{
   const r=position.current;

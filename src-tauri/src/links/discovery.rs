@@ -19,7 +19,7 @@ fn context(app: &AppHandle, account: &str) -> Result<(std::sync::Arc<Store>, i64
 }
 fn fetch(app: &AppHandle, db: &Store, f: Fence, proxy: String, request: Value) -> Result<Value> {
     let account = f.account;
-    super::access::guard(db,account,&f.peer.to_string())?;
+    super::access::guard(db, account, &f.peer.to_string())?;
     db.call(move |db| f.check(db)).map_err(|_| STALE)?;
     super::browse::with_desktop_worker(app, proxy, |worker, user| {
         if user != account as u64 {
@@ -36,9 +36,9 @@ pub(crate) fn verified_history(
 ) -> Result<Value> {
     let peer = f.peer.to_string();
     let verify = || db.call(move |db| f.check(db)).map_err(|_| STALE);
-    super::access::checked_group(worker,db,f.account,&peer,verify,|_| {})?;
+    super::access::checked_group(worker, db, f.account, &peer, verify, |_| {})?;
     verify()?;
-    super::access::history(worker,db,f.account,&peer,request)
+    super::access::history(worker, db, f.account, &peer, request)
 }
 #[tauri::command]
 pub async fn discovery_state(app: AppHandle, account: String) -> Result<State> {

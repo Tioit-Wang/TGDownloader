@@ -225,13 +225,22 @@ fn retryable(error: &str) -> bool {`],
     ['|offset, len| input.read(offset, len),',`|offset, len| {
                 let reader = &input;
                 async move {
-                    let remote = |at, count| async move {
-                        self.backend.admit(count).await;
-                        reader.read(at, count).await
+                    let Some(media) = sparse else {
+                        self.backend.admit(len).await;
+                        return reader.read(offset, len).await;
                     };
-                    let Some(media) = sparse else { return remote(offset, len).await; };
-                    let _guards = self.download_window.claim(media, offset, len).await;
-                    let parts = self.download_window.lookup(media, &self.preview_dir, offset, len).await;
+                    let window = &self.download_window;
+                    let mut parts = window.lookup(media, &self.preview_dir, offset, len).await;
+                    let missing = len - parts.iter().map(|(_, bytes)| bytes.len()).sum::<usize>();
+                    // Never block a seek behind the background byte budget. Recheck
+                    // under the gate because playback may have filled the gap.
+                    let _guards = if missing > 0 {
+                        self.backend.admit(missing).await;
+                        let guards = window.claim(media, offset, len).await;
+                        parts = window.lookup(media, &self.preview_dir, offset, len).await;
+                        Some(guards)
+                    } else { None };
+                    let remote = |at, count| reader.read(at, count);
                     self.user.pool.check_session()?;
                     let bytes = super::sparse::assemble(parts, offset, len, remote).await?;
                     if bytes.len() == len {

@@ -39,7 +39,10 @@ fn automatic_download_respects_pause_retry_and_presentation() {
     assert!(db.start_transfer(&retry).unwrap());
     assert!(db.complete_job(retry, receipt()).unwrap());
     assert!(claim().is_none());
-    assert_eq!(db.queue_rows(1, "root".into()).unwrap()[0]["state"], "completed");
+    assert_eq!(
+        db.queue_rows(1, "root".into()).unwrap()[0]["state"],
+        "completed"
+    );
 }
 #[test]
 fn large_queue_keeps_completed_rows_and_controls_entire_selection() {

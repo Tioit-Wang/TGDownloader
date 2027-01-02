@@ -95,7 +95,9 @@ fn submit(
             *reasons.entry(reason).or_insert(0) += 1;
         }
     }
-    if added > 0 { download::automatic::wake(); }
+    if added > 0 {
+        download::automatic::wake();
+    }
     let mut reply = format!("可保存 {} 项，新增下载任务 {added} 项", preview["count"]);
     for (reason, n) in reasons {
         reply.push_str(&format!("\n跳过 {n} 项：{reason}"));
@@ -245,7 +247,9 @@ mod tests {
         };
         let reply = send(1);
         assert!(
-            reply.contains("新增下载任务 1 项") && reply.contains("重复链接") && reply.contains("跳过"),
+            reply.contains("新增下载任务 1 项")
+                && reply.contains("重复链接")
+                && reply.contains("跳过"),
             "{reply}"
         );
         assert!(send(2).contains("新增下载任务 0 项"));

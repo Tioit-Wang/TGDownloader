@@ -205,7 +205,10 @@ pub async fn catalog_image(
     root: String,
     file: FileKey,
 ) -> Ipc<String> {
-    let permit = crate::media::DECODE.acquire().await.map_err(|_| "缩略图服务关闭")?;
+    let permit = crate::media::DECODE
+        .acquire()
+        .await
+        .map_err(|_| "缩略图服务关闭")?;
     tauri::async_runtime::spawn_blocking(move || {
         let _permit = permit;
         let (db, t) = context(&app, &account, &peer, &root)?;

@@ -113,20 +113,28 @@ fn pause_cancels_inflight_and_global_resume_preserves_local_and_cooling() {
     assert!(db.sync_paused(1, -2).unwrap());
     assert!(!db.sync_paused(2, -2).unwrap());
     db.scan_wait(1, 60).unwrap();
-    assert_eq!(view(&db, &s, &d)["groups"][0]["reasons"],
-        json!(["本群已暂停", "全部已暂停", "平台冷却中"]));
+    assert_eq!(
+        view(&db, &s, &d)["groups"][0]["reasons"],
+        json!(["本群已暂停", "全部已暂停", "平台冷却中"])
+    );
     db.sync_control(&mut d, &s, Action::ResumeAll, None)
         .unwrap();
     let v = view(&db, &s, &d);
     assert_eq!(v["paused"], false);
     assert_eq!(v["groups"][0]["paused"], true);
     assert_eq!(v["groups"][1]["reason"], "平台冷却中");
-    assert_eq!(v["groups"][0]["reasons"], json!(["本群已暂停", "平台冷却中"]));
+    assert_eq!(
+        v["groups"][0]["reasons"],
+        json!(["本群已暂停", "平台冷却中"])
+    );
     assert!(d.claim(&db, t, |_, _| true).unwrap().is_none());
     db.sync_control(&mut d, &s, Action::Resume, Some(-1))
         .unwrap();
     assert!(!d.current(&l));
-    assert_eq!(view(&db, &s, &d)["groups"][0]["reasons"], json!(["平台冷却中"]));
+    assert_eq!(
+        view(&db, &s, &d)["groups"][0]["reasons"],
+        json!(["平台冷却中"])
+    );
     assert!(db.tracking(1).unwrap().groups.iter().all(|r| !r.subscribed));
     assert_eq!(db.queue_rows(1, s.root.clone()).unwrap(), before);
 }

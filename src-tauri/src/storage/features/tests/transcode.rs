@@ -63,6 +63,11 @@ fn cross_group_equal_duration() {
         for reason in ["正文摘要不同", "时长接近", "距离 0", "证据不足"] {
             assert!(weak.contains(reason), "{weak}");
         }
-        println!("QUERY pass={pass} duration_ms=1000 exact_peer={} similar_peer={} evidence={weak} body_bytes={}", exact["row"]["peer"], similar["row"]["peer"], READ.get());
+        println!(
+            "QUERY pass={pass} duration_ms=1000 exact_peer={} similar_peer={} evidence={weak} body_bytes={}",
+            exact["row"]["peer"],
+            similar["row"]["peer"],
+            READ.get()
+        );
     }
 }

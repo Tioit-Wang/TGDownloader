@@ -275,7 +275,10 @@ fn a1_synthetic_ipc_denied_and_platform_wait_preserves_progress() {
             assert_eq!(row.permission, "allowed");
             assert_eq!(row.access_status.as_deref(), Some("unavailable"));
             assert!(db.access_guard(1, -7).is_err());
-            sql(&db,"UPDATE access_checks SET retry=unixepoch()-1 WHERE account=1 AND peer=-7");
+            sql(
+                &db,
+                "UPDATE access_checks SET retry=unixepoch()-1 WHERE account=1 AND peer=-7",
+            );
             db.access_guard(1, -7).unwrap();
         }
     }
@@ -327,10 +330,7 @@ fn a3_pausing_index_blocks_warm_revalidation_not_active_or_subscription() {
 fn a2_passive_ipc_hints_intersect_current_grants_and_never_advance_history() {
     use crate::links::discovery::watch::eligible;
     let (dir, db) = fixture(false);
-    sql(
-        &db,
-        "INSERT INTO account_proxy VALUES(1,7890);",
-    );
+    sql(&db, "INSERT INTO account_proxy VALUES(1,7890);");
     let g = fence(&db).generation;
     let current = || eligible(&db, 1, g, dir.path(), 7890).unwrap();
     let scope = current();
@@ -376,7 +376,6 @@ fn a2_passive_ipc_hints_intersect_current_grants_and_never_advance_history() {
     );
 }
 
-
 fn plan_d_enqueue(db: &Store, root: &str) -> usize {
     use crate::storage::routing::{Decision, route};
     let root = root.to_owned();
@@ -408,14 +407,15 @@ fn plan_d_100_plus_2_manual_task_restart_replay() {
     }
     let root: String = db
         .call(|c| {
-            Ok(c.query_row(
-                "SELECT root FROM catalog_roots WHERE account=1",
-                [],
-                |r| r.get(0),
-            )?)
+            Ok(
+                c.query_row("SELECT root FROM catalog_roots WHERE account=1", [], |r| {
+                    r.get(0)
+                })?,
+            )
         })
         .unwrap();
-    let manual = json!({"peer":"-7","message_id":99,"media_id":"document:99","size":100,"path":"-7/99.mp4"});
+    let manual =
+        json!({"peer":"-7","message_id":99,"media_id":"document:99","size":100,"path":"-7/99.mp4"});
     assert_eq!(db.enqueue(1, root.clone(), vec![manual]).unwrap(), 1);
     let manual_row = |db: &Store| {
         db.queue_rows(1, root.clone())

@@ -5,7 +5,7 @@ pub(crate) fn stage_test(db: &Store, root: String) -> crate::storage::Result<usi
     subscriptions::stage(db, 1, root)
 }
 pub mod automatic;
-pub use automatic::{start_dispatch,transfer_policy};
+pub use automatic::{start_dispatch, transfer_policy};
 static RUN: Mutex<()> = Mutex::new(());
 static WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 fn manual_pending() -> bool {
@@ -193,7 +193,8 @@ pub(super) fn account_store(app: &tauri::AppHandle) -> Result<(Arc<Store>, i64)>
         let (user, _) = db.owner().map_err(|_| "账号不明确")?.ok_or("请先登录")?;
         let _lock = crate::profile::Profile::acquire(&data, std::num::NonZeroU64::MIN)
             .map_err(|_| "账号正在使用，请稍后刷新")?;
-        db.recover_queue(user as i64).map_err(|_| "恢复下载任务失败")?;
+        db.recover_queue(user as i64)
+            .map_err(|_| "恢复下载任务失败")?;
         let db = Arc::new(db);
         crate::notifications::start(&db, user as i64, app.config().identifier.clone());
         *slot = Some(db);
@@ -216,14 +217,24 @@ pub async fn download_preview(
             return Err("账号、代理或目录已改变，请重新预览");
         }
         let items = plan.select(indices)?;
-        db.enqueue(user, root, items).map_err(|_| "创建下载任务失败")
+        db.enqueue(user, root, items)
+            .map_err(|_| "创建下载任务失败")
     })
     .await
     .map_err(|_| "创建下载任务异常")?
-    .inspect(|&added| { if added > 0 { automatic::wake(); } })
+    .inspect(|&added| {
+        if added > 0 {
+            automatic::wake();
+        }
+    })
 }
 #[tauri::command]
-pub async fn queue_action(app: tauri::AppHandle, action: String, ids: Vec<i64>, known_posters: Option<Vec<i64>>) -> Result<Value> {
+pub async fn queue_action(
+    app: tauri::AppHandle,
+    action: String,
+    ids: Vec<i64>,
+    known_posters: Option<Vec<i64>>,
+) -> Result<Value> {
     tauri::async_runtime::spawn_blocking(move || {
         let (db, user, root) = context(&app)?;
         let changed = if action != "list" {
@@ -246,7 +257,9 @@ pub async fn queue_action(app: tauri::AppHandle, action: String, ids: Vec<i64>, 
         if changed > 0 && matches!(action.as_str(), "resume" | "retry") {
             automatic::wake();
         }
-        let rows = db.download_rows(user, root, known_posters.unwrap_or_default()).map_err(|_| "读取下载任务失败")?;
+        let rows = db
+            .download_rows(user, root, known_posters.unwrap_or_default())
+            .map_err(|_| "读取下载任务失败")?;
         Ok(json!({"rows":rows,"changed":changed}))
     })
     .await

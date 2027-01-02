@@ -35,13 +35,35 @@ fn publication_recovery_and_bound_interruptions() {
             assert!(db.control(1, 1, Control::Resume).unwrap());
         }
         let events = Channel::new(|_| Ok(()));
-        let batch = Batch { db: &db, root: &root, data: &data, user: 1, events: &events };
+        let batch = Batch {
+            db: &db,
+            root: &root,
+            data: &data,
+            user: 1,
+            events: &events,
+        };
         let mut worker = crate::ipc::tests::open(&format!("batchProof:{case}")).unwrap();
-        let out = batch.run_with(&mut worker, 1, disk::test_guard).unwrap().unwrap();
-        assert_eq!(out.completed, usize::from(case == "ok"), "{case}: {:?}", out.error);
+        let out = batch
+            .run_with(&mut worker, 1, disk::test_guard)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            out.completed,
+            usize::from(case == "ok"),
+            "{case}: {:?}",
+            out.error
+        );
         let quota = db.quota(1, None).unwrap();
         assert_eq!(quota["today"], if case == "low" { 1 } else { 3 }, "{case}");
-        assert_eq!(quota["confirmed"], match case { "ok" => 3, "low" => 1, _ => 0 }, "{case}");
+        assert_eq!(
+            quota["confirmed"],
+            match case {
+                "ok" => 3,
+                "low" => 1,
+                _ => 0,
+            },
+            "{case}"
+        );
         let rows = db.queue_rows(1, dir).unwrap();
         assert_eq!(rows[0]["spaceBlocked"] == true, low, "{case}");
         assert!(!rows[0].to_string().contains("delivery_token"));

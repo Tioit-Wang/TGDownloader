@@ -162,7 +162,9 @@ pub async fn preview_frame(
         let choice = Choice {
             message_id: message.ok_or(STALE)?,
             media_id: media.filter(|s| s.starts_with("document:")).ok_or(STALE)?,
-            size: size.filter(|n| eligible(*n)).ok_or("视频大小不符合受限取帧条件")?,
+            size: size
+                .filter(|n| eligible(*n))
+                .ok_or("视频大小不符合受限取帧条件")?,
             photo: None,
             identity: None,
         };

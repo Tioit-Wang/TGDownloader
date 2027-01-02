@@ -116,8 +116,14 @@ fn overlapping_slow_cover_wave_does_not_serialize_the_tail() {
     }
     drop(wave);
     let mut tail = Vec::new();
-    while let Some(slot) = take() { tail.push(slot); }
-    assert_eq!(tail.len(), 3, "one overlapping slow wave costs only one lane");
+    while let Some(slot) = take() {
+        tail.push(slot);
+    }
+    assert_eq!(
+        tail.len(),
+        3,
+        "one overlapping slow wave costs only one lane"
+    );
     drop(tail);
     for expected in [2, 1, 1] {
         let mut slot = take().unwrap();
@@ -131,9 +137,15 @@ fn overlapping_slow_cover_wave_does_not_serialize_the_tail() {
 #[test]
 fn cover_cooldown_rejects_late_samples_and_cache_time_does_not_cut_capacity() {
     let shared = Mutex::new(Dispatcher::new(Instant::now()));
-    let take = || acquire(&shared, req(-1, Work::PreparedCover), false, None).unwrap().unwrap();
+    let take = || {
+        acquire(&shared, req(-1, Work::PreparedCover), false, None)
+            .unwrap()
+            .unwrap()
+    };
     let mut old: Vec<_> = (0..4).map(|_| take()).collect();
-    for slot in &mut old { slot.success(4096); }
+    for slot in &mut old {
+        slot.success(4096);
+    }
     shared.lock().unwrap().cover_cooldown();
     drop(old);
     assert_eq!(shared.lock().unwrap().cover_window, 1);
@@ -153,9 +165,16 @@ fn repeated_mixed_cover_waves_remain_bounded_and_recover() {
     let mut samples = 0;
     for i in 0..2000 {
         let mut wave = Vec::new();
-        while let Some(mut slot) = acquire(&shared, req(-1, Work::PreparedCover), false, None).unwrap() {
-            slot.transfer_elapsed = Some(Duration::from_millis(if i % 29 == 0 { 4590 } else { 475 }));
-            if i % 61 == 0 { slot.failed(); } else { slot.success(16384); }
+        while let Some(mut slot) =
+            acquire(&shared, req(-1, Work::PreparedCover), false, None).unwrap()
+        {
+            slot.transfer_elapsed =
+                Some(Duration::from_millis(if i % 29 == 0 { 4590 } else { 475 }));
+            if i % 61 == 0 {
+                slot.failed();
+            } else {
+                slot.success(16384);
+            }
             wave.push(slot);
         }
         let n = wave.len();
@@ -163,9 +182,13 @@ fn repeated_mixed_cover_waves_remain_bounded_and_recover() {
         samples += n;
         drop(wave);
         let window = shared.lock().unwrap().cover_window;
-        if i % 61 == 0 { assert_eq!(window, (n / 2).max(1)); }
-        else if i % 29 == 0 { assert_eq!(window, (n - 1).max(1)); }
-        else { assert!((n..=(n + 1).min(5)).contains(&window)); }
+        if i % 61 == 0 {
+            assert_eq!(window, (n / 2).max(1));
+        } else if i % 29 == 0 {
+            assert_eq!(window, (n - 1).max(1));
+        } else {
+            assert!((n..=(n + 1).min(5)).contains(&window));
+        }
     }
     assert!(samples > 8000);
     println!("mixed cover samples: {samples}");
@@ -177,7 +200,9 @@ fn prepared_thumbnails_grow_on_latency_and_yield_to_playback() {
     let take = |work| acquire(&shared, req(-1, work), false, None).unwrap();
     let file = || take(Work::PreparedCover);
     let mut busy = Vec::new();
-    while let Some(slot) = file() { busy.push(slot); }
+    while let Some(slot) = file() {
+        busy.push(slot);
+    }
     assert_eq!(busy.len(), 4);
     drop(busy);
     for _ in 0..30 {
@@ -185,25 +210,27 @@ fn prepared_thumbnails_grow_on_latency_and_yield_to_playback() {
         slot.started = Instant::now() - Duration::from_millis(300);
         slot.success(2048);
     }
-    let busy:Vec<_>=(0..5).map(|_|file().unwrap()).collect();
+    let busy: Vec<_> = (0..5).map(|_| file().unwrap()).collect();
     assert!(file().is_none());
     let seek = take(Work::Playback).unwrap();
     drop(busy);
     let single = file().unwrap();
     assert!(file().is_none());
-    drop((single,seek));
+    drop((single, seek));
     let mut d = shared.lock().unwrap();
-    assert_eq!((d.level,d.cover_window),(1,5));
-    d.sample_cover(Some(0),Duration::from_secs(4));
-    assert_eq!(d.cover_window,5);
-    d.sample_cover(Some(4096),Duration::from_secs(3));
-    assert_eq!(d.cover_window,4);
-    d.sample_cover(None,Duration::from_millis(3));
-    assert_eq!(d.cover_window,2);
+    assert_eq!((d.level, d.cover_window), (1, 5));
+    d.sample_cover(Some(0), Duration::from_secs(4));
+    assert_eq!(d.cover_window, 5);
+    d.sample_cover(Some(4096), Duration::from_secs(3));
+    assert_eq!(d.cover_window, 4);
+    d.sample_cover(None, Duration::from_millis(3));
+    assert_eq!(d.cover_window, 2);
     d.cover_cooldown();
-    assert_eq!(d.cover_window,1);
-    for _ in 0..3 {d.sample_cover(Some(1024),Duration::from_millis(100));}
-    assert_eq!(d.cover_window,2);
+    assert_eq!(d.cover_window, 1);
+    for _ in 0..3 {
+        d.sample_cover(Some(1024), Duration::from_millis(100));
+    }
+    assert_eq!(d.cover_window, 2);
 }
 
 #[test]

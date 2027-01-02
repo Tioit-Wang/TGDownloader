@@ -12,9 +12,9 @@ fn seed(app: tauri::AppHandle, bytes: Vec<u8>) -> i64 {
     let (db, root) = app.state::<(Store, String)>().inner();
     db.enqueue(1,root.clone(),vec![json!({"peer":"-7","message_id":1,"media_id":"document:4","size":bytes.len(),"path":"clip.webm"})]).unwrap();
     let job = db.claim_next(1, root.clone()).unwrap().unwrap();
-    let file=Path::new(root).join(job.row["path"].as_str().unwrap());
-    assert_ne!(file,Path::new(root).join("clip.webm"));
-    std::fs::write(&file,&bytes).unwrap();
+    let file = Path::new(root).join(job.row["path"].as_str().unwrap());
+    assert_ne!(file, Path::new(root).join("clip.webm"));
+    std::fs::write(&file, &bytes).unwrap();
     assert!(db.complete_job(job,json!({"file":file.canonicalize().unwrap(),"bytes":bytes.len(),"sha256":Sha256::digest(&bytes).iter().map(|b|format!("{b:02x}")).collect::<String>(),"reused":0,"ms":1})).unwrap());
     println!(
         "WebView2 generated VP8 WebM {} bytes; temporary receipt committed",
@@ -63,8 +63,13 @@ fn playback() {
     let fixture = include_str!("../../../../../scripts/check-video.mjs");
     let script = format!(
         "(async()=>{{ {} {}",
-        fixture.split_once("// BEGIN WEBVIEW VP8 FIXTURE").unwrap().1
-            .split_once("// END WEBVIEW VP8 FIXTURE").unwrap().0,
+        fixture
+            .split_once("// BEGIN WEBVIEW VP8 FIXTURE")
+            .unwrap()
+            .1
+            .split_once("// END WEBVIEW VP8 FIXTURE")
+            .unwrap()
+            .0,
         r#"
       const invoke=window.__TAURI_INTERNALS__.invoke;
       const lease=await invoke('seed',{bytes:Array.from(new Uint8Array(await chunks[0].arrayBuffer()))});

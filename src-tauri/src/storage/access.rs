@@ -119,7 +119,12 @@ impl Store {
         })
     }
     /// Diagnostic only. Never grants access: a new request must pass all normal guards.
-    pub(crate) fn cover_failure(&self, account: i64, peer: i64, error: &'static str) -> &'static str {
+    pub(crate) fn cover_failure(
+        &self,
+        account: i64,
+        peer: i64,
+        error: &'static str,
+    ) -> &'static str {
         self.call(move |c| {
             if cooling(c, account)? { return Ok("平台等待尚未结束"); }
             let Some((generation, revision, permission)) = current(c, account, peer)? else { return Ok(error) };

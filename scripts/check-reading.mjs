@@ -41,7 +41,7 @@ try{
  };
  await evaluate(`document.head.innerHTML='<meta http-equiv="Content-Security-Policy" content="default-src \\'none\\'; style-src \\'unsafe-inline\\'; img-src data: blob:"><style></style>';document.querySelector('style').textContent=${JSON.stringify(css)};document.body.innerHTML='<div id="root"></div>';void 0`);
  await evaluate(js);
- const {trace,error}=await evaluate('window.exerciseReading()');
+ const {trace,error}=await evaluate(`window.exerciseReading(${process.argv.includes('--history-top')})`);
  for(const fact of trace)console.log('UI_ASSERT '+JSON.stringify(fact));
  if(error){console.log('FIXTURE '+error);process.exitCode=1}
 }finally{

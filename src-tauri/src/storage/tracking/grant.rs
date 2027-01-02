@@ -117,8 +117,14 @@ pub(super) fn remote_head(
     if db.cooling(account).map_err(|_| "冷却状态异常")? {
         return Err("平台等待尚未结束");
     }
-    let reply=crate::links::access::history(worker,db,account,peer,json!({"method":"history","peer":peer,"page":{"cursor":0,"end":0,"ascending":false,"limit":1}}))?;
-    head(peer,reply)
+    let reply = crate::links::access::history(
+        worker,
+        db,
+        account,
+        peer,
+        json!({"method":"history","peer":peer,"page":{"cursor":0,"end":0,"ascending":false,"limit":1}}),
+    )?;
+    head(peer, reply)
 }
 
 impl Store {
@@ -178,30 +184,68 @@ pub async fn tracking_grant(
     request: Request,
     proxy: String,
 ) -> std::result::Result<Snapshot, &'static str> {
-    tauri::async_runtime::spawn_blocking(move||{
-        let account=account_id(&request.account)?;
-        let peer=request.peer.parse::<i64>().ok().filter(|p|*p<0&&p.to_string()==request.peer).ok_or("群组编号无效")?;
-        let (db,owner,root)=crate::links::download::context(&app)?;
-        if account!=owner||request.root!=root{return Err("账号或目录已改变")}
-        let fence=Fence{account,peer,generation:request.generation,relation:request.revision,grant:request.grant_revision,epoch:request.root_epoch};
-        let choice=request.choice;
-        if let Some(Some(rule))=&request.rules {rule.validate().map_err(|_|"订阅规则或相对目录无效")?;}
-        db.call(move|db|fence.check(db,choice.enabled)).map_err(|_|"跟踪或订阅状态已改变，请重新打开菜单")?;
-        let baseline=if choice.enabled {
-            let _permit=crate::storage::dispatch::direct(peer,crate::storage::dispatch::Work::Screen)?;
-            let verify=|| {
-                db.call(move|db|fence.check(db,true)).map_err(|_|"跟踪或订阅状态已改变，请重新打开菜单")?;
-                crate::links::access::guard(&db,account,&request.peer)
+    tauri::async_runtime::spawn_blocking(move || {
+        let account = account_id(&request.account)?;
+        let peer = request
+            .peer
+            .parse::<i64>()
+            .ok()
+            .filter(|p| *p < 0 && p.to_string() == request.peer)
+            .ok_or("群组编号无效")?;
+        let (db, owner, root) = crate::links::download::context(&app)?;
+        if account != owner || request.root != root {
+            return Err("账号或目录已改变");
+        }
+        let fence = Fence {
+            account,
+            peer,
+            generation: request.generation,
+            relation: request.revision,
+            grant: request.grant_revision,
+            epoch: request.root_epoch,
+        };
+        let choice = request.choice;
+        if let Some(Some(rule)) = &request.rules {
+            rule.validate().map_err(|_| "订阅规则或相对目录无效")?;
+        }
+        db.call(move |db| fence.check(db, choice.enabled))
+            .map_err(|_| "跟踪或订阅状态已改变，请重新打开菜单")?;
+        let baseline = if choice.enabled {
+            let _permit =
+                crate::storage::dispatch::direct(peer, crate::storage::dispatch::Work::Screen)?;
+            let verify = || {
+                db.call(move |db| fence.check(db, true))
+                    .map_err(|_| "跟踪或订阅状态已改变，请重新打开菜单")?;
+                crate::links::access::guard(&db, account, &request.peer)
             };
-            Some(crate::links::browse::with_checked_desktop_worker(&app,proxy,verify,|worker,user|{
-                if user!=account as u64{return Err("账号已变更")}
-                crate::links::access::checked_group(worker,&db,account,&request.peer,verify,|_|{})?;
-                verify()?;
-                remote_head(worker,&db,account,&request.peer)
-            })?)
-        }else{None};
-        db.commit_grant(fence,choice,baseline,request.rules).map_err(|_|"授权未提交，请核对跟踪、账号及目录状态")
-    }).await.map_err(|_|"订阅操作异常")?
+            Some(crate::links::browse::with_checked_desktop_worker(
+                &app,
+                proxy,
+                verify,
+                |worker, user| {
+                    if user != account as u64 {
+                        return Err("账号已变更");
+                    }
+                    crate::links::access::checked_group(
+                        worker,
+                        &db,
+                        account,
+                        &request.peer,
+                        verify,
+                        |_| {},
+                    )?;
+                    verify()?;
+                    remote_head(worker, &db, account, &request.peer)
+                },
+            )?)
+        } else {
+            None
+        };
+        db.commit_grant(fence, choice, baseline, request.rules)
+            .map_err(|_| "授权未提交，请核对跟踪、账号及目录状态")
+    })
+    .await
+    .map_err(|_| "订阅操作异常")?
 }
 
 #[cfg(test)]

@@ -14,7 +14,7 @@ const gates=[Promise.withResolvers(),Promise.withResolvers()];
 const fence={epoch:1,generation:1};
 let head=500,serial=0,saved,rawReads=0;
 let preferences={status:'all',category:'video',sort:'newest',filenameOnly:false};
-const date=id=>1704067200+id*86400;
+const date=id=>(head===1100?Date.UTC(2022,11,17,12)/1000+(id-150)*86400+(id>900?525*86400:0):1704067200+id*86400);
 const canvas=document.createElement('canvas');canvas.width=1280;canvas.height=720;
 const ctx=canvas.getContext('2d');ctx.fillStyle='#172033';ctx.fillRect(0,0,1280,720);ctx.fillStyle='#eee';ctx.fillRect(0,0,640,720);
 const poster=canvas.toDataURL('image/jpeg');
@@ -49,6 +49,7 @@ window.__TAURI_INTERNALS__={async invoke(cmd,args={}){
    const id=r.key.message;
    return {fence,target:slot(id===222?223:id),offset:0,seen:head,newCount:0,after:cursor(id+61),exact:id!==222,needsFetch:false,matched:head};
   }
+  if(r.op==='latest')return {fence,target:slot(head),offset:0,seen:head,newCount:0,after:null,exact:true,needsFetch:false,matched:head};
   if(r.query.status!=='all')return {fence,target:slot(statuses.indexOf(r.query.status)*10+1),offset:0,seen:head,newCount:0,after:null,exact:false,needsFetch:false,matched:2};
   const month=r.op==='date'?new Date(r.from*1000).getMonth()+1:0;
   const message=month?month===1?111:222:saved?.message;
@@ -96,8 +97,17 @@ const card=id=>$(`[data-message="${id}"]`);
 const offset=id=>Math.round(card(id).getBoundingClientRect().top-$('main').getBoundingClientRect().top);
 const button=text=>Array.from(document.querySelectorAll('button')).find(b=>b.textContent===text);
 const signal=group=>window.dispatchEvent(new CustomEvent('cadence-committed',{detail:{peer:group,account}}));
-window.exerciseReading=async()=>{
+window.exerciseReading=async(historyTop=false)=>{
  try{
+  if(historyTop){
+   head=1100;
+   open();await wait(()=>card(head),'open latest');
+   const pane=$('main');
+   const firstYear=()=>new Date(date(Number($('.candidate-slot[data-message]').dataset.message))*1000).getFullYear();
+   eq('latest window',2026,firstYear());
+   return {trace};
+   return {trace};
+  }
   open();await wait(()=>card(450)&&forces.length,'mount');await sleep(350);
   const mode=()=>$('.feed-modes [aria-pressed=true]')?.textContent;
   eq('default grouped by date','按时间分类',mode());
@@ -238,16 +248,13 @@ window.exerciseReading=async()=>{
   pane.scrollTop=0;await wait(()=>!topButton(),'manual return hides');
   $('main').scrollTop+=offset(450)-36;
   await wait(()=>saved?.message===450,'save');const stable=saved.offset;eq('A1 stable offset',36,Math.round(stable));
-  head+=2;open();await wait(()=>card(450)&&topButton(),'restore');await sleep(250);
-  eq('saved sequence restored','顺序列表',mode());
-  eq('A1 restored px',36,offset(450));eq('A1 seek cursor',463,pages.at(-1)[1]);
-  eq('A1 subpixel retained',stable,card(450).getBoundingClientRect().top-$('main').getBoundingClientRect().top);
+  head+=2;open();await wait(()=>card(head)&&!topButton(),'reopen latest');await sleep(250);
+  eq('latest clears history cursor',0,pages.at(-1)[1]);
   const reads=rawReads;signal('-8');await sleep(100);eq('T3d other peer ignored',reads,rawReads);
-  signal(peer);await wait(()=>rawReads>reads,'cadence event');await sleep(200);eq('A1 replay stable',36,offset(450));
-  const beforeUpdate=rawReads;head+=2;signal(peer);await wait(()=>rawReads>beforeUpdate,'live update');await sleep(220);
-  eq('A1 live update pinned',36,offset(450));
+  eq('saved watermark advances',true,saved.seen>=head);
+  eq('A1 replay stays latest',head,Number($('.candidate-slot[data-message]').dataset.message));
   signal(peer);await sleep(250);eq('no banner, month or counts',false,!!$('.feed-time,.feed-latest')||/返回最新|条新资源|\d{4} 年 \d+ 月/.test(pane.innerText));
-  clearOfContent('scrolled');topButton().click();await wait(()=>card(head)&&pane.scrollTop===0&&!topButton(),'latest');await sleep(320);eq('A1 latest watermark',head,saved.seen);
+  pane.scrollTop=24;await wait(topButton,'latest scroll');clearOfContent('scrolled');topButton().click();await wait(()=>card(head)&&pane.scrollTop===0&&!topButton(),'latest');await sleep(320);eq('A1 latest watermark',head,saved.seen);
   pane.style.setProperty('width','340px','important');await sleep(150);
   button('按时间分类').click();await wait(()=>$('.feed-day'),'restore grouped display');
   eq('narrow tools fit pane',true,pane.scrollWidth<=pane.clientWidth+1);

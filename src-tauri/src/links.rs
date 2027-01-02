@@ -1,12 +1,12 @@
 pub mod access;
-pub mod cadence;
-pub mod nearby;
 pub mod browse;
+pub mod cadence;
 pub mod discovery;
 pub mod download;
 pub mod history;
 pub mod idle;
 pub(crate) mod intake;
+pub mod nearby;
 pub(crate) mod remote;
 pub mod sync_all;
 #[derive(Default)]
@@ -135,7 +135,11 @@ fn parse(line: &str) -> Option<Link> {
         }
         _ => return None,
     };
-    Some(Link { peer, id, single: false })
+    Some(Link {
+        peer,
+        id,
+        single: false,
+    })
 }
 pub(crate) fn query(w: &mut Worker, req: Value) -> Result<Value> {
     let id = w.send(req, Duration::from_secs(40)).map_err(ipc_failure)?;
@@ -162,7 +166,9 @@ pub(crate) fn query(w: &mut Worker, req: Value) -> Result<Value> {
                 _ => 0,
             },
         );
-        if code == "cover_batch_expired" { return Err("封面引用已过期"); }
+        if code == "cover_batch_expired" {
+            return Err("封面引用已过期");
+        }
         return Err(failure.signal());
     }
     Ok(event.data)
@@ -397,7 +403,12 @@ fn group_preview(
     let id = peer.parse::<i64>().map_err(|_| "群组编号无效")?;
     let scope @ (generation, revision, epoch) = db.browse_scope(user, id, visit, idle)?;
     let check = || {
-        if idle && (!cadence::index_allowed() || db.sync_paused(user,id).map_err(|_|"同步状态不可用")?) {return Err("后台索引已暂停")}
+        if idle
+            && (!cadence::index_allowed()
+                || db.sync_paused(user, id).map_err(|_| "同步状态不可用")?)
+        {
+            return Err("后台索引已暂停");
+        }
         if db.browse_scope(user, id, visit, idle)? != scope {
             return Err("跟踪状态已变更");
         }
@@ -450,12 +461,20 @@ fn group_preview(
             let progress = db.catalog_progress(ticket).map_err(|_| "索引已变更")?;
             permit.before_send(check)?;
             let mut measured = 0;
-            let data = access::history_receipt(worker,&db,user,peer,candidate.request(peer),|receipt| {
-                measured=receipt.measured();
-                if idle && let Ok(mut d)=crate::storage::dispatch::SHARED.lock() {
-                    d.idle_metadata(user,generation,receipt,std::time::Instant::now());
-                }
-            }).inspect_err(|_| permit.failed())?;
+            let data = access::history_receipt(
+                worker,
+                &db,
+                user,
+                peer,
+                candidate.request(peer),
+                |receipt| {
+                    measured = receipt.measured();
+                    if idle && let Ok(mut d) = crate::storage::dispatch::SHARED.lock() {
+                        d.idle_metadata(user, generation, receipt, std::time::Instant::now());
+                    }
+                },
+            )
+            .inspect_err(|_| permit.failed())?;
             permit.success(measured);
             permit.current(check)?;
             let mut committed = ticket;

@@ -4,8 +4,8 @@ use super::{Error, Result, Store};
 mod backoff;
 mod paths;
 pub(crate) use paths::{allocated_path, occupied};
-mod space;
 mod authorization;
+mod space;
 pub(super) use authorization::ORIGIN_SCHEMA;
 pub use backoff::Backoff;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
@@ -56,10 +56,19 @@ impl Store {
         root: &str,
         rows: Vec<Value>,
     ) -> Result<usize> {
-        Self::insert_from(tx,account,root,rows,"manual",None)
+        Self::insert_from(tx, account, root, rows, "manual", None)
     }
-    pub(crate) fn insert_from(tx: &rusqlite::Transaction<'_>, account:i64, root:&str, rows:Vec<Value>, origin:&str, candidate:Option<i64>) -> Result<usize> {
-        if (origin=="subscription") != candidate.is_some() { return Err(Error::StalePage); }
+    pub(crate) fn insert_from(
+        tx: &rusqlite::Transaction<'_>,
+        account: i64,
+        root: &str,
+        rows: Vec<Value>,
+        origin: &str,
+        candidate: Option<i64>,
+    ) -> Result<usize> {
+        if (origin == "subscription") != candidate.is_some() {
+            return Err(Error::StalePage);
+        }
         let mut inserted = 0;
         for row in rows {
             let peer = row["peer"]
@@ -70,8 +79,12 @@ impl Store {
             // Hidden tombstones (cancelled/removed) never block a new request.
             // `attempt` is deliberately preserved so a late engine lease can
             // never complete a re-enqueued row that reuses the same rowid.
-            let title = row["title"].as_str().filter(|s| !s.is_empty() && s.len() <= 1024);
-            let poster = row["poster"].as_str().filter(|s| s.starts_with("/9j/") && s.len() <= 12288);
+            let title = row["title"]
+                .as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 1024);
+            let poster = row["poster"]
+                .as_str()
+                .filter(|s| s.starts_with("/9j/") && s.len() <= 12288);
             inserted+=tx.execute("INSERT INTO tasks(account,peer,message,media,bytes,root,relative,layout,path_slot,write_authorized,origin,candidate_id,source_title,source_poster)
                   VALUES(?,?,?,?,?,?,?,?,?,1,?,?,?,?) ON CONFLICT(account,peer,message,media) DO UPDATE SET
                   source_title=excluded.source_title,source_poster=excluded.source_poster,
@@ -125,12 +138,23 @@ impl Store {
         })
     }
     pub fn claim_next(&self, account: i64, root: String) -> Result<Option<Job>> {
-        self.claim_scoped(account,root,false)
+        self.claim_scoped(account, root, false)
     }
-    pub(crate) fn claim_scoped(&self,account:i64,root:String,automatic:bool)->Result<Option<Job>> {
+    pub(crate) fn claim_scoped(
+        &self,
+        account: i64,
+        root: String,
+        automatic: bool,
+    ) -> Result<Option<Job>> {
         self.claim_permitted(account, root, automatic, true)
     }
-    pub(crate) fn claim_permitted(&self,account:i64,root:String,automatic:bool,subscriptions:bool)->Result<Option<Job>> {
+    pub(crate) fn claim_permitted(
+        &self,
+        account: i64,
+        root: String,
+        automatic: bool,
+        subscriptions: bool,
+    ) -> Result<Option<Job>> {
         self.call(move|db|{
             let job=db.query_row("UPDATE tasks SET state='downloading',started=0,attempt=attempt+1,reason=NULL,available=0
                 WHERE rowid=(SELECT rowid FROM tasks WHERE account=? AND root=? AND relative IS NOT NULL
@@ -255,7 +279,12 @@ impl Store {
     pub fn queue_rows(&self, account: i64, root: String) -> Result<Vec<Value>> {
         self.download_rows(account, root, Vec::new())
     }
-    pub(crate) fn download_rows(&self, account: i64, root: String, known_posters: Vec<i64>) -> Result<Vec<Value>> {
+    pub(crate) fn download_rows(
+        &self,
+        account: i64,
+        root: String,
+        known_posters: Vec<i64>,
+    ) -> Result<Vec<Value>> {
         self.call(move|db|{
             let known = serde_json::to_string(&known_posters).map_err(|_| Error::StalePage)?;
             // Cancelled rows stay as internal lease tombstones and removed rows

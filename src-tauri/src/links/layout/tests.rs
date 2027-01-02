@@ -61,7 +61,10 @@ fn classified_paths_survive_queue_reopen() {
     let fresh = apply(job.row["layout"].as_str().unwrap(), &m, media(&m).unwrap()).unwrap();
     assert_eq!(fresh["path"], video["path"]);
     assert_eq!(job.row["path_slot"], 0);
-    assert_eq!(job.row["path"], crate::storage::queue::allocated_path(1, &fresh, 0).unwrap());
+    assert_eq!(
+        job.row["path"],
+        crate::storage::queue::allocated_path(1, &fresh, 0).unwrap()
+    );
     assert_eq!(
         Filter::all().select(&m).unwrap()["path"],
         "-10/1_document_55.mp4"

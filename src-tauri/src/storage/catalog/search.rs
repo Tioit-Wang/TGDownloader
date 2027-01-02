@@ -185,7 +185,9 @@ pub(super) fn filter(
         "coalesce(filename,'')||char(10)||title||char(10)||coalesce(json_extract(metadata,'$.title'),'')||char(10)||coalesce(json_extract(metadata,'$.caption'),'')||char(10)||coalesce(json_extract(metadata,'$.description'),'')"
     };
     for term in input.text.split_whitespace() {
-        result.predicate.push_str(&format!(" AND instr(lower({fields}),lower(?))>0"));
+        result
+            .predicate
+            .push_str(&format!(" AND instr(lower({fields}),lower(?))>0"));
         result.args.push(term.to_owned().into());
     }
     Ok(result)
@@ -364,7 +366,10 @@ pub(crate) fn search(db: &Connection, account: i64, root: &str, mut input: Query
         predicate.push_str(&format!(" AND ({rank},id)<(?,?)"));
         args.extend([Sql::from(a.rank), a.id.into()]);
     }
-    let sql = format!("{ITEMS} SELECT id,{rank},{ROW_COLUMNS},protected FROM classified c JOIN catalog_roots r ON r.account=?1 {predicate} ORDER BY {rank} DESC,id DESC LIMIT {}", limit + 1);
+    let sql = format!(
+        "{ITEMS} SELECT id,{rank},{ROW_COLUMNS},protected FROM classified c JOIN catalog_roots r ON r.account=?1 {predicate} ORDER BY {rank} DESC,id DESC LIMIT {}",
+        limit + 1
+    );
     let mut stmt = db.prepare(&sql)?;
     let mut found = stmt.query(rusqlite::params_from_iter(&args))?;
     let mut rows = Vec::new();
@@ -384,10 +389,16 @@ pub(crate) fn search(db: &Connection, account: i64, root: &str, mut input: Query
         let mut row = search_row(r, rows.len() + 1)?;
         // The flat list is read-only for downloads, not for playback. Keep
         // any original source restriction separate from this UI restriction.
-        row["previewAllowed"] = json!(r.get_ref(16)? == rusqlite::types::ValueRef::Integer(0)
-            && row["downloadBlocked"].is_null() && row["size"].as_u64().is_some_and(|n| n > 0)
-            && row["removed"] == false
-            && matches!(row["catalog"]["remote"].as_str(), Some("normal" | "replaced")));
+        row["previewAllowed"] = json!(
+            r.get_ref(16)? == rusqlite::types::ValueRef::Integer(0)
+                && row["downloadBlocked"].is_null()
+                && row["size"].as_u64().is_some_and(|n| n > 0)
+                && row["removed"] == false
+                && matches!(
+                    row["catalog"]["remote"].as_str(),
+                    Some("normal" | "replaced")
+                )
+        );
         row["downloadBlocked"] = json!("请定位到原群核验后下载");
         rows.push(row);
     }
@@ -403,7 +414,8 @@ const ROW_COLUMNS: &str = "metadata,peer,message,item,current_version,published,
 
 fn search_row(r: &rusqlite::Row<'_>, line: usize) -> Result<Value> {
     let mut row: Value = serde_json::from_str(
-        &r.get::<_, Option<String>>(2)?.unwrap_or_else(|| "{}".into()),
+        &r.get::<_, Option<String>>(2)?
+            .unwrap_or_else(|| "{}".into()),
     )
     .map_err(|_| Error::StalePage)?;
     if !row.is_object() {
@@ -519,24 +531,43 @@ pub(super) fn local<T: Send + 'static>(
 // Keep the full-catalog scan off the connection used by the download dispatcher.
 // Capture the trusted profile path and fence on the owning connection, then recheck
 // account, workspace and group visibility before returning the read-only snapshot.
-fn message_search(app: tauri::AppHandle, account: String, root: String, query: Query) -> Ipc<Value> {
+fn message_search(
+    app: tauri::AppHandle,
+    account: String,
+    root: String,
+    query: Query,
+) -> Ipc<Value> {
     static READER: std::sync::Mutex<()> = std::sync::Mutex::new(());
     static LATEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     use std::sync::atomic::Ordering;
     const STALE: &str = "消息索引范围已改变，请重新查询";
     let ticket = LATEST.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
     let _reader = READER.lock().map_err(|_| STALE)?;
-    if ticket != LATEST.load(Ordering::SeqCst) { return Err(STALE); }
+    if ticket != LATEST.load(Ordering::SeqCst) {
+        return Err(STALE);
+    }
     let (store, user, selected) = crate::links::download::context(&app)?;
-    if account != user.to_string() || selected != root { return Err(STALE); }
-    let canonical = Path::new(&root).canonicalize().ok()
-        .and_then(|p| p.into_os_string().into_string().ok()).ok_or(STALE)?;
+    if account != user.to_string() || selected != root {
+        return Err(STALE);
+    }
+    let canonical = Path::new(&root)
+        .canonicalize()
+        .ok()
+        .and_then(|p| p.into_os_string().into_string().ok())
+        .ok_or(STALE)?;
     let path = crate::workspace::data_dir(&app)?.join("tasks.db");
     let check_root = canonical.clone();
-    let expected = store.call(move |db| messages::snapshot(db, user, &check_root)).map_err(|_| STALE)?;
-    let value = messages::read_snapshot(&path, user, &canonical, &expected, query).map_err(|_| STALE)?;
-    if ticket != LATEST.load(Ordering::SeqCst) ||
-        store.call(move |db| messages::snapshot(db, user, &canonical)).map_err(|_| STALE)? != expected {
+    let expected = store
+        .call(move |db| messages::snapshot(db, user, &check_root))
+        .map_err(|_| STALE)?;
+    let value =
+        messages::read_snapshot(&path, user, &canonical, &expected, query).map_err(|_| STALE)?;
+    if ticket != LATEST.load(Ordering::SeqCst)
+        || store
+            .call(move |db| messages::snapshot(db, user, &canonical))
+            .map_err(|_| STALE)?
+            != expected
+    {
         return Err(STALE);
     }
     Ok(value)
@@ -550,7 +581,9 @@ pub async fn catalog_search(
     query: Query,
 ) -> Ipc<Value> {
     tauri::async_runtime::spawn_blocking(move || {
-        if query.messages { return message_search(app, account, root, query); }
+        if query.messages {
+            return message_search(app, account, root, query);
+        }
         local(app, account, root, move |db, user, path| {
             search(db, user, path, query)
         })

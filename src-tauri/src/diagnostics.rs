@@ -51,7 +51,31 @@ pub(crate) fn mark(stage: &'static str, value: u64, count: u64) {
     }) else {
         return;
     };
-    if SENT.fetch_add(1, Ordering::Relaxed) < 4096 {
+    if SENT.fetch_add(1, Ordering::Relaxed) < 16384
+        && matches!(
+            stage,
+            "range-enter"
+                | "range-join"
+                | "range-admit"
+                | "range-position"
+                | "range-local"
+                | "range-reply"
+                | "range-retired"
+                | "range-fetched"
+                | "part-start"
+                | "part-failed"
+                | "part-elapsed"
+                | "checkpoint-hit"
+                | "checkpoint-miss"
+                | "part-memory"
+                | "part-disk"
+                | "part-network"
+                | "disk-miss"
+                | "backend-open"
+                | "pace"
+                | "network-read"
+        )
+    {
         use std::io::Write;
         let _ = writeln!(
             std::io::stderr().lock(),

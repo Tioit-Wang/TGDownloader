@@ -37,15 +37,15 @@ fn a1_offline_wait_and_backoff_do_not_revoke() {
     }
     assert_eq!(calls(&mut offline), 1);
     assert!(guard(&db, 1, "-7").is_err());
-    assert_eq!(db.cover_failure(1,-7,"original"), "群组核验暂缓5秒");
-    assert_eq!(db.cover_failure(1,-8,"original"), "original");
-    assert_eq!(db.cover_failure(2,-7,"original"), "original");
+    assert_eq!(db.cover_failure(1, -7, "original"), "群组核验暂缓5秒");
+    assert_eq!(db.cover_failure(1, -8, "original"), "original");
+    assert_eq!(db.cover_failure(2, -7, "original"), "original");
     sql(&db, "UPDATE access_checks SET retry=unixepoch()+10");
-    assert_eq!(db.cover_failure(1,-7,"original"), "群组核验暂缓10秒");
+    assert_eq!(db.cover_failure(1, -7, "original"), "群组核验暂缓10秒");
     sql(&db, "UPDATE access_checks SET retry=unixepoch()+60");
-    assert_eq!(db.cover_failure(1,-7,"original"), "群组核验暂缓");
+    assert_eq!(db.cover_failure(1, -7, "original"), "群组核验暂缓");
     sql(&db, "UPDATE access_checks SET retry=0");
-    assert_eq!(db.cover_failure(1,-7,"original"), "original");
+    assert_eq!(db.cover_failure(1, -7, "original"), "original");
     let mut wait = open("counts-wait").unwrap();
     for _ in 0..5 {
         assert_eq!(
@@ -55,8 +55,8 @@ fn a1_offline_wait_and_backoff_do_not_revoke() {
     }
     assert_eq!(calls(&mut wait), 1);
     assert!(db.cooling(1).unwrap());
-    assert!(db.remaining_wait(1).unwrap()>0);
-    assert_eq!(db.remaining_wait(2).unwrap(),0);
+    assert!(db.remaining_wait(1).unwrap() > 0);
+    assert_eq!(db.remaining_wait(2).unwrap(), 0);
     assert!(background(&db, 1, "-7").is_err());
     let s = db.tracking(1).unwrap();
     assert_eq!(s.groups.len(), 1);
@@ -124,7 +124,13 @@ fn a3_busy_lease_expiry_rejects_late_denial_and_wrong_login() {
 }
 #[test]
 fn cover_checks_only_target_unless_address_is_missing() {
-    for (mode, ok, requests) in [("ok",true,1),("wrong",false,1),("fallback",true,2),("restricted",true,1),("wait",false,1)] {
+    for (mode, ok, requests) in [
+        ("ok", true, 1),
+        ("wrong", false, 1),
+        ("fallback", true, 2),
+        ("restricted", true, 1),
+        ("wait", false, 1),
+    ] {
         let (_root, db, _) = fixture();
         let mut w = open(&format!("target-dialog-{mode}")).unwrap();
         let result = checked_dialog(&mut w, &db, 1, "-7", || Ok(()), |_| {}, true);
@@ -161,7 +167,10 @@ fn ambiguous_evidence_never_revokes_or_restores() {
     assert_eq!(dialog(&[], "-7"), Evidence::Unavailable);
     let (_root, db, g) = fixture();
     // Simulate a relationship persisted as restricted by an older build.
-    sql(&db, "UPDATE tracked_groups SET permission='restricted', revision=2; UPDATE tracking_prepare SET revision=2");
+    sql(
+        &db,
+        "UPDATE tracked_groups SET permission='restricted', revision=2; UPDATE tracking_prepare SET revision=2",
+    );
     assert!(guard(&db, 1, "-7").is_err());
     for (mode, listed) in [("counts-wrong", true), ("counts-ok", false)] {
         let mut w = open(mode).unwrap();

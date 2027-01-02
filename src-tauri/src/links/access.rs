@@ -77,7 +77,12 @@ fn directed(
     }
     match event.kind {
         Kind::Result => Ok((Evidence::Allowed, Some(event.data))),
-        Kind::Error if matches!(event.data.as_str(), Some(super::PLATFORM_WAIT | "transport_flood")) => {
+        Kind::Error
+            if matches!(
+                event.data.as_str(),
+                Some(super::PLATFORM_WAIT | "transport_flood")
+            ) =>
+        {
             db.scan_wait(account, download::wait_seconds(worker))
                 .map_err(|_| "保存冷却失败")?;
             Ok((Evidence::Unavailable, None))
@@ -291,7 +296,9 @@ pub(super) fn checked_dialog(
             // Only an explicit absence of an address/dialog allows a fresh
             // snapshot. Never turn a wait, denial or malformed reply into one.
             if !row.is_null() {
-                if row["id"] != peer { return Err(STALE); }
+                if row["id"] != peer {
+                    return Err(STALE);
+                }
                 return Ok(vec![row]);
             }
         }

@@ -1,33 +1,54 @@
-body.fp-detached {margin:0;display:flex;overflow:hidden;background:#08121b;pointer-events:auto}
-.fp-detached .fp-window {position:relative;flex:1;border:0;border-radius:0;box-shadow:none;animation:none}
-.fp-detached .fp-head {cursor:default}
+/* 独立播放器窗口：无圆角无边框的桌面舞台，右侧列表为独立深色抽屉 */
+body.fp-detached {margin:0;display:flex;overflow:hidden;background:#04080c;pointer-events:auto}
+
+.fp-detached .fp-window {position:relative;flex:1 1 auto;min-width:0;border:0;border-radius:0;box-shadow:none;background:#05090d;animation:none}
+.fp-detached .fp-head {cursor:default;padding:16px 20px 44px}
+.fp-detached .fp-controls {gap:10px;padding:62px 22px 16px}
+
 .fp-detached #sidebar {display:contents}
-.fp-detached .fp-list {position:relative;flex:0 0 clamp(180px,30vw,320px);border:0;border-left:1px solid var(--fp-line);border-radius:0;box-shadow:none;animation:none}
+.fp-detached .fp-list {
+  position:relative;
+  z-index:2;
+  flex:0 0 clamp(216px,27vw,320px);
+  border:0;
+  border-left:1px solid rgba(255,255,255,.08);
+  border-radius:0;
+  box-shadow:-18px 0 46px rgba(0,0,0,.26);
+  background:rgba(8,15,22,.8);
+  -webkit-backdrop-filter:blur(24px) saturate(135%);
+  backdrop-filter:blur(24px) saturate(135%);
+  animation:none;
+}
 .fp-detached[data-idle=true] #sidebar .fp-list {visibility:visible}
+
 .fp-detached .fp-stage :is(canvas,video) {transform:var(--orientation)}
 .fp-detached .fp-stage > img {width:100%;height:100%;object-fit:contain;touch-action:none}
 .fp-detached output {position:absolute;top:45%;left:10%;width:80%;text-align:center;pointer-events:none}
-.fp-detached #seek::-webkit-slider-runnable-track {background:var(--track,rgba(255,255,255,.18))}
+
+.fp-detached #seek::-webkit-slider-runnable-track {height:5px;border-radius:999px;background:var(--track,rgba(255,255,255,.18))}
+.fp-detached #seek::-moz-range-track {height:5px;border-radius:999px;background:rgba(255,255,255,.18)}
+.fp-detached #seek::-moz-range-progress {height:5px;border-radius:999px;background:#64dfcc}
 .fp-detached[data-kind=image] #seek {visibility:hidden}
 .fp-detached .fp-menu {max-height:min(380px,100cqh - 72px)}
 .fp-detached .fp-toast {margin:0}
+
 @container (max-width: 460px) {
-  .fp-detached .fp-head {padding:6px 7px 18px;gap:4px}
-  .fp-detached .fp-actions {gap:1px}
-  .fp-detached .fp-actions .fp-btn {width:28px;height:30px}
-  .fp-detached .fp-controls {padding:18px 8px 8px}
+  .fp-detached .fp-head {padding:10px 10px 28px;gap:6px}
+  .fp-detached .fp-actions {gap:2px}
+  .fp-detached .fp-actions .fp-btn {width:28px;height:28px}
+  .fp-detached .fp-controls {padding:44px 12px 12px;gap:8px}
 }
 @container (max-width: 330px) {
-  .fp-detached .fp-head {flex-wrap:wrap}
+  .fp-detached .fp-head {flex-wrap:wrap;padding:8px 8px 22px;gap:4px}
   .fp-detached .fp-titles {flex-basis:100%}
   .fp-detached .fp-meta {display:none}
   .fp-detached .fp-buttons {justify-content:space-between}
   .fp-detached .fp-spacer {display:none}
-  .fp-detached .fp-menu-wrap .fp-menu {bottom:82px;max-height:calc(100cqh - 90px)}
+  .fp-detached .fp-menu-wrap .fp-menu {bottom:92px;max-height:calc(100cqh - 104px)}
 }
 @media(max-width:565px) {
-  .fp-detached .fp-list {flex-basis:145px}
-  .fp-detached .fp-list-head {padding:6px;gap:3px}
+  .fp-detached .fp-list {flex-basis:152px;background:rgba(8,15,22,.86)}
+  .fp-detached .fp-list-head {padding:10px 6px;gap:4px}
   .fp-detached .fp-item-thumb,.fp-detached .fp-item-state {display:none}
-  .fp-detached .fp-items .fp-item {display:flex;gap:4px;padding:6px 3px}
+  .fp-detached .fp-items .fp-item {display:flex;gap:5px;padding:7px 5px}
 }

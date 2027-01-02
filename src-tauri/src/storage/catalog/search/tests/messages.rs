@@ -9,14 +9,18 @@ fn ingest(db: &Store, peer: i64, title: &str, mut items: Vec<Value>) {
         item["chat"] = chat.clone();
     }
     db.call(move |c| {
-        c.execute("INSERT INTO tracked_groups(account,peer,dialog,sort_key) VALUES(1,?,?,0)",
-                  params![peer, chat.to_string()])?;
+        c.execute(
+            "INSERT INTO tracked_groups(account,peer,dialog,sort_key) VALUES(1,?,?,0)",
+            params![peer, chat.to_string()],
+        )?;
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     let t = db.catalog_ticket(1, peer).unwrap();
-    let (page, rows) = crate::links::intake::scanned_page(
-        t, json!({"items":items,"next_cursor":null}), None,
-    ).unwrap().unwrap();
+    let (page, rows) =
+        crate::links::intake::scanned_page(t, json!({"items":items,"next_cursor":null}), None)
+            .unwrap()
+            .unwrap();
     db.catalog_commit_preview(t, page, rows).unwrap();
 }
 
@@ -35,11 +39,17 @@ fn trio(db: &Store) {
                                        "mime":"video/mp4","width":1280,"height":720}]);
     let mut album = vec![clip];
     for id in (1..=5).rev() {
-        let name = if id == 1 { "日落.jpg".to_string() } else { format!("海岸{id}.jpg") };
-        album.push(json!({"id":id,"group_id":"-5000000000000000001","date":DATE+3*86400-6+id,
+        let name = if id == 1 {
+            "日落.jpg".to_string()
+        } else {
+            format!("海岸{id}.jpg")
+        };
+        album.push(
+            json!({"id":id,"group_id":"-5000000000000000001","date":DATE+3*86400-6+id,
             "protected":false,"text":if id == 1 {"中文游记 · 傍晚的海边"} else {""},
             "media":{"id":format!("photo:{id}"),"kind":"photo","mime":"image/jpeg",
-                     "width":1280,"height":800,"size":200000,"name":name}}));
+                     "width":1280,"height":800,"size":200000,"name":name}}),
+        );
     }
     ingest(db, -11, "城市影像", album);
     ingest(db, -12, "旅途放映室", vec![video("clip.mp4", 2)]);
@@ -93,9 +103,14 @@ fn export_message_search_fixture() {
             db.call(move |c| {
                 c.execute("VACUUM INTO ?", [dest.to_str().unwrap()])?;
                 Ok(())
-            }).unwrap();
+            })
+            .unwrap();
         }
-        std::fs::write(path, serde_json::to_vec_pretty(&json!({"text":"中文","page":page})).unwrap()).unwrap();
+        std::fs::write(
+            path,
+            serde_json::to_vec_pretty(&json!({"text":"中文","page":page})).unwrap(),
+        )
+        .unwrap();
     }
 }
 
@@ -118,11 +133,20 @@ fn caption_scope_literal_terms_and_same_member_filters() {
         (json!({"text":"旅行 随拍"}), 0),
         (json!({"text":"日落","category":"video"}), 0),
         (json!({"text":"日落","minBytes":300000}), 0),
-        (json!({"text":"游记","category":"video","maxBytes":300000}), 0),
+        (
+            json!({"text":"游记","category":"video","maxBytes":300000}),
+            0,
+        ),
         (json!({"text":"游记","category":"image","minEdge":1000}), 0),
-        (json!({"text":"游记","category":"video","to":DATE+3*86400-1}), 0),
+        (
+            json!({"text":"游记","category":"video","to":DATE+3*86400-1}),
+            0,
+        ),
         (json!({"text":"中文","to":DATE+2*86400}), 2),
-        (json!({"text":"中文","filenameOnly":true,"category":"image"}), 0),
+        (
+            json!({"text":"中文","filenameOnly":true,"category":"image"}),
+            0,
+        ),
         (json!({"text":"游记","blockedMedia":["photo:1"]}), 0),
         (json!({"text":"旅行","blockedMedia":["document:801"]}), 0),
         (json!({"text":"旅行","blockedMedia":["document:800"]}), 0),
@@ -142,11 +166,20 @@ fn caption_scope_literal_terms_and_same_member_filters() {
 fn resource_preview_never_removes_download_or_source_guards() {
     let (_tmp, db, root) = fixture();
     trio(&db);
-    let flat = || run(&db, &root, json!({"category":"video","includeRemoved":true}));
+    let flat = || {
+        run(
+            &db,
+            &root,
+            json!({"category":"video","includeRemoved":true}),
+        )
+    };
     let page = flat();
     let rows = page["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 3);
-    assert!(rows.iter().all(|r| r["previewAllowed"] == true && r["downloadBlocked"].is_string()));
+    assert!(
+        rows.iter()
+            .all(|r| r["previewAllowed"] == true && r["downloadBlocked"].is_string())
+    );
     db.call(|c| {
         c.execute_batch("UPDATE tracked_groups SET dialog=json_set(dialog,'$.protected',json('true')) WHERE peer=-11")?;
         Ok(())
@@ -162,7 +195,10 @@ fn resource_preview_never_removes_download_or_source_guards() {
     let page = flat();
     let rows = page["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 3);
-    assert!(rows.iter().all(|r| r["previewAllowed"] == false && r["downloadBlocked"].is_string()));
+    assert!(
+        rows.iter()
+            .all(|r| r["previewAllowed"] == false && r["downloadBlocked"].is_string())
+    );
     assert_eq!(db.task_count(1).unwrap(), 0);
 }
 
@@ -181,8 +217,16 @@ fn scope_permissions_remote_edits_and_download_guards() {
         "UPDATE catalog_items SET remote='deleted' WHERE message=6",
         "UPDATE catalog_items SET remote='replaced',current_version='replacement' WHERE message=6",
     ] {
-        db.call(move |c| { c.execute_batch(change)?; Ok(()) }).unwrap();
-        assert_eq!(messages(&db, &root, query.clone())["matched"], 0, "{change}");
+        db.call(move |c| {
+            c.execute_batch(change)?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            messages(&db, &root, query.clone())["matched"],
+            0,
+            "{change}"
+        );
     }
     db.call(move |c| {
         c.execute_batch("UPDATE catalog_items SET current_version='document:800' WHERE message=6;
@@ -195,11 +239,15 @@ fn scope_permissions_remote_edits_and_download_guards() {
     assert_eq!(p["matched"], 3);
     assert_eq!(p["posts"][0]["rows"][5]["downloadBlocked"], "keep");
     db.call(move |c| {
-        let q = || Query { messages:true, ..Default::default() };
+        let q = || Query {
+            messages: true,
+            ..Default::default()
+        };
         assert!(search(c, 1, "wrong", q()).is_err());
         assert!(search(c, 2, &root, q()).is_err());
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
 }
 
 #[test]
@@ -226,7 +274,7 @@ fn whole_posts_keyset_repeated_dates_and_invalid_albums() {
     assert_eq!(first["matched"], 28);
     assert_eq!(first["posts"].as_array().unwrap().len(), 24);
     assert_eq!(first["posts"][0]["rows"].as_array().unwrap().len(), 6);
-    assert_eq!(first["posts"][0]["published"], DATE + 3*86400);
+    assert_eq!(first["posts"][0]["published"], DATE + 3 * 86400);
     let last = messages(&db, &root, json!({"after":first["after"]}));
     assert_eq!(last["posts"].as_array().unwrap().len(), 4);
     assert_eq!(last["counts"], first["counts"]);
@@ -247,7 +295,8 @@ fn whole_posts_keyset_repeated_dates_and_invalid_albums() {
         let q = serde_json::from_value(json!({"messages":true,"after":first["after"]})).unwrap();
         assert!(matches!(search(c, 1, &root, q), Err(Error::StalePage)));
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
 }
 
 #[test]
@@ -255,11 +304,15 @@ fn current_version_receipts_status_and_favorite_variant() {
     let (_tmp, db, root) = fixture();
     trio(&db);
     db.call(|c| {
-        c.execute("INSERT INTO catalog_files(resource,version,source,root,relative,digest)
+        c.execute(
+            "INSERT INTO catalog_files(resource,version,source,root,relative,digest)
                    SELECT i.id,i.current_version,'document:801',r.root,'sample.mp4','sample'
-                   FROM catalog_items i JOIN catalog_roots r ON r.account=1 WHERE message=6", [])?;
+                   FROM catalog_items i JOIN catalog_roots r ON r.account=1 WHERE message=6",
+            [],
+        )?;
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     let p = messages(&db, &root, json!({"status":"downloaded","text":"游记"}));
     assert_eq!(p["matched"], 1);
     assert_eq!(p["counts"]["image"], 0);
@@ -272,11 +325,18 @@ fn current_version_receipts_status_and_favorite_variant() {
     let p = messages(&db, &root, favorite);
     assert_eq!(p["matched"], 1);
     assert_eq!(p["posts"][0]["rows"].as_array().unwrap().len(), 5);
-    db.call(|c| { c.execute("UPDATE catalog_files SET missing=1", [])?; Ok(()) }).unwrap();
+    db.call(|c| {
+        c.execute("UPDATE catalog_files SET missing=1", [])?;
+        Ok(())
+    })
+    .unwrap();
     let p = messages(&db, &root, json!({"status":"missing"}));
     assert_eq!(p["matched"], 1);
     assert_eq!(p["posts"][0]["rows"][5]["catalog"]["local"], "missing");
-    assert_eq!(messages(&db, &root, json!({"status":"downloaded"}))["matched"], 0);
+    assert_eq!(
+        messages(&db, &root, json!({"status":"downloaded"}))["matched"],
+        0
+    );
     assert_eq!(db.task_count(1).unwrap(), 0);
 }
 
@@ -285,14 +345,33 @@ fn message_reader_does_not_wait_for_download_writer_or_accept_revoked_scope() {
     let (tmp, db, root) = fixture();
     trio(&db);
     let canonical = root.clone();
-    let expected = db.call(move |c| super::super::messages::snapshot(c, 1, &canonical)).unwrap();
+    let expected = db
+        .call(move |c| super::super::messages::snapshot(c, 1, &canonical))
+        .unwrap();
     let file = tmp.path().join("db");
-    let read = || super::super::messages::read_snapshot(&file, 1, &root, &expected,
-        serde_json::from_value(json!({"messages":true,"text":"中文"})).unwrap());
+    let read = || {
+        super::super::messages::read_snapshot(
+            &file,
+            1,
+            &root,
+            &expected,
+            serde_json::from_value(json!({"messages":true,"text":"中文"})).unwrap(),
+        )
+    };
     let writer = Connection::open(&file).unwrap();
-    writer.execute_batch("UPDATE catalog_groups SET revision=revision+1").unwrap();
-    assert_eq!(read().unwrap()["matched"], 3, "background sync is not a scope change");
-    writer.execute_batch("BEGIN IMMEDIATE; UPDATE tracked_groups SET permission='lost' WHERE peer=-11").unwrap();
+    writer
+        .execute_batch("UPDATE catalog_groups SET revision=revision+1")
+        .unwrap();
+    assert_eq!(
+        read().unwrap()["matched"],
+        3,
+        "background sync is not a scope change"
+    );
+    writer
+        .execute_batch(
+            "BEGIN IMMEDIATE; UPDATE tracked_groups SET permission='lost' WHERE peer=-11",
+        )
+        .unwrap();
     assert_eq!(read().unwrap()["matched"], 3);
     writer.execute_batch("COMMIT").unwrap();
     assert!(matches!(read(), Err(Error::StalePage)));

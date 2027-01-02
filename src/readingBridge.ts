@@ -20,9 +20,9 @@ export function saveReading(scope:ReadingScope,slot:Slot,offset:number,seen:numb
  pending.set(key,job);
  return job;
 }
-export async function resolveReading(scope:ReadingScope,query:SearchQuery,span?:DateSpan,slot?:Pick<Slot,'message'|'item'>){
+export async function resolveReading(scope:ReadingScope,query:SearchQuery,span?:DateSpan,slot?:Pick<Slot,'message'|'item'>,mode:'restore'|'latest'='restore'){
  await pending.get(JSON.stringify(scope))?.catch(()=>{});
- const request=slot?{root:scope.root,op:'locate',query,key:slot}:{root:scope.root,op:span?'date':'restore',query,...span};
+ const request=slot?{root:scope.root,op:'locate',query,key:slot}:{root:scope.root,op:span?'date':mode,query,...span};
  return invoke<Reading>('catalog_anchor',{account:scope.account,peer:scope.peer,request});
 }
 export function nearby(scope:ReadingScope,span:DateSpan,proxy:string,visit?:string){

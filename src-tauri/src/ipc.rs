@@ -267,9 +267,14 @@ impl Worker {
             };
             if let Err(error) = pump() {
                 let kind = match &error {
-                    Failure::Protocol => 1, Failure::Timeout => 2, Failure::Disconnected => 3,
-                    Failure::Startup(code) if code == "flood_wait" || code == "transport_flood" => 4,
-                    Failure::Startup(_) => 5, _ => 0,
+                    Failure::Protocol => 1,
+                    Failure::Timeout => 2,
+                    Failure::Disconnected => 3,
+                    Failure::Startup(code) if code == "flood_wait" || code == "transport_flood" => {
+                        4
+                    }
+                    Failure::Startup(_) => 5,
+                    _ => 0,
                 };
                 crate::diagnostics::mark("engine-terminal", kind, 0);
                 reader.fail(error.clone());

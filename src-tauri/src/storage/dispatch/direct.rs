@@ -147,7 +147,9 @@ impl Drop for Permit<'_> {
                 match self.sample {
                     Some(sample) if self.work == Work::PreparedCover => {
                         if self.cover_epoch == d.cover_epoch {
-                            let elapsed = self.transfer_elapsed.unwrap_or_else(|| self.started.elapsed());
+                            let elapsed = self
+                                .transfer_elapsed
+                                .unwrap_or_else(|| self.started.elapsed());
                             d.sample_cover(sample, elapsed);
                         }
                     }

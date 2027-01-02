@@ -200,11 +200,23 @@ fn close(a: i64, b: i64) -> bool {
 // A matching version on the local side alone does not establish that fact.
 fn offered(db: &Connection, c: &Candidate, v: &Local, edge: i64) -> Result<bool> {
     let mut matching = c.variants.iter().filter(|s| s["media_id"] == v.media);
-    let Some(s) = matching.next() else { return Ok(false) };
-    if matching.next().is_some() || !v.media.starts_with("document:")
-        || s["size"] != v.bytes || v.bytes > 8 << 30
-        || !matches!(s["mime"].as_str(), None | Some("video/mp4" | "video/webm" | "video/x-matroska"))
-        || s["width"].as_i64().unwrap_or(0).min(s["height"].as_i64().unwrap_or(0)) != edge {
+    let Some(s) = matching.next() else {
+        return Ok(false);
+    };
+    if matching.next().is_some()
+        || !v.media.starts_with("document:")
+        || s["size"] != v.bytes
+        || v.bytes > 8 << 30
+        || !matches!(
+            s["mime"].as_str(),
+            None | Some("video/mp4" | "video/webm" | "video/x-matroska")
+        )
+        || s["width"]
+            .as_i64()
+            .unwrap_or(0)
+            .min(s["height"].as_i64().unwrap_or(0))
+            != edge
+    {
         return Ok(false);
     }
     // Mirror routing_authorized and sharing::candidates before mutating the

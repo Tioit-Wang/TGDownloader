@@ -25,7 +25,15 @@ pub(super) fn exchange_proven(
     notify: impl FnMut(usize, Value),
     settle: impl FnMut(usize, i64),
 ) -> Vec<Result<Value>> {
-    run_with_cap(worker, rows, window, check, notify, crate::storage::playback::download_cap, settle)
+    run_with_cap(
+        worker,
+        rows,
+        window,
+        check,
+        notify,
+        crate::storage::playback::download_cap,
+        settle,
+    )
 }
 
 const SAMPLE: Duration = Duration::from_millis(250);
@@ -69,7 +77,9 @@ fn run_with_cap(
                 results[i] = Some(Err(e));
                 continue;
             }
-            let id = worker.send(proof::request(row, None)?, Duration::from_secs(86400)).map_err(ipc_failure)?;
+            let id = worker
+                .send(proof::request(row, None)?, Duration::from_secs(86400))
+                .map_err(ipc_failure)?;
             pending.insert(id, (i, Download::default()));
         }
         while !pending.is_empty() || !controls.is_empty() || updating.is_some() {
@@ -129,7 +139,9 @@ fn run_with_cap(
             let i = *index;
             // Timestamp at receipt, not when the slowest sibling drains. A
             // progress frame and its terminal share one request high-water mark.
-            if let Some(window) = window && matches!(event.kind, Kind::Progress | Kind::Result) {
+            if let Some(window) = window
+                && matches!(event.kind, Kind::Progress | Kind::Result)
+            {
                 counter.observe(&event.data, Instant::now(), window);
             }
             if event.kind == Kind::Progress {
@@ -145,7 +157,9 @@ fn run_with_cap(
             results[i] = Some(if event.kind == Kind::Error && event.data == "flood_wait" {
                 Err(PLATFORM_WAIT)
             } else if event.kind == Kind::Result {
-                proof::terminal(rows[i], event.data, stopping[i].map(|s| s.0), |n| settle(i, n))
+                proof::terminal(rows[i], event.data, stopping[i].map(|s| s.0), |n| {
+                    settle(i, n)
+                })
             } else if let Some((reason, _)) = stopping[i] {
                 Err(reason)
             } else {
@@ -220,12 +234,15 @@ mod tests {
 
     #[test]
     fn volume_terminals_pause_without_network_retry() {
-        for (mode,expected) in [("disk_space_low",crate::storage::volume::LOW),("disk_space_unknown",crate::storage::volume::UNKNOWN)] {
-            let mut w=crate::ipc::tests::open(mode).unwrap();
-            let replies=exchange(&mut w,&[&json!({"size":1})],|_|Ok(()),|_,_|panic!());
-            assert_eq!(replies,[Err(expected)]);
+        for (mode, expected) in [
+            ("disk_space_low", crate::storage::volume::LOW),
+            ("disk_space_unknown", crate::storage::volume::UNKNOWN),
+        ] {
+            let mut w = crate::ipc::tests::open(mode).unwrap();
+            let replies = exchange(&mut w, &[&json!({"size":1})], |_| Ok(()), |_, _| panic!());
+            assert_eq!(replies, [Err(expected)]);
             assert!(disk::pause(expected));
-            assert_ne!(expected,NETWORK);
+            assert_ne!(expected, NETWORK);
         }
     }
     #[test]

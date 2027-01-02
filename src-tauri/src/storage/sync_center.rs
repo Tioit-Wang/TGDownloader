@@ -13,9 +13,9 @@ use std::{
 
 pub(crate) mod activity;
 pub use activity::*;
-mod stats;
 #[cfg(test)]
 mod meter_tests;
+mod stats;
 #[cfg(test)]
 mod tests;
 

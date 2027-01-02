@@ -12,9 +12,13 @@ fn t1b_a3_two_completed_sources_one_removed_three_queries() {
     db.catalog_select_root(1, tmp.path()).unwrap();
     for peer in [-1i64, -2] {
         db.call(move |c| {
-            c.execute("INSERT INTO tracked_groups(account,peer,dialog,sort_key) VALUES(1,?,'{}',0)",[peer])?;
+            c.execute(
+                "INSERT INTO tracked_groups(account,peer,dialog,sort_key) VALUES(1,?,'{}',0)",
+                [peer],
+            )?;
             Ok(())
-        }).unwrap();
+        })
+        .unwrap();
         let t = db.catalog_ticket(1, peer).unwrap();
         let id = format!("document:{}", -peer);
         let r = Resource {
@@ -50,7 +54,10 @@ fn t1b_a3_two_completed_sources_one_removed_three_queries() {
         let file = tmp.path().join(job.row["path"].as_str().unwrap());
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, b"abc").unwrap();
-        let digest: String = Sha256::digest(b"abc").iter().map(|b| format!("{b:02x}")).collect();
+        let digest: String = Sha256::digest(b"abc")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         assert!(db.complete_job(job,json!({"file":file.canonicalize().unwrap(),"bytes":3,"sha256":digest,"reused":0,"ms":1})).unwrap());
     }
     // Both receipts predate removal. Do not bypass the queue's legitimate

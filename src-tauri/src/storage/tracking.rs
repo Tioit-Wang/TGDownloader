@@ -328,28 +328,43 @@ pub async fn tracking_prepare(
     proxy: String,
 ) -> std::result::Result<bool, &'static str> {
     tauri::async_runtime::spawn_blocking(move || {
-        let account=account_id(&account)?;
-        let (db,owner,_)=crate::links::download::context(&app)?;
-        if owner!=account{return Err("账号已变更")}
-        let pending=||db.tracking_pending(account,generation).map_err(|_|"账号已变更");
-        let Some((peer,revision))=pending()?.first().copied() else{return Ok(false)};
-        let _permit=crate::storage::dispatch::direct(peer,crate::storage::dispatch::Work::Screen)?;
-        let id=peer.to_string();
-        let check=|| {
-            if !pending()?.contains(&(peer,revision)){return Err("跟踪状态已改变")}
-            crate::links::access::guard(&db,account,&id)
+        let account = account_id(&account)?;
+        let (db, owner, _) = crate::links::download::context(&app)?;
+        if owner != account {
+            return Err("账号已变更");
+        }
+        let pending = || {
+            db.tracking_pending(account, generation)
+                .map_err(|_| "账号已变更")
         };
-        crate::links::browse::with_checked_desktop_worker(&app,proxy,check,|worker,user|{
-            if user!=account as u64{return Err("账号已变更")}
-            crate::links::access::checked_group(worker,&db,account,&id,check,|_|{})?;
-            let prepared=crate::links::intake::prepare(&db,account,generation,peer,revision,|req|{
-                check()?;
-                crate::links::access::history(worker,&db,account,&id,req)
-            })?;
-            if let Some(t)=prepared {
-                crate::links::intake::count_hint(&db,t,generation,revision,worker)?;
+        let Some((peer, revision)) = pending()?.first().copied() else {
+            return Ok(false);
+        };
+        let _permit =
+            crate::storage::dispatch::direct(peer, crate::storage::dispatch::Work::Screen)?;
+        let id = peer.to_string();
+        let check = || {
+            if !pending()?.contains(&(peer, revision)) {
+                return Err("跟踪状态已改变");
+            }
+            crate::links::access::guard(&db, account, &id)
+        };
+        crate::links::browse::with_checked_desktop_worker(&app, proxy, check, |worker, user| {
+            if user != account as u64 {
+                return Err("账号已变更");
+            }
+            crate::links::access::checked_group(worker, &db, account, &id, check, |_| {})?;
+            let prepared =
+                crate::links::intake::prepare(&db, account, generation, peer, revision, |req| {
+                    check()?;
+                    crate::links::access::history(worker, &db, account, &id, req)
+                })?;
+            if let Some(t) = prepared {
+                crate::links::intake::count_hint(&db, t, generation, revision, worker)?;
             }
             Ok(prepared.is_some())
         })
-    }).await.map_err(|_|"跟踪准备异常")?
+    })
+    .await
+    .map_err(|_| "跟踪准备异常")?
 }

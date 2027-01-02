@@ -33,7 +33,9 @@ fn setup() -> (tempfile::TempDir, Arc<Store>, PathBuf, i64) {
     db.catalog_select_root(1, &root).unwrap();
     let generation = db.tracking(1).unwrap().generation;
     let ids = ["-7", "-8", "-9"];
-    let dialogs = ids.map(|id| json!({"id":id,"kind":if id=="-9" {"private"} else {"group"},"protected":id=="-8"}));
+    let dialogs = ids.map(
+        |id| json!({"id":id,"kind":if id=="-9" {"private"} else {"group"},"protected":id=="-8"}),
+    );
     let selected = db
         .add_checked(
             1,

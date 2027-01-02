@@ -49,19 +49,37 @@ fn locate_seeks_exact_slot_with_context_without_mutating_the_saved_position() {
             SELECT id,250,1,100,'image','other item','-1','v','normal' FROM catalog_groups")?;
         Ok(())
     }).unwrap();
-    let seek = |message, item, category| request(&db, &root, json!({"op":"locate",
-        "key":{"message":message,"item":item},"query":{"category":category}}));
+    let seek = |message, item, category| {
+        request(
+            &db,
+            &root,
+            json!({"op":"locate",
+        "key":{"message":message,"item":item},"query":{"category":category}}),
+        )
+    };
     let hit = seek(250, 0, "all").unwrap();
-    assert_eq!(hit["target"], json!({"message":250,"item":0,"published":100}));
+    assert_eq!(
+        hit["target"],
+        json!({"message":250,"item":0,"published":100})
+    );
     assert_eq!(hit["exact"], true);
     assert_eq!(hit["needsFetch"], false);
     let ticket = db.catalog_ticket(1, -1).unwrap();
-    let page = db.filtered_feed(ticket, serde_json::from_value(json!({"category":"all","after":hit["after"]})).unwrap()).unwrap();
+    let page = db
+        .filtered_feed(
+            ticket,
+            serde_json::from_value(json!({"category":"all","after":hit["after"]})).unwrap(),
+        )
+        .unwrap();
     assert_eq!(page["rows"][60]["message_id"], 250);
     assert_eq!(page["rows"][59]["message_id"], 251);
     assert_eq!(page["rows"][61]["message_id"], 249);
     assert_eq!(seek(250, 1, "all").unwrap()["target"]["item"], 1);
-    for missing in [seek(250, 1, "video"), seek(42, 9, "all"), seek(800, 0, "all")] {
+    for missing in [
+        seek(250, 1, "video"),
+        seek(42, 9, "all"),
+        seek(800, 0, "all"),
+    ] {
         let missing = missing.unwrap();
         assert!(missing["target"].is_null() && missing["after"].is_null());
     }

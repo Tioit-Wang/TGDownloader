@@ -306,18 +306,20 @@ fn c3_remove_restore_replay_does_not_duplicate() {
 fn directory_only_recheck_requeues_exactly_once() {
     let (_dir, db) = fixture();
     scan(&db, -7, 1);
-    let root:String=db.call(|c|Ok(c.query_row("SELECT root FROM catalog_roots",[],|r|r.get(0))?)).unwrap();
-    let stage=||crate::links::download::stage_test(&db,root.clone()).unwrap();
-    assert_eq!(stage(),1);
-    sql(&db,"UPDATE tasks SET attempt=7");
-    let result=change(&db,control(&db,json!({"directory":"new"}),true)).unwrap();
-    assert_eq!(result["updated"],1);
-    assert_eq!(stage(),1);
-    assert_eq!(stage(),0);
-    let job=db.claim_scoped(1,root.clone(),true).unwrap().unwrap();
-    assert_eq!(job.attempt,8);
+    let root: String = db
+        .call(|c| Ok(c.query_row("SELECT root FROM catalog_roots", [], |r| r.get(0))?))
+        .unwrap();
+    let stage = || crate::links::download::stage_test(&db, root.clone()).unwrap();
+    assert_eq!(stage(), 1);
+    sql(&db, "UPDATE tasks SET attempt=7");
+    let result = change(&db, control(&db, json!({"directory":"new"}), true)).unwrap();
+    assert_eq!(result["updated"], 1);
+    assert_eq!(stage(), 1);
+    assert_eq!(stage(), 0);
+    let job = db.claim_scoped(1, root.clone(), true).unwrap().unwrap();
+    assert_eq!(job.attempt, 8);
     assert!(job.row["path"].as_str().unwrap().starts_with("new/"));
-    assert!(db.claim_scoped(1,root,true).unwrap().is_none());
+    assert!(db.claim_scoped(1, root, true).unwrap().is_none());
 }
 
 #[test]
@@ -377,7 +379,10 @@ fn staged_root(db: &Store, expected: usize) -> String {
     let root: String = db
         .call(|c| Ok(c.query_row("SELECT root FROM catalog_roots", [], |r| r.get(0))?))
         .unwrap();
-    assert_eq!(crate::links::download::stage_test(db, root.clone()).unwrap(), expected);
+    assert_eq!(
+        crate::links::download::stage_test(db, root.clone()).unwrap(),
+        expected
+    );
     root
 }
 
@@ -388,12 +393,21 @@ fn b2_stage_replan_only_target_group_and_claim_once() {
     scan(&db, -8, 1);
     let root = staged_root(&db, 2);
     let other = query(&db, json!({"peer":"-8"}));
-    let result = change(&db, control(&db, json!({"directory":"new","quality":"720p"}), true)).unwrap();
+    let result = change(
+        &db,
+        control(&db, json!({"directory":"new","quality":"720p"}), true),
+    )
+    .unwrap();
     assert_eq!(result["updated"], 1);
     staged_root(&db, 1);
     staged_root(&db, 0);
-    assert_eq!(query(&db, json!({"peer":"-8"}))["entries"], other["entries"]);
-    let mut jobs = (0..2).map(|_| db.claim_scoped(1, root.clone(), true).unwrap().unwrap().row).collect::<Vec<_>>();
+    assert_eq!(
+        query(&db, json!({"peer":"-8"}))["entries"],
+        other["entries"]
+    );
+    let mut jobs = (0..2)
+        .map(|_| db.claim_scoped(1, root.clone(), true).unwrap().unwrap().row)
+        .collect::<Vec<_>>();
     jobs.sort_by_key(|j| j["peer"].as_str().unwrap().to_owned());
     assert_eq!(jobs[0]["peer"], "-7");
     assert_eq!(jobs[0]["media_id"], "document:1101");
@@ -453,10 +467,18 @@ fn b3_stage_outcomes_keep_old_receipt_and_respect_queue_fences() {
         let job = claim().unwrap();
         let id = job.id;
         match reason {
-            "retry" => { db.network_failure(&job).unwrap(); }
+            "retry" => {
+                db.network_failure(&job).unwrap();
+            }
             "platform" => db.platform_wait(&job, 3600).unwrap(),
-            "permission" => assert!(db.stop_job(job, Stop::Paused("群组访问暂停".into())).unwrap()),
-            _ => assert!(db.stop_job(job, Stop::Skipped("远端已删除".into())).unwrap()),
+            "permission" => assert!(
+                db.stop_job(job, Stop::Paused("群组访问暂停".into()))
+                    .unwrap()
+            ),
+            _ => assert!(
+                db.stop_job(job, Stop::Skipped("远端已删除".into()))
+                    .unwrap()
+            ),
         }
         assert_eq!(query(&db, json!({}))["entries"][0]["reason"], reason);
         assert!(claim().is_none());
@@ -471,9 +493,15 @@ fn b3_stage_outcomes_keep_old_receipt_and_respect_queue_fences() {
             if reason != "permission" {
                 assert!(db.control(1, id, Control::Pause).unwrap());
             }
-            sql(&db, "DELETE FROM platform_wait; UPDATE tasks SET available=0; UPDATE tracked_groups SET permission='lost' WHERE peer=-7;");
+            sql(
+                &db,
+                "DELETE FROM platform_wait; UPDATE tasks SET available=0; UPDATE tracked_groups SET permission='lost' WHERE peer=-7;",
+            );
             assert!(claim().is_none());
-            sql(&db, "UPDATE tracked_groups SET permission='allowed' WHERE peer=-7;");
+            sql(
+                &db,
+                "UPDATE tracked_groups SET permission='allowed' WHERE peer=-7;",
+            );
             assert!(claim().is_none());
             assert!(db.control(1, id, Control::Resume).unwrap());
             assert_eq!(claim().unwrap().attempt, 2);
@@ -490,7 +518,10 @@ fn b3_confirmed_deletion_rejects_explicit_retry() {
     let claim = || db.claim_scoped(1, root.clone(), true).unwrap();
     let job = claim().unwrap();
     let id = job.id;
-    assert!(db.stop_job(job, Stop::Skipped("远端已删除".into())).unwrap());
+    assert!(
+        db.stop_job(job, Stop::Skipped("远端已删除".into()))
+            .unwrap()
+    );
     assert!(claim().is_none());
     let retried = db.control(1, id, Control::Retry).unwrap();
     let reclaimed = claim().map(|job| job.attempt);
@@ -507,7 +538,13 @@ fn c3_project_only_safe_fields_to_persisted_log_and_all_timelines() {
         UPDATE tasks SET receipt_copy='[\"synthetic-secret\",\"synthetic-secret\",1,1,1]' WHERE message=102;
         INSERT INTO tracking_interruptions VALUES(1,-7,2,2,103,102,102,NULL,NULL,NULL);
         UPDATE tracking_interruptions SET restored_at=104,subscription=1,catch_up=1;");
-    assert_eq!(count(&db, "SELECT count(*) FROM tasks WHERE reason LIKE '%synthetic-secret%' OR receipt_copy LIKE '%synthetic-secret%'"), 2);
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM tasks WHERE reason LIKE '%synthetic-secret%' OR receipt_copy LIKE '%synthetic-secret%'"
+        ),
+        2
+    );
     db.call(|c| {
         for table in ["discovery_activity", "discovery_events"] {
             let mut statement = c.prepare(&format!("SELECT * FROM {table}"))?;
@@ -521,13 +558,17 @@ fn c3_project_only_safe_fields_to_persisted_log_and_all_timelines() {
             }
         }
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     let summary = query(&db, json!({}));
     assert_eq!(summary["totals"]["failed"], 1);
     assert_eq!(summary["totals"]["duplicate"], 1);
     assert!(!summary.to_string().contains("synthetic-secret"));
     for row in summary["entries"].as_array().unwrap() {
-        let detail = query(&db, json!({"detail":row["id"],"snapshot":summary["snapshot"]}));
+        let detail = query(
+            &db,
+            json!({"detail":row["id"],"snapshot":summary["snapshot"]}),
+        );
         assert!(detail["next"].is_null());
         assert!(!detail.to_string().contains("synthetic-secret"));
     }

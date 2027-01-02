@@ -83,10 +83,14 @@ fn two_p5_lanes_share_one_fixed_link() {
                 let x = cover.frame();
                 let y = info.frame();
                 a.success(x);
-                let frame=serde_json::json!({"rpc_meter_v1":{"bytes":y,"attempts":1,"replies":1}});
-                let receipt=crate::links::idle::meter::Receipt::history(Some(&frame));
-                assert_eq!(receipt.measured(),y);
-                shared.lock().unwrap().idle_metadata(1,2,receipt,Instant::now());
+                let frame =
+                    serde_json::json!({"rpc_meter_v1":{"bytes":y,"attempts":1,"replies":1}});
+                let receipt = crate::links::idle::meter::Receipt::history(Some(&frame));
+                assert_eq!(receipt.measured(), y);
+                shared
+                    .lock()
+                    .unwrap()
+                    .idle_metadata(1, 2, receipt, Instant::now());
                 b.success(y);
                 drop((a, b));
                 sums[0] += x;

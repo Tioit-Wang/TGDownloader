@@ -121,28 +121,28 @@ const MIGRATIONS: &[&str] = &[
 
 ];
 pub mod access;
-pub mod sync_center;
-pub mod cadence;
-pub mod routing;
 pub mod bot;
+pub mod cadence;
 pub mod catalog;
 pub mod dedup;
 pub mod discovery;
+pub mod dispatch;
+pub mod favorites;
 pub mod features;
 pub mod playback;
-pub mod sharing;
-pub mod dispatch;
 pub mod preview_cache;
-pub mod tracking;
-pub mod volume;
-pub mod favorites;
 pub mod queue;
 pub mod quota;
+pub mod routing;
 pub mod scan;
 pub mod schedule;
+pub mod sharing;
 pub mod subscriptions;
+pub mod sync_center;
+pub mod tracking;
 #[cfg(unix)]
 pub(crate) mod unix;
+pub mod volume;
 #[derive(Debug)]
 pub enum Error {
     Sql(rusqlite::Error),

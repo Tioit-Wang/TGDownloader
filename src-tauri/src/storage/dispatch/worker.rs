@@ -10,7 +10,10 @@ impl Dispatcher {
         // Prepared reads have their own engine budget. Leave room for four
         // downloads, four ordinary reads, status/cap operations and cancellation
         // in the shared 16-terminal transport. Seek never queues behind JPEGs.
-        let prepared = self.occupants().filter(|l| l.work == Work::PreparedCover).count();
+        let prepared = self
+            .occupants()
+            .filter(|l| l.work == Work::PreparedCover)
+            .count();
         let ordinary = self.active.len() + self.direct.running() - prepared;
         if r.work == Work::PreparedCover {
             use crate::storage::playback::Pressure;
@@ -19,8 +22,11 @@ impl Dispatcher {
                 Pressure::Stable => self.cover_window.min(2),
                 Pressure::Clear => self.cover_window,
             };
-            return prepared < ceiling && ordinary + prepared < 8 &&
-                !self.occupants().any(|l| l.work == Work::Playback && prepared >= 1);
+            return prepared < ceiling
+                && ordinary + prepared < 8
+                && !self
+                    .occupants()
+                    .any(|l| l.work == Work::Playback && prepared >= 1);
         }
         if r.work == Work::Playback {
             return ordinary < 4 && ordinary + prepared < 10;
@@ -34,7 +40,11 @@ impl Dispatcher {
         if r.work.cover() {
             return self
                 .occupants()
-                .filter(|l| l.work != Work::PreparedCover && l.work.cover() && l.work.idle() == r.work.idle())
+                .filter(|l| {
+                    l.work != Work::PreparedCover
+                        && l.work.cover()
+                        && l.work.idle() == r.work.idle()
+                })
                 .count()
                 < if r.work.idle() { idle } else { front };
         }
@@ -52,10 +62,16 @@ impl Dispatcher {
     /// A configuration fetch or DC handshake can stall a whole group of reads.
     /// Never penalize the new window for a second sample from the old one.
     pub(super) fn sample_cover(&mut self, bytes: Option<u64>, elapsed: Duration) {
-        if bytes == Some(0) { return; }
+        if bytes == Some(0) {
+            return;
+        }
         if bytes.is_none() || elapsed >= Duration::from_secs(3) {
             // A slow but successful JPEG is weaker evidence than a network error.
-            let next = if bytes.is_none() { self.cover_window / 2 } else { self.cover_window - 1 };
+            let next = if bytes.is_none() {
+                self.cover_window / 2
+            } else {
+                self.cover_window - 1
+            };
             self.set_cover_window(next.max(1));
         } else if elapsed <= Duration::from_millis(900) && self.cover_window < COVER_MAX {
             self.cover_streak += 1;

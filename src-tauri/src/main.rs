@@ -85,6 +85,7 @@ fn main() {
             tg_downloader::links::preview_links,
             tg_downloader::links::browse::enqueue_group,
             tg_downloader::links::browse::preview_video,
+            tg_downloader::links::browse::coverage::playback_coverage,
             tg_downloader::links::browse::frames::preview_frame,
             tg_downloader::links::browse::media_covers,
             tg_downloader::links::browse::cancel_covers,

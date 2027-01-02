@@ -254,7 +254,10 @@ fn ambiguous_legacy_protection_never_advances_coverage() {
     let mut data = page(&[3, 2], Some(2));
     data["items"][1]["protected"] = json!(true);
     let filter = Filter::browsing();
-    assert_eq!(first.page("-10", data.clone(), &filter).err(), Some(EXPIRY_UNKNOWN));
+    assert_eq!(
+        first.page("-10", data.clone(), &filter).err(),
+        Some(EXPIRY_UNKNOWN)
+    );
     data["items"][1]["expiring"] = json!(false);
     assert_eq!(first.page("-10", data, &filter).unwrap().rows.len(), 2);
 }

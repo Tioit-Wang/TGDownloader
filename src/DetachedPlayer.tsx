@@ -1,3 +1,4 @@
+import {Downloaded, coverageHint, type DownloadSpan} from './PlaybackCoverage';
 import {BufferNotice} from './BufferNotice';
 import {useEffect, useLayoutEffect, useRef, useState, useCallback, memo} from 'react';
 import {createPortal} from 'react-dom';
@@ -6,7 +7,7 @@ import {PlayerHeading, PlayerButtons, PlayerList, Icon, fmtTime, MAX_ZOOM, MODES
   type ChromeState, type PlaylistEntry, type OpenMenu} from './PlayerChrome';
 import './DetachedPlayer.css';
 
-type Snapshot = ChromeState & {index:number; time:number; duration:number; feedback:string; playingVideo:boolean; buffering:boolean; recovery:string};
+type Snapshot = ChromeState & {downloaded:DownloadSpan[]; index:number; time:number; duration:number; feedback:string; playingVideo:boolean; buffering:boolean; recovery:string};
 type Update = Snapshot | {playlist:PlaylistEntry[]; revision:number} | {pinned:boolean};
 type Send = (type:string, value?:number, revision?:number) => void;
 declare global {interface Window {connectPlayer:(render:(s:Update)=>void)=>Send}}
@@ -60,6 +61,7 @@ function Detached({state:s, playlist, revision, pinned}:{state:Snapshot; playlis
     document.body.dataset.kind = s.kind;
     document.body.dataset.paused = String(s.paused);
     document.body.dataset.list = listOpen ? 'open' : 'closed';
+    seek.title = s.downloaded.length && !isImage ? coverageHint : '';
     document.getElementById('elapsed')!.textContent = isImage ? (s.paused ? '幻灯片已暂停' : '幻灯片播放中') : fmtTime(seek.matches(':active') ? seek.valueAsNumber : s.time);
     document.getElementById('duration')!.textContent = isImage ? `${s.index+1} / ${playlist.length}` : fmtTime(s.duration);
   });
@@ -121,6 +123,8 @@ function Detached({state:s, playlist, revision, pinned}:{state:Snapshot; playlis
     return () => window.removeEventListener('keydown',key);
   },[s,full,openMenu,isImage]);
   return <>
+    {!isImage && s.downloaded.length > 0 && createPortal(
+      <div className="fp-seek-track" aria-hidden="true"><Downloaded spans={s.downloaded} /></div>, seek.parentElement!)}
     {createPortal(<PlayerHeading state={s} listOpen={listOpen} toggleList={toggleList}
       toggleFavorite={()=>send('favorite')} downloadCurrent={()=>send('download')}>
       <button className="fp-btn" aria-label="置顶" title="置顶" aria-pressed={pinned} onClick={()=>send('pin')}>

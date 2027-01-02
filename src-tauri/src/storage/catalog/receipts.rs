@@ -113,7 +113,12 @@ pub(crate) struct Playback {
 }
 
 impl Playback {
-    pub(super) fn image(&self, db: &Store, account: i64, root: &str) -> std::result::Result<String, &'static str> {
+    pub(super) fn image(
+        &self,
+        db: &Store,
+        account: i64,
+        root: &str,
+    ) -> std::result::Result<String, &'static str> {
         let (path, _) = self.validate(db, account, root).ok_or("本地引用已变化")?;
         let image = crate::media::render_thumb(path, &self.receipt.digest, true)?;
         self.validate(db, account, root).ok_or("本地引用已变化")?;
@@ -260,17 +265,21 @@ mod tests {
         let path = root.join(name);
         fs::write(&path, bytes).unwrap();
         let root = root.to_str().unwrap().to_owned();
-        let row = json!({"peer":"-10","message_id":1,"media_id":source,"size":bytes.len(),"path":name});
+        let row =
+            json!({"peer":"-10","message_id":1,"media_id":source,"size":bytes.len(),"path":name});
         // Preserve the old fixed-path fixture across the destination schema upgrade.
-        assert_eq!(db.enqueue_legacy_fixture(1, root.clone(), vec![row]).unwrap(), 1);
+        assert_eq!(
+            db.enqueue_legacy_fixture(1, root.clone(), vec![row])
+                .unwrap(),
+            1
+        );
         let job = db.claim_next(1, root).unwrap().unwrap();
         let id = job.id;
         let hash: String = Sha256::digest(bytes)
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-        let receipt =
-            json!({"file":path.canonicalize().unwrap(),"sha256":hash,"bytes":bytes.len(),"reused":0,"ms":1});
+        let receipt = json!({"file":path.canonicalize().unwrap(),"sha256":hash,"bytes":bytes.len(),"reused":0,"ms":1});
         assert!(db.complete_job(job, receipt).unwrap());
         id
     }
@@ -284,17 +293,29 @@ mod tests {
         let t = index(&db, t, "photo:1", &["photo:1"]);
         let mut jpeg = Vec::new();
         image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
-            .encode_image(&image::RgbImage::new(360, 260)).unwrap();
+            .encode_image(&image::RgbImage::new(360, 260))
+            .unwrap();
         finish_file(&db, dir.path(), "photo:1", "photo.jpg", &jpeg);
         let root = dir.path().to_str().unwrap();
-        let lease = db.catalog_playback(t, key("photo:1", "photo:1")).unwrap().unwrap();
+        let lease = db
+            .catalog_playback(t, key("photo:1", "photo:1"))
+            .unwrap()
+            .unwrap();
         let image = lease.image(&db, 1, root).unwrap();
         assert!(image.starts_with("data:image/jpeg;base64,"));
         assert!(lease.image(&db, 2, root).is_err());
         assert!(lease.image(&db, 1, "other").is_err());
-        db.call(|db| { db.execute("DELETE FROM receipts", [])?; Ok(()) }).unwrap();
+        db.call(|db| {
+            db.execute("DELETE FROM receipts", [])?;
+            Ok(())
+        })
+        .unwrap();
         assert!(lease.image(&db, 1, root).is_err());
-        assert!(db.catalog_playback(t, key("photo:1", "photo:1")).unwrap().is_none());
+        assert!(
+            db.catalog_playback(t, key("photo:1", "photo:1"))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

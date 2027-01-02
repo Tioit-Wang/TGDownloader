@@ -107,6 +107,8 @@ pub(super) async fn read(
         return Ok(json!({"data": STANDARD.encode(data), "fetchedBytes": 0,
             "timing": [locked, validated, claimed]}));
     }
+    // A timeout may still consume a published memory hit, never start a second RPC.
+    if media.is_some() && guards.is_empty() { return Err("timeout"); }
     // Cumulative milliseconds: source lock, validation, fill lock, disk miss,
     // backend open, pacing, network, publication. Disk hits skip the fetch closure.
     let mut milestones = vec![locked, validated, claimed];

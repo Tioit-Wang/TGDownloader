@@ -186,7 +186,11 @@ impl Session {
         self.prune_disconnected();
     }
     fn prune_disconnected(&mut self) {
-        if self.recent.as_ref().is_some_and(|(c, _)| !c.worker.connected()) {
+        if self
+            .recent
+            .as_ref()
+            .is_some_and(|(c, _)| !c.worker.connected())
+        {
             self.recent = None;
         }
         if self
@@ -409,4 +413,4 @@ pub(crate) fn begin_handoff() -> Result<Handoff> {
 mod tests;
 
 mod recent;
-pub(crate) use recent::{retain_browse, release_browse};
+pub(crate) use recent::{release_browse, retain_browse};

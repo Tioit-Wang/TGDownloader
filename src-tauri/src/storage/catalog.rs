@@ -46,14 +46,14 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 pub mod anchor;
-pub mod feed;
-pub mod search;
 pub(crate) mod estimates;
-pub mod versions;
+pub mod feed;
 mod files;
 mod pages;
 pub(crate) mod receipts;
 mod review;
+pub mod search;
+pub mod versions;
 pub use files::*;
 pub use pages::*;
 pub use review::*;

@@ -33,7 +33,8 @@ fn single_member_link_selects_mixed_album_once() {
         calls += 1;
         assert!(!link.single);
         Ok(vec![sample(1), video.clone()])
-    }).unwrap();
+    })
+    .unwrap();
     assert_eq!(calls, 1);
     assert_eq!(result["count"], 2);
     assert_eq!(result["bytes"], 375);

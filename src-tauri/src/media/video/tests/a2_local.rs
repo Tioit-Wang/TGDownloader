@@ -76,7 +76,10 @@ fn empty(stream: &mut TcpStream, status: u16, headers: &[(&str, &str)]) {
     let pairs: Vec<(String, String)> = headers
         .iter()
         .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-        .chain(std::iter::once(("Content-Length".to_string(), "0".to_string())))
+        .chain(std::iter::once((
+            "Content-Length".to_string(),
+            "0".to_string(),
+        )))
         .collect();
     respond(stream, status, &pairs, &[]);
 }
@@ -120,7 +123,10 @@ fn serve_stream(mut stream: TcpStream, state: Arc<Mutex<State>>) {
     if method == "GET" && (target == "/" || target == "/index.html") {
         let html = "<!doctype html><meta charset=\"utf-8\"><title>T1d A2 local playback</title><body></body>";
         let headers = vec![
-            ("Content-Type".to_string(), "text/html; charset=utf-8".to_string()),
+            (
+                "Content-Type".to_string(),
+                "text/html; charset=utf-8".to_string(),
+            ),
             ("Cache-Control".to_string(), "no-store".to_string()),
             ("Content-Length".to_string(), html.len().to_string()),
         ];
@@ -192,12 +198,8 @@ fn serve_stream(mut stream: TcpStream, state: Arc<Mutex<State>>) {
 }
 
 fn valid_candidates(db: &Store) -> i64 {
-    db.call(|c| {
-        Ok(c.query_row("SELECT count(*) FROM valid_candidates", [], |r| {
-            r.get(0)
-        })?)
-    })
-    .unwrap()
+    db.call(|c| Ok(c.query_row("SELECT count(*) FROM valid_candidates", [], |r| r.get(0))?))
+        .unwrap()
 }
 
 fn queue_row(db: &Store, root: &str, message: i32) -> Value {
@@ -227,11 +229,11 @@ fn a2_lost_group_isolated_local_playback() {
     db.catalog_select_root(1, &media).unwrap();
     let root: String = db
         .call(|c| {
-            Ok(c.query_row(
-                "SELECT root FROM catalog_roots WHERE account=1",
-                [],
-                |r| r.get(0),
-            )?)
+            Ok(
+                c.query_row("SELECT root FROM catalog_roots WHERE account=1", [], |r| {
+                    r.get(0)
+                })?,
+            )
         })
         .unwrap();
     assert!(!root.is_empty());
@@ -361,7 +363,10 @@ fn a2_lost_group_isolated_local_playback() {
     assert_eq!(queued["writeAuthorized"], true);
     assert!(crate::links::access::guard(&db, 1, "-7").is_ok());
 
-    let Start::Probe(check) = db.access_start(1, -7, Some((before.generation, 1))).unwrap() else {
+    let Start::Probe(check) = db
+        .access_start(1, -7, Some((before.generation, 1)))
+        .unwrap()
+    else {
         panic!("expected access probe");
     };
     assert_eq!(
@@ -418,7 +423,8 @@ fn a2_lost_group_isolated_local_playback() {
         automatic_claims += 1;
         assert_eq!(db.queue_rows(1, root.clone()).unwrap(), queue_before);
     }
-    let wire = crate::links::query(&mut worker, json!({"method":"status"})).unwrap()["requests"].clone();
+    let wire =
+        crate::links::query(&mut worker, json!({"method":"status"})).unwrap()["requests"].clone();
     assert_eq!(wire, json!(0));
 
     let ticket = db.catalog_ticket(1, -7).unwrap();
@@ -427,7 +433,10 @@ fn a2_lost_group_isolated_local_playback() {
     assert_eq!(cards[0].local, Local::Available);
     assert_eq!(cards[0].remote, Remote::Normal);
     let key = FileKey {
-        key: Key { message: 1, item: 0 },
+        key: Key {
+            message: 1,
+            item: 0,
+        },
         source: "document:4".into(),
         version: "document:4".into(),
     };
@@ -485,8 +494,17 @@ fn a2_lost_group_isolated_local_playback() {
     let guard = state.lock().unwrap();
     assert!(!guard.log.is_empty(), "browser made no media request");
     assert!(guard.log.iter().all(|entry| entry.id == handle));
-    assert!(guard.log.iter().all(|entry| entry.target == format!("/{handle}")));
-    let ranged: Vec<_> = guard.log.iter().filter(|entry| entry.range.is_some()).collect();
+    assert!(
+        guard
+            .log
+            .iter()
+            .all(|entry| entry.target == format!("/{handle}"))
+    );
+    let ranged: Vec<_> = guard
+        .log
+        .iter()
+        .filter(|entry| entry.range.is_some())
+        .collect();
     assert!(!ranged.is_empty(), "browser sent no Range request");
     let full = ranged
         .iter()
@@ -516,7 +534,10 @@ fn a2_lost_group_isolated_local_playback() {
         view.playback
             .read(&view.db, 1, &view.root, handle, ORIGIN, &request)
     };
-    assert!(after_release.is_none(), "released local handle still readable");
+    assert!(
+        after_release.is_none(),
+        "released local handle still readable"
+    );
     let after = guard.db.tracking(1).unwrap();
     let relation = &after.groups[0];
     assert_eq!(

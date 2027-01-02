@@ -1,3 +1,4 @@
+import {Downloaded, coverageHint, watchCoverage, type DownloadSpan} from './PlaybackCoverage';
 import {BufferNotice} from './BufferNotice';
 /*
  * 全局非模态浮动播放器（软件内）：浮动 / 迷你 / 全屏，视频流式播放、图片缩放、混合列表、快捷键与切源。
@@ -302,6 +303,13 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
   const [time, setTimeState] = useState(0);
   const [duration, setDurationState] = useState(0);
   const [spans, setSpans] = useState<BufferedSpan[]>([]);
+  const [downloaded, setDownloaded] = useState<DownloadSpan[]>([]);
+  const coverageStop = useRef<(() => void) | null>(null);
+  function stopCoverage() {
+    coverageStop.current?.();
+    coverageStop.current = null;
+    setDownloaded(current => current.length ? [] : current);
+  }
   const [scrub, setScrub] = useState<number | null>(null);
   const [error, setError] = useState<{title: string; text: string} | null>(null);
   const [attempt, setAttempt] = useState(0);
@@ -643,6 +651,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
       timerRef.current = undefined;
     }
     genRef.current++;
+    stopCoverage();
     detachVideoElement();
     setSpans([]);
     const id = streamIdRef.current;
@@ -658,6 +667,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
       timerRef.current = undefined;
     }
     genRef.current++;
+    stopCoverage();
     detachVideoElement();
     setSpans([]);
     const id = streamIdRef.current;
@@ -1951,6 +1961,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
             }
             if (timerRef.current !== undefined) armOpening();
             streamIdRef.current = key;
+            coverageStop.current = watchCoverage(key, desktop.playbackCoverage, setDownloaded);
             setResolved(true);trace('resolved',attemptToken);
             attach(desktop.videoUrl(key));
           },
@@ -1965,6 +1976,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
     return () => {
       stopNative();
       genRef.current++;
+      stopCoverage();
       if (timerRef.current !== undefined) {
         window.clearTimeout(timerRef.current);
         timerRef.current = undefined;
@@ -2104,9 +2116,9 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
     if (!outside) return;
     const image = kind === 'image' ? row.imageUrl || stageRef.current?.querySelector('img')?.src : undefined;
     const note = error?.title || info.note || (kind==='image'&&!image?'暂无图片':localId!==null?(phase==='opening'?'打开本地文件…':''):networkNote);
-    bridge.current?.send({...chrome, index, time, duration, image, note, turn, feedback, buffering, recovery,
+    bridge.current?.send({...chrome, downloaded, index, time, duration, image, note, turn, feedback, buffering, recovery,
       playingVideo: kind === 'video' && phase === 'ready' && !paused});
-  }, [outside, activeKey, index, playlist, title, paused, time, duration, volume, muted, speed, kind, phase, row.imageUrl,
+  }, [outside, downloaded, activeKey, index, playlist, title, paused, time, duration, volume, muted, speed, kind, phase, row.imageUrl,
     error, info.note, imgState, networkNote, localId, turn, mirror, qualityRev, row.variants, playMode, isFav, downloadBusy, feedback, buffering, recovery]);
   const miniProgress = isTimeMedia ? playedPct : ((index >= 0 ? index + 1 : 1) / total) * 100;
 
@@ -2380,6 +2392,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
               <span className="fp-time">{scrub !== null ? fmtTime(scrub) : fmtTime(displayTime)}</span>
               <div className="fp-seek-wrap">
                 <div className="fp-seek-track" aria-hidden="true">
+                  <Downloaded spans={downloaded} />
                   {loadedSpans.map(span => (
                     <span
                       key={span.key}
@@ -2400,6 +2413,8 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
                   value={seekValue}
                   disabled={duration <= 0 || phase === 'error'}
                   aria-label="播放进度"
+                  title={downloaded.length ? coverageHint : undefined}
+                  aria-description={downloaded.length ? coverageHint : undefined}
                   aria-valuetext={`${fmtTime(displayTime)} / ${duration > 0 ? fmtTime(duration) : '时长未知'}`}
                   onPointerDown={() => {
                     pointerSeekRef.current = true;
@@ -2457,6 +2472,7 @@ function Playback({rows, initial, proxy, close, opening}: FloatingPlayerProps) {
         </div>
 
         <span className="fp-mini-bar" style={{'--fp-progress': `${miniProgress}%`} as CSSProperties} aria-hidden="true">
+          {isTimeMedia && mode === 'mini' && <Downloaded spans={downloaded} />}
           {isTimeMedia && loadedSpans.map(span => (
             <span key={span.key} className="fp-mini-loaded" style={{left: `${span.left}%`, width: `${span.width}%`}} />
           ))}
